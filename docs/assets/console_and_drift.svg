@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" width="1120" height="420" role="img" aria-label="On-Demand 4-Tab Local Console and Three-Layer Version Drift Protection">
+  <defs>
+    <pattern id="grid3" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#E4EAEC" stroke-width="0.8"/>
+    </pattern>
+  </defs>
+
+  <rect width="1120" height="420" rx="14" fill="#F7F8F5"/>
+  <rect width="1120" height="420" rx="14" fill="url(#grid3)"/>
+  <rect x="0.75" y="0.75" width="1118.5" height="418.5" rx="13.5" fill="none" stroke="#D5DFE2" stroke-width="1.5"/>
+
+  <!-- ================= LEFT: STYLIZED 4-TAB CONSOLE MOCKUP ================= -->
+  <g transform="translate(34, 30)">
+    <rect width="648" height="360" rx="12" fill="#141B24" stroke="#263342" stroke-width="1.5"/>
+    <!-- Window Chrome -->
+    <circle cx="22" cy="20" r="4.5" fill="#C2410C"/>
+    <circle cx="37" cy="20" r="4.5" fill="#D97706"/>
+    <circle cx="52" cy="20" r="4.5" fill="#0F766E"/>
+    <rect x="190" y="10" width="268" height="20" rx="10" fill="#1E2936"/>
+    <text x="324" y="24" text-anchor="middle" font-family="Cascadia Code, Consolas, monospace" font-size="10.5" fill="#94A3B8">127.0.0.1 · 按需拉起 · Ctrl+C 零残留</text>
+
+    <!-- 4 Tabs -->
+    <g transform="translate(20, 44)">
+      <rect x="0" y="0" width="136" height="28" rx="6" fill="#0F766E"/>
+      <text x="68" y="18" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" font-weight="600" fill="#FFFFFF">功劳与体检总览</text>
+
+      <rect x="146" y="0" width="118" height="28" rx="6" fill="#1E2936"/>
+      <text x="205" y="18" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" fill="#CBD5E1">门禁四泳道</text>
+
+      <rect x="274" y="0" width="136" height="28" rx="6" fill="#1E2936"/>
+      <text x="342" y="18" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" fill="#CBD5E1">一句话进化实验室</text>
+
+      <rect x="420" y="0" width="118" height="28" rx="6" fill="#1E2936"/>
+      <text x="479" y="18" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" fill="#CBD5E1">客户端检测</text>
+    </g>
+
+    <!-- KPI Row -->
+    <g transform="translate(20, 86)">
+      <rect x="0" y="0" width="144" height="66" rx="8" fill="#1B2532" stroke="#2B3A4D" stroke-width="1"/>
+      <text x="14" y="22" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="10.5" fill="#94A3B8">真实挽救 (Verified)</text>
+      <text x="14" y="50" font-family="Cascadia Code, Consolas, monospace" font-size="22" font-weight="700" fill="#34D399">14</text>
+
+      <rect x="156" y="0" width="144" height="66" rx="8" fill="#1B2532" stroke="#2B3A4D" stroke-width="1"/>
+      <text x="170" y="22" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="10.5" fill="#94A3B8">诚实披露误拦</text>
+      <text x="170" y="50" font-family="Cascadia Code, Consolas, monospace" font-size="22" font-weight="700" fill="#F87171">0</text>
+
+      <rect x="312" y="0" width="144" height="66" rx="8" fill="#1B2532" stroke="#2B3A4D" stroke-width="1"/>
+      <text x="326" y="22" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="10.5" fill="#94A3B8">活跃硬门禁</text>
+      <text x="326" y="50" font-family="Cascadia Code, Consolas, monospace" font-size="22" font-weight="700" fill="#38BDF8">4 / 15</text>
+
+      <rect x="468" y="0" width="140" height="66" rx="8" fill="#1B2532" stroke="#2B3A4D" stroke-width="1"/>
+      <text x="482" y="22" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="10.5" fill="#94A3B8">已自动退役</text>
+      <text x="482" y="50" font-family="Cascadia Code, Consolas, monospace" font-size="22" font-weight="700" fill="#CBD5E1">2</text>
+    </g>
+
+    <!-- AGENTS.md Matrix Preview -->
+    <g transform="translate(20, 168)">
+      <rect width="608" height="172" rx="8" fill="#1B2532" stroke="#2B3A4D" stroke-width="1"/>
+      <text x="16" y="26" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="12" font-weight="700" fill="#E2E8F0">AGENTS.md 红黄绿体检矩阵（示例界面）</text>
+
+      <!-- Row 1 Green -->
+      <rect x="16" y="40" width="54" height="20" rx="10" fill="#0F766E" fill-opacity="0.3"/>
+      <text x="43" y="54" text-anchor="middle" font-family="Cascadia Code, Consolas, monospace" font-size="10" font-weight="700" fill="#34D399">GREEN</text>
+      <text x="82" y="54" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" fill="#E2E8F0">改完 Python 代码必须先过 pytest 再跑发布脚本</text>
+      <text x="592" y="54" text-anchor="end" font-family="Cascadia Code, Consolas, monospace" font-size="10" fill="#5EEAD4">sequence/deny</text>
+
+      <!-- Row 2 Green -->
+      <rect x="16" y="72" width="54" height="20" rx="10" fill="#0F766E" fill-opacity="0.3"/>
+      <text x="43" y="86" text-anchor="middle" font-family="Cascadia Code, Consolas, monospace" font-size="10" font-weight="700" fill="#34D399">GREEN</text>
+      <text x="82" y="86" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" fill="#E2E8F0">禁止直接修改 .env 或密钥文件（含命令行重定向）</text>
+      <text x="592" y="86" text-anchor="end" font-family="Cascadia Code, Consolas, monospace" font-size="10" fill="#5EEAD4">match/deny</text>
+
+      <!-- Row 3 Yellow -->
+      <rect x="16" y="104" width="54" height="20" rx="10" fill="#D97706" fill-opacity="0.28"/>
+      <text x="43" y="118" text-anchor="middle" font-family="Cascadia Code, Consolas, monospace" font-size="10" font-weight="700" fill="#FBBF24">SHADOW</text>
+      <text x="82" y="118" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" fill="#CBD5E1">团队优先使用 uv 而非裸 pip（影子观察中）</text>
+      <text x="592" y="118" text-anchor="end" font-family="Cascadia Code, Consolas, monospace" font-size="10" fill="#FBBF24">match/hint</text>
+
+      <!-- Row 4 Red -->
+      <rect x="16" y="136" width="54" height="20" rx="10" fill="#C2410C" fill-opacity="0.28"/>
+      <text x="43" y="150" text-anchor="middle" font-family="Cascadia Code, Consolas, monospace" font-size="10" font-weight="700" fill="#FB923C">RED</text>
+      <text x="82" y="150" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" fill="#94A3B8">仅停留在文档里的文字条款（尚无可执行门禁保护）</text>
+      <text x="592" y="150" text-anchor="end" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="10" fill="#FB923C">一键立闸</text>
+    </g>
+  </g>
+
+  <!-- ================= RIGHT: 3-LAYER VERSION DRIFT RESILIENCE ================= -->
+  <g transform="translate(710, 30)">
+    <text x="0" y="24" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="16" font-weight="700" fill="#141B24">三层防升级断链（scar doctor）</text>
+    <text x="0" y="46" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="12" fill="#4E5D6C">AI 客户端周周更新改字段，也能稳如磐石</text>
+
+    <!-- Layer 1 -->
+    <g transform="translate(0, 66)">
+      <rect width="376" height="84" rx="10" fill="#FFFFFF" stroke="#0F766E" stroke-width="1.4"/>
+      <circle cx="28" cy="42" r="14" fill="#0F766E"/>
+      <text x="28" y="46" text-anchor="middle" font-family="Cascadia Code, Consolas, monospace" font-size="12" font-weight="700" fill="#FFFFFF">1</text>
+      <text x="54" y="34" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="13.5" font-weight="700" fill="#141B24">行车安全气囊（热路径 0 LLM）</text>
+      <text x="54" y="56" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" fill="#4E5D6C">遇到未知字段立刻放行，绝不卡死编辑器；</text>
+      <text x="54" y="72" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" fill="#4E5D6C">仅记录脱敏后的键名结构到 drift.jsonl</text>
+    </g>
+
+    <!-- Layer 2 -->
+    <g transform="translate(0, 168)">
+      <rect width="376" height="84" rx="10" fill="#FFFFFF" stroke="#141B24" stroke-width="1.4"/>
+      <circle cx="28" cy="42" r="14" fill="#141B24"/>
+      <text x="28" y="46" text-anchor="middle" font-family="Cascadia Code, Consolas, monospace" font-size="12" font-weight="700" fill="#FFFFFF">2</text>
+      <text x="54" y="34" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="13.5" font-weight="700" fill="#141B24">0 元合成拦截自检与能力矩阵</text>
+      <text x="54" y="56" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" fill="#4E5D6C">逐端喂入合成输入验证真能拦住；</text>
+      <text x="54" y="72" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" fill="#4E5D6C">诚实标出各客户端支持与不支持的能力</text>
+    </g>
+
+    <!-- Layer 3 -->
+    <g transform="translate(0, 270)">
+      <rect width="376" height="90" rx="10" fill="#FFFFFF" stroke="#C2410C" stroke-width="1.4"/>
+      <circle cx="28" cy="45" r="14" fill="#C2410C"/>
+      <text x="28" y="49" text-anchor="middle" font-family="Cascadia Code, Consolas, monospace" font-size="12" font-weight="700" fill="#FFFFFF">3</text>
+      <text x="54" y="34" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="13.5" font-weight="700" fill="#141B24">声明式 JSON 补丁辅助修复</text>
+      <text x="54" y="56" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" fill="#4E5D6C">离线调本机大模型生成受校验的字段映射，</text>
+      <text x="54" y="73" font-family="PingFang SC, Microsoft YaHei UI, sans-serif" font-size="11.5" fill="#4E5D6C">回放验真后才生效 · 绝不让 AI 改源码</text>
+    </g>
+  </g>
+</svg>

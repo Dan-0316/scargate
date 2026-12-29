@@ -1,0 +1,585 @@
+"""CLI entrypoint for `scar` (`scargate`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from scargate import __version__
+from scargate.adapters import detect_clients, mount_hooks, unmount_hooks
+from scargate.backtest import backtest_gates_temporal
+from scargate.doctor import render_doctor_terminal, repair_drift_with_llm, run_doctor
+from scargate.dsl import (
+    MAX_ACTIVE_ENFORCE_BUDGET,
+    compile_gates,
+    load_gates_dir,
+    save_gate,
+    trust_project,
+)
+from scargate.importers import SUPPORTED_CLIENTS, load_sessions
+from scargate.lifecycle import (
+    _read_jsonl,
+    apply_lifecycle_transitions,
+    compute_gate_accounting,
+    load_feedback_map,
+    record_feedback,
+)
+from scargate.miner import (
+    archive_soft_preference,
+    extract_stage1_signals,
+    load_soft_preferences,
+    mine_candidate_from_window,
+    parse_agents_md_rules,
+    pin_rule,
+)
+from scargate.providers import ExportPromptProvider, build_provider
+from scargate.report import render_audit_terminal, write_static_report
+
+
+def default_state_dir() -> Path:
+    override = os.environ.get("SCARGATE_HOME")
+    return Path(override) if override else (Path.home() / ".scargate")
+
+
+def _load_all_gates(state_dir: Path, project_dir: Path | None = None) -> list[dict[str, Any]]:
+    gates = load_gates_dir(state_dir / "gates", scope="global")
+    if project_dir is not None:
+        gates.extend(load_gates_dir(project_dir / ".scargate" / "gates", scope="project"))
+    return gates
+
+
+def _current_compiled_mode(state_dir: Path) -> str:
+    comp = state_dir / "compiled_gates.json"
+    if comp.exists():
+        try:
+            return str(json.loads(comp.read_text(encoding="utf-8-sig")).get("mode", "shadow"))
+        except Exception:
+            pass
+    return "shadow"
+
+
+def _build_agents_md_matrix(agents_md: Path | None, gates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not agents_md or not agents_md.exists():
+        return []
+    raw_rules = parse_agents_md_rules(agents_md)
+    by_source = {
+        str((g.get("provenance") or {}).get("agents_md_line") or ""): g
+        for g in gates
+        if (g.get("provenance") or {}).get("agents_md_line")
+    }
+    rows: list[dict[str, Any]] = []
+    for r in raw_rules:
+        linked = by_source.get(str(r["line"]))
+        if linked:
+            st = "green" if linked.get("state") == "enforce" else "yellow"
+            rows.append({**r, "status": st, "gate_id": linked["id"]})
+        else:
+            rows.append({**r, "status": "red", "gate_id": ""})
+    return rows
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    sdir = default_state_dir()
+    clients = [c.strip() for c in args.clients.split(",") if c.strip()]
+    sessions = load_sessions(clients)
+    stage1 = extract_stage1_signals(sessions)
+    proj = Path(args.project) if args.project else None
+    gates = _load_all_gates(sdir, proj)
+    bt = backtest_gates_temporal(gates, sessions, split_ratio=args.split)
+    ledger = _read_jsonl(sdir / "ledger.jsonl")
+    fb_map = load_feedback_map(sdir)
+    accounting = compute_gate_accounting(gates, ledger, state_dir=sdir, feedback_map=fb_map)
+    hook_errors = len(_read_jsonl(sdir / "errors.jsonl"))
+    agents_rows = _build_agents_md_matrix(Path(args.agents_md) if args.agents_md else None, gates)
+    soft_prefs = load_soft_preferences(sdir)
+
+    print(
+        render_audit_terminal(
+            stage1=stage1,
+            backtest=bt,
+            accounting=accounting,
+            agents_md_rows=agents_rows,
+            hook_errors=hook_errors,
+        )
+    )
+    if args.html:
+        out = write_static_report(
+            Path(args.html),
+            stage1=stage1,
+            backtest=bt,
+            accounting=accounting,
+            agents_md_rows=agents_rows,
+            soft_preferences=soft_prefs,
+            hook_errors=hook_errors,
+        )
+        print(f"Static HTML report written to: {out}")
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    sdir = default_state_dir()
+    clients = [c.strip() for c in args.clients.split(",") if c.strip()]
+    sessions = load_sessions(clients)
+    stage1 = extract_stage1_signals(sessions)
+    proj = Path(args.project) if args.project else None
+    gates = _load_all_gates(sdir, proj)
+    bt = backtest_gates_temporal(gates, sessions, split_ratio=args.split)
+    ledger = _read_jsonl(sdir / "ledger.jsonl")
+    fb_map = load_feedback_map(sdir)
+    accounting = compute_gate_accounting(gates, ledger, state_dir=sdir, feedback_map=fb_map)
+    hook_errors = len(_read_jsonl(sdir / "errors.jsonl"))
+    agents_rows = _build_agents_md_matrix(Path(args.agents_md) if args.agents_md else None, gates)
+    soft_prefs = load_soft_preferences(sdir)
+
+    out_path = Path(args.static) if args.static else (sdir / "report.html")
+    written = write_static_report(
+        out_path,
+        stage1=stage1,
+        backtest=bt,
+        accounting=accounting,
+        agents_md_rows=agents_rows,
+        soft_preferences=soft_prefs,
+        hook_errors=hook_errors,
+    )
+    print(f"Static 4-card HTML report written to: {written}")
+    return 0
+
+
+def cmd_backtest(args: argparse.Namespace) -> int:
+    sdir = default_state_dir()
+    clients = [c.strip() for c in args.clients.split(",") if c.strip()]
+    sessions = load_sessions(clients)
+    gates = _load_all_gates(sdir, Path(args.project) if args.project else None)
+    bt = backtest_gates_temporal(gates, sessions, split_ratio=args.split)
+    if args.json:
+        print(json.dumps(bt, ensure_ascii=False, indent=2))
+    else:
+        print(render_audit_terminal(stage1={"funnel": {"sessions_scanned": len(sessions)}}, backtest=bt))
+    return 0
+
+
+def cmd_pin(args: argparse.Namespace) -> int:
+    sdir = default_state_dir()
+    clients = [c.strip() for c in args.clients.split(",") if c.strip()]
+    sessions = load_sessions(clients)
+    if args.export_prompt:
+        provider = ExportPromptProvider(Path(args.export_prompt))
+    else:
+        provider = build_provider({"provider": args.provider, "model": args.model})
+
+    res = pin_rule(args.rule, provider, sessions, scope=args.scope)
+    if not res["enforceable"]:
+        print(f"[Soft preference / not deterministically enforceable]: {res['reason']}")
+        archive_soft_preference(sdir, res["soft_text"], reason=res["reason"])
+        print(f"Archived to personal soft-preference card: {sdir / 'soft_preferences.md'}")
+        return 0
+
+    gate = res["gate"]
+    bt = res["backtest"]
+    print(json.dumps(gate, ensure_ascii=False, indent=2))
+    print(
+        f"\nOffline backtest on {bt['total_sessions']} sessions: "
+        f"{bt['total_hits']} historical hits across {bt['sessions_hit']} sessions."
+    )
+    for sample in bt["sample_hits"][:5]:
+        print(f"  - [{sample['client']}:{sample['session_id']}] {sample['tool']} | {sample['preview']}")
+
+    if args.yes or input("\nSave gate as shadow? [y/N]: ").strip().lower() == "y":
+        gate["state"] = "enforce" if args.enforce else "shadow"
+        target_dir = (Path(args.project) / ".scargate" / "gates") if (args.scope == "project" and args.project) else (sdir / "gates")
+        saved = save_gate(target_dir, gate)
+        compile_gates(sdir, project_dir=Path(args.project) if args.project else None, mode="enforce" if args.enforce else _current_compiled_mode(sdir))
+        print(f"Saved gate to {saved} (state={gate['state']}).")
+    return 0
+
+
+def cmd_mine(args: argparse.Namespace) -> int:
+    sdir = default_state_dir()
+    clients = [c.strip() for c in args.clients.split(",") if c.strip()]
+    sessions = load_sessions(clients)
+    stage1 = extract_stage1_signals(sessions)
+    windows = stage1["correction_windows"][: args.max_windows]
+    print(f"Stage-1 found {len(stage1['correction_windows'])} windows; translating top {len(windows)}...")
+    if args.export_prompt:
+        ExportPromptProvider(Path(args.export_prompt)).complete(json.dumps(windows, ensure_ascii=False, indent=2))
+        return 0
+
+    provider = build_provider({"provider": args.provider, "model": args.model})
+    saved_gates: list[dict[str, Any]] = []
+    soft_cnt = 0
+    skipped_one_off = 0
+    discarded_cnt = 0
+
+    for w in windows:
+        try:
+            out = mine_candidate_from_window(w, provider, sessions)
+        except Exception as e:
+            print(f"  [skip] window {w['window_id']}: {e}")
+            continue
+        status = out["status"]
+        if status == "candidate":
+            g = out["gate"]
+            save_gate(sdir / "gates", g)
+            saved_gates.append(g)
+            print(f"  [candidate] {g['id']} ({g['action']})")
+        elif status == "soft_preference":
+            archive_soft_preference(
+                sdir,
+                out.get("user_message") or w["user_message"],
+                reason=out.get("reason", ""),
+                session_id=w.get("session_id", ""),
+            )
+            soft_cnt += 1
+            print(f"  [soft_preference -> archived] {out.get('reason', '')[:70]}")
+        elif status == "skipped_one_off":
+            skipped_one_off += 1
+            print(f"  [skipped_one_off] {out.get('reason', '')[:70]}")
+        else:
+            discarded_cnt += 1
+            print(f"  [{status}] {out.get('reason', '')[:70]}")
+
+    print(
+        f"\nMining funnel: windows={len(windows)} | candidates={len(saved_gates)} | "
+        f"soft_archived={soft_cnt} | skipped_one_off={skipped_one_off} | discarded={discarded_cnt}"
+    )
+    if saved_gates:
+        bt = backtest_gates_temporal(saved_gates, sessions, split_ratio=args.split)
+        print("\nInstant temporal backtest on mined candidates:")
+        for r in bt["gates"]:
+            print(
+                f"  - {r['gate_id']:<30} train={r['train_hits']}({r['train_sessions']}s) "
+                f"holdout={r['holdout_hits']}({r['holdout_sessions']}s) => {r['verdict']}"
+            )
+    return 0
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    """Interactive single-key review of candidate/shadow gates + auto-demotion sync."""
+    sdir = default_state_dir()
+    proj = Path(args.project) if args.project else None
+    rec = apply_lifecycle_transitions(sdir, project_dir=proj)
+    if rec["transitions"]:
+        print(f"Auto-demoted {len(rec['transitions'])} noisy/drifted gate(s):")
+        for t in rec["transitions"]:
+            print(f"  - {t['gate_id']}: {t['from_state']} -> {t['to_state']} ({t['reason']})")
+
+    gates_dir = (proj / ".scargate" / "gates") if proj else (sdir / "gates")
+    gates = load_gates_dir(gates_dir, scope="project" if proj else "global")
+    to_review = [g for g in gates if g.get("state") in ("candidate", "shadow")]
+    if not to_review:
+        print("No candidate/shadow gates waiting for review.")
+        return 0
+
+    clients = [c.strip() for c in args.clients.split(",") if c.strip()]
+    sessions = load_sessions(clients) if not args.no_backtest else []
+    bt_map = {
+        r["gate_id"]: r
+        for r in (backtest_gates_temporal(to_review, sessions)["gates"] if sessions else [])
+    }
+
+    changed = False
+    for idx, g in enumerate(to_review, 1):
+        bt = bt_map.get(g["id"])
+        print(f"\n[{idx}/{len(to_review)}] {g['id']} (state={g['state']}, action={g['action']}, track={g.get('track')})")
+        print(f"  Reason      : {g.get('reason')}")
+        if g.get("applies_when"):
+            print(f"  Applies when: {json.dumps(g['applies_when'], ensure_ascii=False)}")
+        if bt:
+            print(
+                f"  Backtest    : train={bt['train_hits']} ({bt['train_sessions']}s) | "
+                f"holdout={bt['holdout_hits']} ({bt['holdout_sessions']}s) | verdict={bt['verdict']}"
+            )
+        choice = input("  Action [y=Enforce / s=Shadow / h=Hint / r=Retire / n=Skip / q=Quit]: ").strip().lower()
+        if choice == "q":
+            break
+        if choice == "y":
+            g["state"] = "enforce"
+            save_gate(gates_dir, g)
+            changed = True
+        elif choice == "s":
+            g["state"] = "shadow"
+            save_gate(gates_dir, g)
+            changed = True
+        elif choice == "h":
+            g["action"] = "hint"
+            g["state"] = "enforce"
+            save_gate(gates_dir, g)
+            changed = True
+        elif choice == "r":
+            g["state"] = "retired"
+            g["demotion_reason"] = "Manually retired during scar review"
+            save_gate(gates_dir, g)
+            changed = True
+
+    if changed:
+        out, merged, warns = compile_gates(sdir, project_dir=proj, mode=_current_compiled_mode(sdir))
+        print(f"\nRecompiled {len(merged)} gates -> {out}")
+        for w in warns:
+            print(f"  [warn] {w}")
+    return 0
+
+
+def cmd_reconcile(args: argparse.Namespace) -> int:
+    """Apply sliding-window auto-demotions & drift retirements to disk and recompile."""
+    sdir = default_state_dir()
+    proj = Path(args.project) if args.project else None
+    res = apply_lifecycle_transitions(sdir, project_dir=proj)
+    if not res["transitions"]:
+        print("Lifecycle up to date: 0 demotions triggered.")
+    else:
+        print(f"Applied {len(res['transitions'])} lifecycle demotion(s) and recompiled compiled_gates.json:")
+        for t in res["transitions"]:
+            print(f"  - {t['gate_id']}: {t['from_state']} -> {t['to_state']} ({t['reason']})")
+    return 0
+
+
+def cmd_feedback(args: argparse.Namespace) -> int:
+    sdir = default_state_dir()
+    record_feedback(sdir, args.event_id, args.gate_id, args.label, note=args.note)
+    print(f"Recorded feedback: ({args.gate_id}, {args.event_id}) -> {args.label}")
+    if args.reconcile:
+        apply_lifecycle_transitions(sdir)
+    return 0
+
+
+def cmd_mode(args: argparse.Namespace) -> int:
+    sdir = default_state_dir()
+    proj = Path(args.project) if args.project else None
+    gates_dir = (proj / ".scargate" / "gates") if proj else (sdir / "gates")
+    for f in sorted(gates_dir.glob("*.json")) if gates_dir.exists() else []:
+        g = json.loads(f.read_text(encoding="utf-8-sig"))
+        if g.get("id") == args.gate_id:
+            if args.new_mode == "hint":
+                g["action"] = "hint"
+                g["state"] = "enforce"
+            else:
+                g["state"] = args.new_mode
+            save_gate(gates_dir, g)
+            compile_gates(sdir, project_dir=proj, mode=_current_compiled_mode(sdir))
+            print(f"Updated gate '{args.gate_id}' -> state={g['state']}, action={g['action']}")
+            return 0
+    print(f"Gate '{args.gate_id}' not found in {gates_dir}", file=sys.stderr)
+    return 1
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    sdir = default_state_dir()
+    mode = "enforce" if args.enforce else "shadow"
+    proj = Path(args.project) if args.project else None
+    compiled_path, merged, warns = compile_gates(sdir, project_dir=proj, mode=mode)
+    res = mount_hooks(
+        args.client,
+        state_dir=sdir,
+        project_dir=proj,
+        config_path=Path(args.config_path) if args.config_path else None,
+    )
+    print(f"Mounted scargate ({mode} mode) to {res['client']} -> {res['config_path']}")
+    print(f"Compiled {len(merged)} gates to {compiled_path}")
+    for w in warns:
+        print(f"  [warn] {w}")
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    proj = Path(args.project) if args.project else None
+    res = unmount_hooks(
+        args.client,
+        project_dir=proj,
+        config_path=Path(args.config_path) if args.config_path else None,
+    )
+    print(f"Unmounted {res['removed']} scargate hook entries from {res['config_path']} (user settings preserved).")
+    return 0
+
+
+def cmd_trust(args: argparse.Namespace) -> int:
+    sdir = default_state_dir()
+    proj = Path(args.project_dir).resolve()
+    h = trust_project(sdir, proj)
+    print(f"Trusted project gates at {proj} (sha256 prefix: {h})")
+    return 0
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    from scargate.ui_server import run_ui_server
+
+    run_ui_server(
+        state_dir=default_state_dir(),
+        clients=[c.strip() for c in args.clients.split(",") if c.strip()],
+        agents_md=Path(args.agents_md) if args.agents_md else None,
+        project_dir=Path(args.project) if args.project else None,
+        open_browser=not args.no_browser,
+    )
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    sdir = default_state_dir()
+    gates = _load_all_gates(sdir)
+    enforced = [g for g in gates if g.get("state") == "enforce"]
+    errors = len(_read_jsonl(sdir / "errors.jsonl"))
+    drifts = len(_read_jsonl(sdir / "drift.jsonl"))
+    soft = load_soft_preferences(sdir)
+    print(f"scargate v{__version__} | state_dir={sdir} | mode={_current_compiled_mode(sdir)}")
+    print(
+        f"Gates: total={len(gates)} | enforce={len(enforced)}/{MAX_ACTIVE_ENFORCE_BUDGET} | "
+        f"soft_prefs={len(soft)} | hook_errors={errors} | schema_drift={drifts}"
+    )
+    print("Detected clients:")
+    for c in detect_clients():
+        print(
+            f"  - {c['client']:<11} [{c['support_level']:<12}] installed={c['installed']} "
+            f"mounted={c['mounted']} config={c['config_path']}"
+        )
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    sdir = default_state_dir()
+    proj = Path(args.project) if args.project else None
+    rep = run_doctor(sdir, project_dir=proj)
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+    else:
+        print(render_doctor_terminal(rep))
+    if args.repair:
+        if rep["drift_count"] == 0:
+            print("No schema drift recorded; nothing to repair.")
+            return 0
+        provider = build_provider({"provider": args.provider, "model": args.model})
+        res = repair_drift_with_llm(sdir, provider, apply=False)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if res.get("status") == "preview_verified":
+            if args.yes or input("\nApply verified client_overrides.json patch? [y/N]: ").strip().lower() == "y":
+                from scargate.adapters import _atomic_write_text
+
+                out = sdir / "client_overrides.json"
+                _atomic_write_text(out, json.dumps(res["merged"], ensure_ascii=False, indent=2) + "\n")
+                print(f"Saved verified overrides -> {out}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="scar", description="scargate — Turn AI coding corrections into executable hook gates")
+    p.add_argument("--version", action="version", version=f"scargate {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    pa = sub.add_parser("audit", help="Zero-mutation read-only audit of history & AGENTS.md")
+    pa.add_argument("--clients", default=",".join(SUPPORTED_CLIENTS))
+    pa.add_argument("--agents-md", default="")
+    pa.add_argument("--project", default="")
+    pa.add_argument("--split", type=float, default=0.7)
+    pa.add_argument("--html", default="")
+    pa.set_defaults(func=cmd_audit)
+
+    pr = sub.add_parser("report", help="Export single-file 4-card static HTML dashboard")
+    pr.add_argument("--static", default="")
+    pr.add_argument("--clients", default=",".join(SUPPORTED_CLIENTS))
+    pr.add_argument("--agents-md", default="")
+    pr.add_argument("--project", default="")
+    pr.add_argument("--split", type=float, default=0.7)
+    pr.set_defaults(func=cmd_report)
+
+    pb = sub.add_parser("backtest", help="Offline temporal-split backtest of gates ($0 LLM cost)")
+    pb.add_argument("--clients", default=",".join(SUPPORTED_CLIENTS))
+    pb.add_argument("--project", default="")
+    pb.add_argument("--split", type=float, default=0.7)
+    pb.add_argument("--json", action="store_true")
+    pb.set_defaults(func=cmd_backtest)
+
+    pm = sub.add_parser("mine", help="Two-stage mining of candidate gates from local sessions")
+    pm.add_argument("--clients", default=",".join(SUPPORTED_CLIENTS))
+    pm.add_argument("--provider", default="auto")
+    pm.add_argument("--model", default="fast")
+    pm.add_argument("--max-windows", type=int, default=12)
+    pm.add_argument("--split", type=float, default=0.7)
+    pm.add_argument("--export-prompt", default="")
+    pm.set_defaults(func=cmd_mine)
+
+    pp = sub.add_parser("pin", help="Compile a natural-language rule and backtest it immediately")
+    pp.add_argument("rule")
+    pp.add_argument("--clients", default=",".join(SUPPORTED_CLIENTS))
+    pp.add_argument("--scope", choices=("global", "project"), default="global")
+    pp.add_argument("--project", default="")
+    pp.add_argument("--provider", default="auto")
+    pp.add_argument("--model", default="fast")
+    pp.add_argument("--export-prompt", default="")
+    pp.add_argument("--enforce", action="store_true")
+    pp.add_argument("-y", "--yes", action="store_true")
+    pp.set_defaults(func=cmd_pin)
+
+    prv = sub.add_parser("review", help="Interactive single-key review of candidate/shadow gates")
+    prv.add_argument("--clients", default=",".join(SUPPORTED_CLIENTS))
+    prv.add_argument("--project", default="")
+    prv.add_argument("--no-backtest", action="store_true")
+    prv.set_defaults(func=cmd_review)
+
+    prec = sub.add_parser("reconcile", help="Apply sliding-window auto-demotions & drift retirements to disk")
+    prec.add_argument("--project", default="")
+    prec.set_defaults(func=cmd_reconcile)
+
+    pfb = sub.add_parser("feedback", help="Mark a ledger event as false_positive or true_save")
+    pfb.add_argument("gate_id")
+    pfb.add_argument("event_id")
+    pfb.add_argument("label", choices=("false_positive", "true_save", "mute"))
+    pfb.add_argument("--note", default="")
+    pfb.add_argument("--reconcile", action="store_true")
+    pfb.set_defaults(func=cmd_feedback)
+
+    pmd = sub.add_parser("mode", help="Switch a gate state/mode (enforce|shadow|hint|retired)")
+    pmd.add_argument("gate_id")
+    pmd.add_argument("new_mode", choices=("enforce", "shadow", "hint", "retired"))
+    pmd.add_argument("--project", default="")
+    pmd.set_defaults(func=cmd_mode)
+
+    pi = sub.add_parser("init", help="Idempotently mount scargate hooks (defaults to --shadow)")
+    pi.add_argument("--client", choices=("qoder", "claude", "antigravity", "agy", "codex"), default="qoder")
+    pi.add_argument("--shadow", action="store_true")
+    pi.add_argument("--enforce", action="store_true")
+    pi.add_argument("--project", default="")
+    pi.add_argument("--config-path", default="")
+    pi.set_defaults(func=cmd_init)
+
+    pu = sub.add_parser("uninstall", help="Losslessly remove only scargate-managed hook entries")
+    pu.add_argument("--client", choices=("qoder", "claude", "antigravity", "agy", "codex"), default="qoder")
+    pu.add_argument("--project", default="")
+    pu.add_argument("--config-path", default="")
+    pu.set_defaults(func=cmd_uninstall)
+
+    pt = sub.add_parser("trust", help="Trust project `.scargate/gates/` by content hash")
+    pt.add_argument("project_dir", nargs="?", default=".")
+    pt.set_defaults(func=cmd_trust)
+
+    pui = sub.add_parser("ui", help="Launch on-demand local 4-tab console (127.0.0.1, one-time token)")
+    pui.add_argument("--clients", default=",".join(SUPPORTED_CLIENTS))
+    pui.add_argument("--agents-md", default="")
+    pui.add_argument("--project", default="")
+    pui.add_argument("--no-browser", action="store_true")
+    pui.set_defaults(func=cmd_ui)
+
+    ps = sub.add_parser("status", help="Show detected clients, gate budget, and hook health")
+    ps.set_defaults(func=cmd_status)
+
+    pdoc = sub.add_parser("doctor", help="0-LLM harness self-test, capability matrix & drift diagnostics")
+    pdoc.add_argument("--project", default="")
+    pdoc.add_argument("--json", action="store_true")
+    pdoc.add_argument("--repair", action="store_true", help="Offline LLM-assisted repair for logged drift.jsonl")
+    pdoc.add_argument("--provider", default="auto")
+    pdoc.add_argument("--model", default="fast")
+    pdoc.add_argument("-y", "--yes", action="store_true")
+    pdoc.set_defaults(func=cmd_doctor)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
