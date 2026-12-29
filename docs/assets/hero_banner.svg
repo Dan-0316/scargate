@@ -1,0 +1,200 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 560" width="1280" height="560" role="img" aria-label="scargate Architectural Precision Gate — Turn recurring AI corrections into millisecond hook gates">
+  <defs>
+    <!-- Deep obsidian architectural canvas -->
+    <linearGradient id="bgObsidian" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090C10"/>
+      <stop offset="55%" stop-color="#0E131A"/>
+      <stop offset="100%" stop-color="#0A1117"/>
+    </linearGradient>
+
+    <!-- Subtle optical teal ambient glow behind the precision gate -->
+    <radialGradient id="ambientTeal" cx="56%" cy="48%" r="44%">
+      <stop offset="0%" stop-color="#14B8A6" stop-opacity="0.18"/>
+      <stop offset="48%" stop-color="#0D7377" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0B0F14" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle warm amber intercept glow -->
+    <radialGradient id="sparkGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FB923C" stop-opacity="0.95"/>
+      <stop offset="35%" stop-color="#EA580C" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#EA580C" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Architectural aluminum bevel -->
+    <linearGradient id="metalTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F1F5F9"/>
+      <stop offset="55%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="metalSide" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#273240"/>
+      <stop offset="100%" stop-color="#111720"/>
+    </linearGradient>
+    <linearGradient id="metalFront" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E2733"/>
+      <stop offset="100%" stop-color="#0D1219"/>
+    </linearGradient>
+
+    <!-- Frosted optical teal glass pane -->
+    <linearGradient id="glassPane" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#5EEAD4" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#14B8A6" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0F766E" stop-opacity="0.32"/>
+    </linearGradient>
+
+    <!-- Luminous optical workflow streams -->
+    <linearGradient id="flowTeal" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.05"/>
+      <stop offset="45%" stop-color="#5EEAD4" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#99F6E4" stop-opacity="0.2"/>
+    </linearGradient>
+    <linearGradient id="flowAmber" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FB923C" stop-opacity="0.12"/>
+      <stop offset="70%" stop-color="#FB923C" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#FDBA74" stop-opacity="1"/>
+    </linearGradient>
+    <linearGradient id="flowRedirect" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.95"/>
+      <stop offset="65%" stop-color="#5EEAD4" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#5EEAD4" stop-opacity="0.1"/>
+    </linearGradient>
+
+    <!-- Isometric architectural drafting grid -->
+    <pattern id="isoGrid" width="80" height="46.188" patternUnits="userSpaceOnUse">
+      <path d="M 0 23.094 L 40 0 L 80 23.094 L 40 46.188 Z" fill="none" stroke="#94A3B8" stroke-opacity="0.065" stroke-width="0.7"/>
+    </pattern>
+
+    <filter id="softGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Canvas & Drafting Field -->
+  <rect width="1280" height="560" fill="url(#bgObsidian)"/>
+  <rect width="1280" height="560" fill="url(#isoGrid)"/>
+  <rect width="1280" height="560" fill="url(#ambientTeal)"/>
+
+  <!-- Subtle architectural frame marks -->
+  <line x1="48" y1="48" x2="1232" y2="48" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="0.8"/>
+  <line x1="48" y1="512" x2="1232" y2="512" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="0.8"/>
+
+  <!-- Top left & right editorial index -->
+  <text x="48" y="34" font-family="Georgia, 'Times New Roman', serif" font-size="18" letter-spacing="2.2" fill="#FFFFFF" fill-opacity="0.92">scargate</text>
+  <text x="1232" y="34" text-anchor="end" font-family="Inter, 'Segoe UI', sans-serif" font-size="10.5" letter-spacing="2" fill="#94A3B8">PRECISION HOOK GATE ARCHITECTURE  /  v1.0</text>
+
+  <!-- ================= PASSING CLEAN WORKFLOW STREAMS (BEHIND FRONT PILLAR) ================= -->
+  <!-- Guide rails on isometric floor (slope = -0.57735) -->
+  <line x1="170" y1="468" x2="1080" y2="96" stroke="#2DD4BF" stroke-opacity="0.14" stroke-width="1"/>
+  <line x1="210" y1="490" x2="1120" y2="118" stroke="#2DD4BF" stroke-opacity="0.14" stroke-width="1"/>
+
+  <!-- 3 Smooth Luminous Teal Streams Passing Cleanly Through Open Lane -->
+  <line x1="150" y1="454" x2="1050" y2="86" stroke="url(#flowTeal)" stroke-width="2.2" filter="url(#softGlow)"/>
+  <line x1="186" y1="474" x2="1086" y2="106" stroke="url(#flowTeal)" stroke-width="3" filter="url(#softGlow)"/>
+  <line x1="222" y1="494" x2="1122" y2="126" stroke="url(#flowTeal)" stroke-width="1.6"/>
+
+  <!-- ================= BACK ISOMETRIC GATE MONOLITH ================= -->
+  <g transform="translate(0, -10)">
+    <!-- Soft floor contact shadow -->
+    <polygon points="392,268 552,192 612,226 452,302" fill="#000000" fill-opacity="0.45"/>
+
+    <!-- Back Pillar Left Face -->
+    <polygon points="416,134 452,155 452,292 416,271" fill="url(#metalFront)" stroke="#64748B" stroke-opacity="0.45" stroke-width="0.9"/>
+    <!-- Back Pillar Right Face -->
+    <polygon points="452,155 596,86 596,223 452,292" fill="url(#metalSide)" stroke="#64748B" stroke-opacity="0.4" stroke-width="0.9"/>
+    <!-- Back Pillar Brushed Aluminum Top Cap -->
+    <polygon points="416,134 560,65 596,86 452,155" fill="url(#metalTop)" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="0.9"/>
+    <!-- Recessed Dark Optical Window on Back Pillar -->
+    <polygon points="468,162 580,108 580,214 468,268" fill="#091018" stroke="#2DD4BF" stroke-opacity="0.35" stroke-width="0.9"/>
+    <polygon points="476,166 572,120 572,208 476,254" fill="url(#glassPane)"/>
+    <!-- Precision Status LEDs on Top Cap -->
+    <line x1="444" y1="132" x2="458" y2="125" stroke="#0F172A" stroke-width="2" stroke-linecap="round"/>
+    <line x1="452" y1="136" x2="466" y2="129" stroke="#0F172A" stroke-width="2" stroke-linecap="round"/>
+    <circle cx="476" cy="126" r="2.2" fill="#14B8A6"/>
+
+    <!-- Back Translucent Glass Gate Flap (Open/Angled) -->
+    <polygon points="528,158 582,190 582,254 528,222" fill="url(#glassPane)" stroke="#5EEAD4" stroke-opacity="0.7" stroke-width="1.1"/>
+    <line x1="528" y1="158" x2="528" y2="222" stroke="#E2E8F0" stroke-width="2.6"/>
+  </g>
+
+  <!-- ================= FRONT ISOMETRIC GATE MONOLITH ================= -->
+  <g transform="translate(154, 84)">
+    <!-- Floor contact shadow -->
+    <polygon points="392,268 552,192 612,226 452,302" fill="#000000" fill-opacity="0.52"/>
+
+    <!-- Front Glass Flap (Cleanly Mounted on Inner Side) -->
+    <polygon points="452,155 398,124 398,188 452,219" fill="url(#glassPane)" stroke="#5EEAD4" stroke-opacity="0.75" stroke-width="1.1"/>
+
+    <!-- Front Pillar Left Face -->
+    <polygon points="416,134 452,155 452,292 416,271" fill="url(#metalFront)" stroke="#94A3B8" stroke-opacity="0.5" stroke-width="0.9"/>
+    <!-- Front Pillar Right Face -->
+    <polygon points="452,155 596,86 596,223 452,292" fill="url(#metalSide)" stroke="#64748B" stroke-opacity="0.45" stroke-width="0.9"/>
+    <!-- Front Pillar Brushed Aluminum Top Cap -->
+    <polygon points="416,134 560,65 596,86 452,155" fill="url(#metalTop)" stroke="#FFFFFF" stroke-opacity="0.75" stroke-width="1"/>
+    <!-- Optical Sensor Pad on Top Cap -->
+    <polygon points="434,132 454,122 468,130 448,140" fill="#0F172A" stroke="#2DD4BF" stroke-opacity="0.55" stroke-width="0.8"/>
+
+    <!-- Recessed Dark Optical Window -->
+    <polygon points="468,162 580,108 580,214 468,268" fill="#081018" stroke="#2DD4BF" stroke-opacity="0.42" stroke-width="0.9"/>
+    <polygon points="476,166 572,120 572,208 476,254" fill="url(#glassPane)"/>
+    <!-- Internal Vertical Bar -->
+    <line x1="522" y1="143" x2="522" y2="233" stroke="#94A3B8" stroke-opacity="0.55" stroke-width="2"/>
+  </g>
+
+  <!-- ================= FOREGROUND SENSOR BAR & AMBER -> TEAL REDIRECTION ================= -->
+  <g>
+    <!-- Incoming Violating Amber Trajectory (e.g., direct .env edit or untested deploy) -->
+    <line x1="590" y1="482" x2="778" y2="394" stroke="url(#flowAmber)" stroke-width="2.4" filter="url(#softGlow)"/>
+    <line x1="654" y1="488" x2="778" y2="394" stroke="#FB923C" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="4 4"/>
+
+    <!-- Precision Sensor Module -->
+    <polygon points="766,386 894,322 918,336 790,400" fill="url(#metalTop)" stroke="#FFFFFF" stroke-opacity="0.75" stroke-width="0.9"/>
+    <polygon points="766,386 790,400 790,418 766,404" fill="#1E293B" stroke="#94A3B8" stroke-opacity="0.5" stroke-width="0.8"/>
+    <polygon points="790,400 918,336 918,354 790,418" fill="#0F172A" stroke="#64748B" stroke-opacity="0.45" stroke-width="0.8"/>
+    <!-- Optical Lens Window on Sensor Top -->
+    <polygon points="802,374 886,332 900,340 816,382" fill="#0B131E" stroke="#2DD4BF" stroke-opacity="0.65" stroke-width="0.9"/>
+    <polygon points="806,374 884,335 895,341 817,380" fill="url(#glassPane)"/>
+
+    <!-- Intercept Point Reticle + Glow -->
+    <circle cx="778" cy="394" r="24" fill="url(#sparkGlow)"/>
+    <circle cx="778" cy="394" r="4" fill="#FFF7ED"/>
+    <polygon points="778,381 791,394 778,407 765,394" fill="none" stroke="#FDBA74" stroke-width="1.1"/>
+
+    <!-- Cleanly Redirected Compliant Teal Track Exiting Sensor -->
+    <line x1="906" y1="330" x2="1192" y2="188" stroke="url(#flowRedirect)" stroke-width="2.6" filter="url(#softGlow)"/>
+    <circle cx="906" cy="330" r="3.5" fill="#5EEAD4"/>
+  </g>
+
+  <!-- ================= ARCHITECTURAL CALLOUT ANNOTATIONS (MINIMAL SWISS LINES) ================= -->
+  <!-- Left Callout: Normal Workflow (surgically anchored on stream at x=258, y=410) -->
+  <g font-family="Inter, 'PingFang SC', 'Microsoft YaHei UI', sans-serif">
+    <line x1="258" y1="410" x2="258" y2="252" stroke="#5EEAD4" stroke-opacity="0.5" stroke-width="0.9" stroke-dasharray="2 3"/>
+    <line x1="68" y1="252" x2="258" y2="252" stroke="#5EEAD4" stroke-opacity="0.35" stroke-width="0.9"/>
+    <circle cx="258" cy="410" r="3.5" fill="#5EEAD4"/>
+    <text x="68" y="196" font-size="11" letter-spacing="1.4" fill="#5EEAD4" font-weight="500">NORMAL WORKFLOW</text>
+    <text x="68" y="219" font-size="14.5" fill="#FFFFFF" font-weight="400">正常开发全程静音放行</text>
+    <text x="68" y="240" font-size="11.5" fill="#94A3B8">0 上下文 Token 占位 · 零打扰</text>
+  </g>
+
+  <!-- Right Callout: Intercept & Redirect (surgically anchored on sensor bar at x=838, y=364) -->
+  <g font-family="Inter, 'PingFang SC', 'Microsoft YaHei UI', sans-serif">
+    <line x1="838" y1="364" x2="928" y2="438" stroke="#FB923C" stroke-opacity="0.6" stroke-width="0.9"/>
+    <line x1="928" y1="438" x2="1196" y2="438" stroke="#FB923C" stroke-opacity="0.35" stroke-width="0.9"/>
+    <circle cx="838" cy="364" r="3.5" fill="#FB923C"/>
+    <text x="936" y="427" font-size="11" letter-spacing="1.4" fill="#FDBA74" font-weight="500">PRE-TOOL INTERCEPT · ~30MS</text>
+    <text x="936" y="460" font-size="14.5" fill="#FFFFFF" font-weight="400">越线瞬间拦下并引导改对</text>
+    <text x="936" y="480" font-size="11.5" fill="#94A3B8">仅合规完工后计入 Verified Save</text>
+  </g>
+
+  <!-- Bottom Minimal Telemetry Footer -->
+  <g font-family="Inter, 'Segoe UI', sans-serif" font-size="10.5" letter-spacing="1.6" fill="#94A3B8">
+    <text x="48" y="538">0 DAEMON</text>
+    <text x="190" y="538">0 VECTOR DB</text>
+    <text x="358" y="538">0 CONTEXT TOKENS</text>
+    <text x="1232" y="538" text-anchor="end" fill="#CBD5E1">CLAUDE CODE  ·  QODER CLI  ·  ANTIGRAVITY</text>
+  </g>
+</svg>

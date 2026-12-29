@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 520" width="1280" height="520" role="img" aria-label="On-Demand 4-Tab Local Console and Three-Layer Harness Version-Drift Armor">
+  <rect width="1280" height="520" fill="#FFFFFF"/>
+  <rect x="0.75" y="0.75" width="1278.5" height="518.5" fill="none" stroke="#E5E7EB" stroke-width="1.2"/>
+
+  <!-- Header -->
+  <text x="44" y="44" font-family="Georgia, 'Noto Serif SC', serif" font-size="22" font-weight="400" fill="#0D1116">平时零后台的按需控制台 × 三层防升级断链</text>
+  <text x="44" y="68" font-family="Inter, 'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12.5" fill="#64748B">想看战报随时呼出纯本地 4 标签页面，Ctrl+C 退出零残留；AI 客户端周周更新改字段也不卡死编辑器</text>
+  <line x1="44" y1="88" x2="1236" y2="88" stroke="#0D1116" stroke-width="1"/>
+
+  <!-- ================= LEFT: MACOS DARK-GLASS 4-TAB CONSOLE ================= -->
+  <g transform="translate(44, 114)">
+    <rect width="748" height="372" rx="10" fill="#0B0F14" stroke="#1E293B" stroke-width="1.2"/>
+    <!-- Minimal Window Chrome -->
+    <circle cx="22" cy="22" r="4.5" fill="#334155"/>
+    <circle cx="38" cy="22" r="4.5" fill="#334155"/>
+    <circle cx="54" cy="22" r="4.5" fill="#334155"/>
+    <rect x="210" y="11" width="328" height="22" rx="11" fill="#141B24" stroke="#243040"/>
+    <text x="374" y="26" text-anchor="middle" font-family="Cascadia Code, Consolas, monospace" font-size="10.5" fill="#94A3B8">127.0.0.1 · Ephemeral Token · 0 Daemons</text>
+    <line x1="0" y1="42" x2="748" y2="42" stroke="#1E293B"/>
+
+    <!-- 4 Crisp Navigation Tabs -->
+    <g transform="translate(22, 56)" font-family="Inter, 'PingFang SC', sans-serif" font-size="12">
+      <rect x="0" y="0" width="150" height="30" rx="5" fill="#0D6E6E"/>
+      <text x="75" y="19" text-anchor="middle" font-weight="600" fill="#FFFFFF">功劳与体检总览</text>
+
+      <rect x="160" y="0" width="144" height="30" rx="5" fill="#141B24" stroke="#243040"/>
+      <text x="232" y="19" text-anchor="middle" fill="#CBD5E1">门禁四泳道控制</text>
+
+      <rect x="314" y="0" width="156" height="30" rx="5" fill="#141B24" stroke="#243040"/>
+      <text x="392" y="19" text-anchor="middle" fill="#CBD5E1">一句话进化实验室</text>
+
+      <rect x="480" y="0" width="136" height="30" rx="5" fill="#141B24" stroke="#243040"/>
+      <text x="548" y="19" text-anchor="middle" fill="#CBD5E1">客户端与自检</text>
+    </g>
+
+    <!-- 4 Clean Metric Cards + Mini Sparkline -->
+    <g transform="translate(22, 102)">
+      <rect x="0" y="0" width="168" height="76" rx="6" fill="#121821" stroke="#1F2B3A"/>
+      <text x="14" y="23" font-family="Inter, 'PingFang SC', sans-serif" font-size="11.5" fill="#94A3B8">真实挽救 (Verified Saves)</text>
+      <text x="14" y="57" font-family="Georgia, serif" font-size="28" fill="#5EEAD4">14</text>
+      <polyline points="86,54 102,48 118,50 134,39 152,32" fill="none" stroke="#2DD4BF" stroke-width="1.8" stroke-linecap="round"/>
+
+      <rect x="180" y="0" width="168" height="76" rx="6" fill="#121821" stroke="#1F2B3A"/>
+      <text x="194" y="23" font-family="Inter, 'PingFang SC', sans-serif" font-size="11.5" fill="#94A3B8">诚实披露误拦 (FP)</text>
+      <text x="194" y="57" font-family="Georgia, serif" font-size="28" fill="#FFFFFF">0</text>
+      <text x="224" y="55" font-family="Inter, sans-serif" font-size="11" fill="#64748B">0.0% 跨任务误伤</text>
+
+      <rect x="360" y="0" width="168" height="76" rx="6" fill="#121821" stroke="#1F2B3A"/>
+      <text x="374" y="23" font-family="Inter, 'PingFang SC', sans-serif" font-size="11.5" fill="#94A3B8">活跃硬门禁预算</text>
+      <text x="374" y="57" font-family="Georgia, serif" font-size="28" fill="#FFFFFF">4</text>
+      <text x="398" y="55" font-family="Inter, sans-serif" font-size="12.5" fill="#64748B">/ 15 上限</text>
+
+      <rect x="540" y="0" width="164" height="76" rx="6" fill="#121821" stroke="#1F2B3A"/>
+      <text x="554" y="23" font-family="Inter, 'PingFang SC', sans-serif" font-size="11.5" fill="#94A3B8">自动退役坟场</text>
+      <text x="554" y="57" font-family="Georgia, serif" font-size="28" fill="#94A3B8">2</text>
+      <text x="578" y="55" font-family="Inter, sans-serif" font-size="11" fill="#64748B">已归档老规矩</text>
+    </g>
+
+    <!-- AGENTS.md Red/Yellow/Green Audit Table -->
+    <g transform="translate(22, 194)">
+      <rect width="704" height="158" rx="6" fill="#121821" stroke="#1F2B3A"/>
+      <text x="16" y="26" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" font-weight="600" fill="#E2E8F0">AGENTS.md 红黄绿体检矩阵（示例视图）</text>
+      <line x1="16" y1="38" x2="688" y2="38" stroke="#1F2B3A"/>
+
+      <!-- Green 1 -->
+      <circle cx="24" cy="59" r="4.5" fill="#2DD4BF"/>
+      <text x="38" y="64" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" fill="#F1F5F9">改完 Python 代码必须先通过 pytest 才允许执行发布检查脚本</text>
+      <text x="688" y="64" text-anchor="end" font-family="Cascadia Code, monospace" font-size="11.2" fill="#5EEAD4">ENFORCE · sequence</text>
+      <line x1="16" y1="76" x2="688" y2="76" stroke="#1F2B3A" stroke-opacity="0.6"/>
+
+      <!-- Green 2 -->
+      <circle cx="24" cy="95" r="4.5" fill="#2DD4BF"/>
+      <text x="38" y="100" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" fill="#F1F5F9">严禁直接修改 .env 或密钥文件（含命令行重定向写入）</text>
+      <text x="688" y="100" text-anchor="end" font-family="Cascadia Code, monospace" font-size="11.2" fill="#5EEAD4">ENFORCE · dual-guard</text>
+      <line x1="16" y1="112" x2="688" y2="112" stroke="#1F2B3A" stroke-opacity="0.6"/>
+
+      <!-- Red advisory -->
+      <circle cx="24" cy="132" r="4.5" fill="#FB923C"/>
+      <text x="38" y="137" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" fill="#94A3B8">仅停留在文档中的文字条款（尚无可执行门禁兜底）</text>
+      <text x="688" y="137" text-anchor="end" font-family="Inter, 'PingFang SC', sans-serif" font-size="11.8" fill="#FDBA74">一键编译并回测 →</text>
+    </g>
+  </g>
+
+  <!-- ================= RIGHT: 3-LAYER VERSION-DRIFT PROTECTION ================= -->
+  <g transform="translate(822, 114)">
+    <text x="0" y="14" font-family="Inter, sans-serif" font-size="12" letter-spacing="1.4" font-weight="600" fill="#0D6E6E">SCAR DOCTOR · 三层防版本漂移</text>
+
+    <!-- Layer 01 -->
+    <g transform="translate(0, 34)">
+      <line x1="0" y1="0" x2="414" y2="0" stroke="#0D6E6E" stroke-width="1.8"/>
+      <text x="0" y="29" font-family="Georgia, serif" font-size="19" fill="#0D6E6E">01</text>
+      <text x="34" y="28" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="16" font-weight="600" fill="#0D1116">行车安全气囊（热路径 0 LLM）</text>
+      <text x="34" y="52" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">客户端升级改字段时自动放行，绝不卡死编辑器；</text>
+      <text x="34" y="73" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#64748B">仅静默记录脱敏键名结构到 drift.jsonl。</text>
+    </g>
+
+    <!-- Layer 02 -->
+    <g transform="translate(0, 148)">
+      <line x1="0" y1="0" x2="414" y2="0" stroke="#0D1116" stroke-width="1.4"/>
+      <text x="0" y="29" font-family="Georgia, serif" font-size="19" fill="#0D1116">02</text>
+      <text x="34" y="28" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="16" font-weight="600" fill="#0D1116">0 元合成拦截自检与能力矩阵</text>
+      <text x="34" y="52" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">向全部 4 个客户端喂入合成违规输入验证真拦下；</text>
+      <text x="34" y="73" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#64748B">诚实标明支持与不支持边界，绝不静默失效。</text>
+    </g>
+
+    <!-- Layer 03 -->
+    <g transform="translate(0, 262)">
+      <line x1="0" y1="0" x2="414" y2="0" stroke="#94A3B8" stroke-width="1.4"/>
+      <text x="0" y="29" font-family="Georgia, serif" font-size="19" fill="#475569">03</text>
+      <text x="34" y="28" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="16" font-weight="600" fill="#0D1116">本机大模型 JSON 映射补丁修复</text>
+      <text x="34" y="52" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">离线按需生成严格 Schema 校验的字段映射补丁，</text>
+      <text x="34" y="73" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#0D6E6E">先回放验真再经你确认生效 · 绝不改源码。</text>
+    </g>
+  </g>
+</svg>
