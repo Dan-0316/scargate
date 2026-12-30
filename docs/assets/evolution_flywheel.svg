@@ -22,7 +22,7 @@
 
   <!-- ================= LEFT: v1.0 CLOSED-LOOP SELF-EVOLUTION FLYWHEEL (780px) ================= -->
   <g transform="translate(44, 126)">
-    <text x="0" y="0" font-family="Inter, 'PingFang SC', sans-serif" font-size="12" letter-spacing="1.4" font-weight="600" fill="#0D6E6E">v1.0 LIVE NOW · 五步闭环自我进化</text>
+    <text x="0" y="0" font-family="Inter, 'PingFang SC', sans-serif" font-size="12" letter-spacing="1.4" font-weight="600" fill="#0D6E6E">v1.2 LIVE NOW · 自进化与安全缩窄闭环</text>
 
     <!-- Subtle concentric architectural orbit ring -->
     <circle cx="366" cy="210" r="142" fill="none" stroke="#E5E7EB" stroke-width="1" stroke-dasharray="3 4"/>
@@ -61,16 +61,16 @@
     <!-- NODE 04: Bottom-Left (286, 332) -->
     <circle cx="286" cy="332" r="15" fill="#FFFFFF" stroke="#0D6E6E" stroke-width="1.5"/>
     <text x="286" y="336.5" text-anchor="middle" font-family="Georgia, serif" font-size="12" fill="#0D6E6E">04</text>
-    <text x="258" y="322" text-anchor="end" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="15.5" font-weight="600" fill="#0D1116">严格 5 条件记功</text>
-    <text x="258" y="342" text-anchor="end" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" fill="#475569">仅 AI 改对完工计 Verified Save</text>
-    <text x="258" y="361" text-anchor="end" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" fill="#64748B">绝不把误拦包装成战绩</text>
+    <text x="258" y="322" text-anchor="end" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="15.5" font-weight="600" fill="#0D1116">严格记功与证据回溯</text>
+    <text x="258" y="342" text-anchor="end" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" fill="#475569">5 条件核验 Verified Save · 不虚报误拦</text>
+    <text x="258" y="361" text-anchor="end" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" fill="#64748B">scar explain 只读回放完整因果链</text>
 
     <!-- NODE 05: Left (228, 180) -->
     <circle cx="228" cy="180" r="15" fill="#F1F5F9" stroke="#64748B" stroke-width="1.4"/>
     <text x="228" y="184.5" text-anchor="middle" font-family="Georgia, serif" font-size="12" fill="#475569">05</text>
-    <text x="200" y="168" text-anchor="end" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="15.5" font-weight="600" fill="#0D1116">漂移感知与退役</text>
-    <text x="200" y="188" text-anchor="end" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" fill="#475569">误拦超标或连续放行 ≥4 次</text>
-    <text x="200" y="207" text-anchor="end" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" fill="#64748B">自动降级并归档退役坟场</text>
+    <text x="200" y="168" text-anchor="end" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="15.5" font-weight="600" fill="#0D1116">安全缩窄与自动退役</text>
+    <text x="200" y="188" text-anchor="end" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" fill="#475569">0 元单调缩窄 (scar refine) + 回滚</text>
+    <text x="200" y="207" text-anchor="end" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" fill="#64748B">长期放行或误拦超标自动降级退场</text>
   </g>
 
   <!-- Center Architectural Vertical Hairline -->
@@ -83,20 +83,20 @@
     <!-- Vertical Timeline Spine -->
     <line x1="9" y1="48" x2="9" y2="362" stroke="#D1D5DB" stroke-width="1.2"/>
 
-    <!-- Stage 1: v1.0 Live -->
+    <!-- Stage 1: v1.2 Live -->
     <circle cx="9" cy="52" r="6.5" fill="#0D6E6E"/>
-    <text x="28" y="48" font-family="Inter, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1" fill="#0D6E6E">v1.0 · LIVE NOW</text>
-    <text x="28" y="70" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="16" font-weight="600" fill="#0D1116">个人闭环护栏与三层防漂移</text>
-    <text x="28" y="92" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">挖掘 → 回测 → 拦截 → 退役全链路跑通；</text>
-    <text x="28" y="112" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#64748B">原生支持 Claude Code / Qoder / Antigravity</text>
+    <text x="28" y="48" font-family="Inter, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1" fill="#0D6E6E">v1.2 · LIVE NOW</text>
+    <text x="28" y="70" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="16" font-weight="600" fill="#0D1116">个人闭环护栏 · 证据回溯 · 安全缩窄</text>
+    <text x="28" y="92" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">四端正式支持：Claude / Qoder / AGY / Codex</text>
+    <text x="28" y="112" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#64748B">已上线桌面级控制台、scar explain 与 scar refine</text>
 
-    <!-- Stage 2: v1.2-v1.5 Coming Soon -->
+    <!-- Stage 2: v1.3-v1.5 Coming Soon -->
     <circle cx="9" cy="180" r="6.5" fill="#FFFFFF" stroke="#0D1116" stroke-width="1.8"/>
-    <text x="28" y="176" font-family="Inter, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1" fill="#0D1116">v1.2 – v1.5 · COMING SOON</text>
-    <text x="28" y="198" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="16" font-weight="600" fill="#0D1116">自动缩窄门禁与 Skill 技能沉淀</text>
-    <text x="28" y="220" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">· 基于误拦日志自动提出精准范围补丁</text>
-    <text x="28" y="240" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">· 高频修错步骤沉淀为按需恢复 Skill</text>
-    <text x="28" y="260" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#64748B">· 补齐 Codex 正式支持与多端配置同步</text>
+    <text x="28" y="176" font-family="Inter, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1" fill="#0D1116">v1.3 – v1.5 · COMING SOON</text>
+    <text x="28" y="198" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="16" font-weight="600" fill="#0D1116">Skill 恢复技能沉淀与跨端配置同步</text>
+    <text x="28" y="220" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">· 高频修错步骤提炼为按需恢复微指南</text>
+    <text x="28" y="240" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">· 四端能力差异预览与跨端配置同步</text>
+    <text x="28" y="260" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#64748B">· 拦截附带定向排障建议减少试错轮数</text>
 
     <!-- Stage 3: v2.0 Vision -->
     <circle cx="9" cy="318" r="6.5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="2 2"/>

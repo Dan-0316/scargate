@@ -517,7 +517,7 @@
     if (shell) shell.classList.toggle('is-collapsed', STATE.sidebarCollapsed);
 
     const ver = document.getElementById('version-label');
-    if (ver) ver.textContent = 'v' + String(s.version || '1.0');
+    if (ver) ver.textContent = 'v' + String(s.version || '1.2.0');
 
     const gates = s.gates || [];
     const cntByState = { enforce: 0, shadow: 0, candidate: 0, retired: 0 };

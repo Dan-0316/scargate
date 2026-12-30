@@ -4,7 +4,7 @@
 
   <!-- Header -->
   <text x="44" y="44" font-family="Georgia, 'Noto Serif SC', serif" font-size="22" font-weight="400" fill="#0D1116">平时零后台的按需控制台 × 三层防升级断链</text>
-  <text x="44" y="68" font-family="Inter, 'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12.5" fill="#64748B">想看战报随时呼出纯本地 4 标签页面，Ctrl+C 退出零残留；AI 客户端周周更新改字段也不卡死编辑器</text>
+  <text x="44" y="68" font-family="Inter, 'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12.5" fill="#64748B">平时写代码零常驻进程，按需呼出纯本地安全控制台（Ctrl+C 退出零残留）；AI 客户端更新改字段也不卡死编辑器</text>
   <line x1="44" y1="88" x2="1236" y2="88" stroke="#0D1116" stroke-width="1"/>
 
   <!-- ================= LEFT: MACOS DARK-GLASS 4-TAB CONSOLE ================= -->

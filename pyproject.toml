@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scargate"
-version = "1.0.0"
+version = "1.2.0"
 description = "Turn every AI coding agent correction into a backtested, executable, auto-retiring hook gate."
 readme = "README.md"
 license = {text = "MIT"}

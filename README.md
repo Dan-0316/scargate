@@ -6,12 +6,12 @@
 
 `scargate` turns repeated corrections into local rules for **Claude Code**, **Qoder CLI**, **Antigravity** and **Codex CLI**. Replay your history at `$0`, review candidates and retire noisy rules as your workflow changes.
 
-[![Version](https://img.shields.io/badge/version-v1.0.0-0d6e6e?style=flat-square)](#)
+[![Version](https://img.shields.io/badge/version-v1.2.0-0d6e6e?style=flat-square)](#)
 [![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_Qoder_%7C_Antigravity_%7C_Codex_CLI-0b0f14?style=flat-square)](#)
 [![Zero Bloat](https://img.shields.io/badge/runtime-0_Daemon_%C2%B7_0_VectorDB_%C2%B7_0_Token-334155?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](./LICENSE)
 
-[**简体中文介绍 (README_ZH.md)**](./README_ZH.md) · [**📕 6-Page Editorial PDF Brochure (ZH)**](./docs/scargate_v1.0_brochure_zh.pdf) · [**📖 Illustrated User Manual (ZH)**](./docs/USER_MANUAL_ZH.md)
+[**简体中文介绍 (README_ZH.md)**](./README_ZH.md) · [**📖 Illustrated User Manual v1.2 (ZH)**](./docs/USER_MANUAL_ZH.md) · [**📕 6-Page PDF Brochure (v1.0 Overview, ZH)**](./docs/scargate_v1.0_brochure_zh.pdf)
 
 <br/>
 
@@ -34,17 +34,18 @@ Every heavy user of AI coding agents hits the same wall:
 
 ---
 
-## The Self-Evolution Closed Loop (`v1.0` Live Today → `v2.0` Vision)
+## The Self-Evolution Closed Loop (`v1.2` Live Today → `v2.0` Vision)
 
-`scargate` is not a static regex pack you hand-maintain until it turns into noise. Today in **v1.0**, it already runs a **5-step closed-loop lifecycle** that mines, backtests, enforces, audits, and self-retires guardrails—under three strict safety principles (**backtest before locking**, **declarative config only—never self-mutating source code**, and **shadow-first lossless rollback**):
+`scargate` is not a static regex pack you hand-maintain until it turns into noise. Today in **v1.2**, it runs a complete **6-step closed-loop lifecycle** that mines, backtests, enforces, explains, monotonically narrows, and auto-retires guardrails—under three strict safety principles (**backtest before locking**, **declarative config only—never self-mutating source code**, and **shadow-first lossless rollback**):
 
 <img src="./docs/assets/evolution_flywheel.svg" alt="scargate Self-Evolution Closed Loop and Evolution Roadmap" width="100%" />
 
 1. **Mine corrections.** `scar mine` groups sessions by client and session ID, sorts by UTC start time and reserves the most recent sessions for evaluation. Only the earlier sessions supply candidate examples and evidence.
 2. **Check recurrence.** `scar pin` and `scar review` show training and holdout hits separately. Ordinary mined rules need two distinct sessions, and hard actions need a holdout hit. Review asks for a second confirmation before overriding a poor verdict.
 3. **Run local hooks.** Start each client in shadow mode. Enforcement uses the same event matcher as replay and makes no model calls.
-4. **Verify recovery.** A block counts only when the agent recovers before a clean Stop in the same turn, without a bypass or a false-positive label. Each gate can claim a recovery event once.
-5. **Retire stale rules.** `scar review` and `scar reconcile` apply demotions using recent outcomes in ledger order. Global rules have first claim on the 15 active slots.
+4. **Verify & Explain recovery (`scar explain`).** A block counts only when the agent recovers before a clean Stop in the same turn, without a bypass or a false-positive label. Each gate can claim a recovery event once, and `scar explain <event_id>` replays the exact 5-check proof chain read-only.
+5. **Monotonically narrow noisy gates (`scar refine`).** When you mark confirmed false positives, `scar refine <gate_id>` synthesizes `$0` deterministic narrowing patches (`exclude_path_globs`, `path_globs`, `exclude_cwd_globs` / `workspace_types`, `program` / `exclude_command_regex`) that prove `new_hits_outside_original == 0`, backs up the exact source file into `gate_history/`, logs to `refinements.jsonl`, and supports instant `--rollback`.
+6. **Retire stale rules.** `scar review` and `scar reconcile` apply demotions using recent outcomes in ledger order. Global rules have first claim on the 15 active slots.
 
 ---
 
@@ -72,12 +73,21 @@ Not every *"don't do that"* belongs in a hard block:
 
 ---
 
-## Zero-Daemon Console & 3-Layer Version-Drift Protection (`scar doctor`)
+## Zero-Daemon Desktop Console (`scar ui`) & 3-Layer Drift Protection (`scar doctor`)
 
-<img src="./docs/assets/console_and_doctor.svg" alt="Zero-Daemon On-Demand 4-Tab Console and Three-Layer Version-Drift Protection" width="100%" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/console_home_dark.png" />
+  <img src="./docs/assets/console_home_light.png" alt="Scargate v1.2 Desktop Software Console — Gate-Split Flow, Client Bus, Backtest Bars, and Enforce Budget Blades" width="100%" />
+</picture>
 
-- **0 Background Processes, 0 Vector DB, 0 Cloud Lock-In**: No daemon runs while you code. Launch the local 4-tab console (`127.0.0.1` + ephemeral token) on demand and close it cleanly, or export a single-file static HTML report.
-- **BYOK or Local CLI Only**: Daily enforcement, backtesting, and health checks cost **$0 and 0 tokens**. Offline mining/pinning plugs into your own OpenAI-compatible API (DeepSeek / Qwen / Ollama / etc.) or reuses your already-logged-in local CLI.
+<br/><br/>
+
+<img src="./docs/assets/console_and_doctor.svg" alt="Zero-Daemon On-Demand Console and Three-Layer Version-Drift Protection" width="100%" />
+
+- **Desktop-Grade Local Console, 0 Background Processes, 0 Node Build**: No daemon runs while you code. Launch `scar ui` on demand (`127.0.0.1` ephemeral port, one-time launch token exchanged into an `HttpOnly; SameSite=Strict` cookie, strict CSP Nonce for both scripts and styles, zero `innerHTML`, zero external requests) or export a single-file offline HTML report (`scar report`):
+  - **Visual Home Showcase**: Data-driven mineral-blue Gate-Split flow diagram, unified pure-SVG 4-port client bus, 45°-chamfered train/holdout backtest bars, and 15 machined enforce-budget blades.
+  - **Fast Software Workflows**: Collapsible left sidebar with nested sub-menus, global `Ctrl+K` command & event lookup palette, 540px slide-over **Evidence Timeline Drawer** (mark false positive → jump straight to `Refine`), single-candidate **Refine Code Review** with copyable rollback command, and a centered **Rule Composer** (`立规矩`) with stale-preview guard.
+- **BYOK or Local CLI Only**: Daily enforcement, backtesting, evidence explanation, monotonic refinement, and health checks cost **$0 and 0 tokens**. Offline mining/pinning plugs into your own OpenAI-compatible API (DeepSeek / Qwen / Ollama / etc.) or reuses your already-logged-in local CLI.
 - **Built for Fast-Moving AI Harnesses (`scar doctor`)**:
   1. **Fail-Open Airbag (0 LLM in hot path)**: If a client update renames hook payload fields, `scargate` fails open so your editor never freezes, while silently logging only redacted key-name shapes to `drift.jsonl`.
   2. **`$0` Synthetic Deny Self-Test & Capability Matrix**: Feeds synthetic violations through all supported adapters to prove live blocking works, and honestly declares per-client capability boundaries (no silent degradation).
@@ -87,7 +97,7 @@ Not every *"don't do that"* belongs in a hard block:
 
 ## Supported Harnesses
 
-| Harness | v1.0 Status | Native Capabilities |
+| Harness | v1.2 Status | Native Capabilities |
 |---|---|---|
 | **Claude Code** | ✅ Verified | Live hook blocking & hints · Transcript mining · Lossless tagged mount/unmount |
 | **Qoder CLI** | ✅ Verified | Live hook blocking & hints · Transcript mining · Lossless tagged mount/unmount |
@@ -101,17 +111,18 @@ Not every *"don't do that"* belongs in a hard block:
 
 We draw a hard line between **what ships and passes tests today** and **where the self-evolution engine is heading next**:
 
-### ✅ `v1.0` — Live Now
-- Cross-client transcript mining (`Claude Code`, `Qoder`, `Antigravity`, `Codex`) & `AGENTS.md` Red/Yellow/Green audit matrix
+### ✅ `v1.2.0` — Live Now
+- Cross-client transcript mining (`Claude Code`, `Qoder`, `Antigravity`, `Codex CLI 0.180`) & `AGENTS.md` audit matrix
 - `$0` chronological train/holdout backtesting (`>=2` sessions recurrence gate) & 1-sentence `scar pin`
-- Stateful engine (`sequence`, `count`, `forbid_until`, shell-redirect guard, `applies_when` cross-task isolation)
-- Three-track triage (hard gate / zero-token hint / soft preference card) + strict 5-condition `Verified Saves` + sliding-window auto-retirement graveyard
-- Zero-daemon 4-tab local console, static HTML export, and 3-layer `scar doctor` version-drift protection
+- Stateful engine (`sequence`, `count`, `forbid_until`, shell-redirect guard, `applies_when` cross-task isolation, plus monotonic exclusions `exclude_path_globs` / `exclude_cwd_globs` / `exclude_command_regex`)
+- **Evidence Attribution (`scar explain` & `GET /api/explain`)**: Read-only 5-check proof chain, unique prefix lookup, 409 ambiguity resolution, and redacted event timelines
+- **Deterministic Monotonic Narrowing (`scar refine`)**: `$0` false-positive narrowing across 4 safe strategies (`new_hits_outside_original == 0`), exact `gate_history/` backups, `refinements.jsonl` audit log, and instant `--rollback`
+- **Desktop Software Console (`scar ui`) & Static HTML Report (`report.py`)**: Zero-daemon, zero-Node, strict CSP Nonce + cookie-only auth, bespoke `Scargate` vector emblem/wordmark, visual home showcase, `Ctrl+K` palette, and slide-over evidence drawer
+- Three-track triage + strict 5-condition `Verified Saves` + sliding-window auto-retirement + 3-layer `scar doctor` version-drift protection
 
-### 🔜 `v1.2 – v1.5` — Coming Soon
-- **Auto-Narrowing Overly Broad Gates**: Inspect real false-positive traces and automatically propose tighter path, command, or `applies_when` patches—complete with before/after historical backtest diffs for one-click human approval.
+### 🔜 `v1.3 – v1.5` — Coming Soon
 - **Recovery Skill Synthesis**: Distill recurring *"blocked → how the agent fixed it"* recovery patterns into compact, on-demand micro-playbooks injected alongside a block so agents self-correct on the first retry.
-- **Cross-client configuration sync.** Preview rule changes and differences in client capabilities before applying an update across all four clients.
+- **Cross-Client Configuration Sync**: Preview rule changes and differences in client capabilities before applying an update across all four clients.
 
 ### 🔮 `v2.0` — Exploring
 - **Signed Gate Packs Registry**: One-click install of content-hash-verified `.scargate` packs tailored to Python backends, ML/GPU hygiene, security baselines, or regulated workflows.
