@@ -20,7 +20,7 @@
   <text x="44" y="68" font-family="Inter, 'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12.5" fill="#64748B">把人类日常纠偏沉淀为经回测验证、越用越准、过时自退的个人护栏，并持续向更深层自进化演进</text>
   <line x1="44" y1="88" x2="1236" y2="88" stroke="#0D1116" stroke-width="1"/>
 
-  <!-- ================= LEFT: v1.0 CLOSED-LOOP SELF-EVOLUTION FLYWHEEL (780px) ================= -->
+  <!-- ================= LEFT: v1.2 CLOSED-LOOP SELF-EVOLUTION FLYWHEEL (780px) ================= -->
   <g transform="translate(44, 126)">
     <text x="0" y="0" font-family="Inter, 'PingFang SC', sans-serif" font-size="12" letter-spacing="1.4" font-weight="600" fill="#0D6E6E">v1.2 LIVE NOW · 自进化与安全缩窄闭环</text>
 

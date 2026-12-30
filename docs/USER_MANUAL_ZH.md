@@ -1,6 +1,6 @@
 # `scargate v1.2` 人类用户手册（图文功能图鉴）
 
-> **想翻阅纸质排版概览？** 👉 [**打开 6 页编辑风 PDF 产品画册 (`scargate_v1.0_brochure_zh.pdf` · v1.0 概览)**](./scargate_v1.0_brochure_zh.pdf)
+> **想翻阅纸质排版画册？** 👉 [**打开 6 页编辑风 PDF 产品画册 (`scargate_v1.2_brochure_zh.pdf`)**](./scargate_v1.2_brochure_zh.pdf)
 
 <img src="./assets/hero_banner.svg" alt="scargate v1.2 架构封面图" width="100%" />
 

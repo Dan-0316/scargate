@@ -11,7 +11,7 @@
 [![Zero Bloat](https://img.shields.io/badge/runtime-0_Daemon_%C2%B7_0_VectorDB_%C2%B7_0_Token-334155?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](./LICENSE)
 
-[**简体中文介绍 (README_ZH.md)**](./README_ZH.md) · [**📖 Illustrated User Manual v1.2 (ZH)**](./docs/USER_MANUAL_ZH.md) · [**📕 6-Page PDF Brochure (v1.0 Overview, ZH)**](./docs/scargate_v1.0_brochure_zh.pdf)
+[**简体中文介绍 (README_ZH.md)**](./README_ZH.md) · [**📖 Illustrated User Manual v1.2 (ZH)**](./docs/USER_MANUAL_ZH.md) · [**📕 6-Page PDF Brochure v1.2 (ZH)**](./docs/scargate_v1.2_brochure_zh.pdf)
 
 <br/>
 

@@ -1785,7 +1785,7 @@
     if (!STATE.aboutOpen) return;
     const s = STATE.data || {};
     const sub = document.getElementById('about-sub');
-    if (sub) sub.textContent = 'v' + String(s.version || '1.0') + ' · 本地按需控制台 · 零常驻进程';
+    if (sub) sub.textContent = 'v' + String(s.version || '1.2.0') + ' · 本地按需控制台 · 零常驻进程';
     setChildren(document.getElementById('about-body'), [
       h('p', { text: 'Scargate 将 AI 编程代理的历史纠偏编译为可离线回测、带状态、自动降级退役的本地确定性门禁。所有分析与拦截在本地 0 Token 执行。' }),
       h('div', { className: 'shortcut-grid' }, [

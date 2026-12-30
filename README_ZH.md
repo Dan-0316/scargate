@@ -11,7 +11,7 @@
 [![Zero Bloat](https://img.shields.io/badge/runtime-0_Daemon_%C2%B7_0_VectorDB_%C2%B7_0_Token-334155?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](./LICENSE)
 
-[English](./README.md) · [**📖 在线图文用户手册 (v1.2)**](./docs/USER_MANUAL_ZH.md) · [**📕 6 页编辑风 PDF 产品画册 (v1.0 概览)**](./docs/scargate_v1.0_brochure_zh.pdf)
+[English](./README.md) · [**📖 在线图文用户手册 (v1.2)**](./docs/USER_MANUAL_ZH.md) · [**📕 6 页编辑风 PDF 产品画册 (v1.2)**](./docs/scargate_v1.2_brochure_zh.pdf)
 
 <br/>
 
@@ -135,7 +135,7 @@
 
 > **“帮我从 `github.com/Dan-0316/scargate` 安装 `scargate`，先跑一遍 `scar doctor` 自检和只读的 `scar audit` 看看我历史里反复踩过哪些坑，再打开本地控制台给我看一眼；在我亲自确认前，不要开启硬拦截。”**
 
-想看更详细的图文功能图鉴？请直接打开 👉 [**《scargate v1.2 完整用户手册》**](./docs/USER_MANUAL_ZH.md) 或 [**📕 6 页编辑风 PDF 产品画册（v1.0 概览）**](./docs/scargate_v1.0_brochure_zh.pdf)。
+想看更详细的图文功能图鉴？请直接打开 👉 [**《scargate v1.2 完整用户手册》**](./docs/USER_MANUAL_ZH.md) 或 [**📕 6 页编辑风 PDF 产品画册（v1.2）**](./docs/scargate_v1.2_brochure_zh.pdf)。
 
 ---
 
