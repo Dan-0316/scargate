@@ -438,7 +438,11 @@ def test_shell_write_target_extraction_and_stop_unresolved_carryover(tmp_path: P
     assert stop_stat["verified_saves"] == 0
 
 
-def test_drift_capture_doctor_selftests_and_validated_llm_override_repair(tmp_path: Path):
+def test_drift_capture_doctor_selftests_and_validated_llm_override_repair(tmp_path: Path, monkeypatch):
+    # Exercise the synthetic protocol checks without starting installed clients.
+    monkeypatch.setattr("scargate.adapters.discover_local_cli_binary", lambda _: None)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
     sdir = tmp_path / "state"
     # 1. All 4 client synthetic deny self-tests pass out-of-the-box (0 LLM)
     for c in ("qoder", "claude", "antigravity", "codex"):

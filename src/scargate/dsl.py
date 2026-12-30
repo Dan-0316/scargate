@@ -16,6 +16,7 @@ from scargate.hook_runtime import (
     MAX_REGEX_LEN,
     WORKSPACE_PRESETS,
     check_gate_client_compatibility,
+    compute_project_gates_hash,
     project_compiled_key,
 )
 
@@ -29,11 +30,11 @@ VALID_WORKSPACE_TYPES = set(WORKSPACE_PRESETS.keys())
 MAX_ACTIVE_ENFORCE_BUDGET = 15
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(path: Path, text: str, *, newline: str | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=path.suffix)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as fp:
             fp.write(text)
         os.replace(tmp_name, path)
     except Exception:
@@ -44,8 +45,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def _load_structured_file(path: Path) -> Any:
-    raw = path.read_text(encoding="utf-8-sig")
+def _parse_structured_file(path: Path, raw: str) -> Any:
     if path.suffix.lower() == ".json":
         return json.loads(raw)
     try:
@@ -74,7 +74,7 @@ def _dump_structured_file(path: Path, data: Any) -> Path:
 def _validate_regex_fields(obj: Any, path_prefix: str, errors: list[str]) -> None:
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k.endswith("_regex") and isinstance(v, str):
+            if isinstance(k, str) and k.endswith("_regex") and isinstance(v, str):
                 if len(v) > MAX_REGEX_LEN:
                     errors.append(f"{path_prefix}.{k}: regex exceeds {MAX_REGEX_LEN} chars")
                 else:
@@ -89,13 +89,38 @@ def _validate_regex_fields(obj: Any, path_prefix: str, errors: list[str]) -> Non
             _validate_regex_fields(item, f"{path_prefix}[{i}]", errors)
 
 
-def _trigger_kinds(cond: dict[str, Any]) -> set[str]:
-    ctype = cond.get("type")
-    if ctype == "match":
-        k = (cond.get("match") or {}).get("kind", "pre_tool")
-    else:
-        k = (cond.get("trigger") or {}).get("kind", "pre_tool")
-    return {k} if isinstance(k, str) else set(k or ["pre_tool"])
+SPEC_FIELDS = (
+    "match", "trigger", "since_event", "require_event", "arm_event", "release_event", "count_event", "reset_event"
+)
+
+
+def _validate_spec(spec: Any, path: str, errors: list[str]) -> None:
+    if not isinstance(spec, dict) or not spec:
+        errors.append(f"{path} must be a non-empty object")
+        return
+    for key, value in spec.items():
+        field = f"{path}.{key}"
+        if key in ("kind", "tool", "program", "outcome", "args_contains_all", "args_contains_any", "path_globs", "exclude_path_globs"):
+            values = value
+            if isinstance(value, str) and key in ("kind", "tool", "program", "outcome"):
+                values = [value]
+            if not isinstance(values, list) or not values or not all(isinstance(v, str) and v.strip() for v in values):
+                errors.append(f"{field} must contain non-empty strings in the expected list or scalar format")
+            elif key == "kind" and not set(values) <= {"pre_tool", "post_tool", "user_msg", "stop"}:
+                errors.append(f"{field} contains an unsupported event kind")
+            elif key == "outcome" and not set(values) <= {"ok", "fail", "blocked", "unknown", "unresolved_stop"}:
+                errors.append(f"{field} contains an unsupported outcome")
+        elif key in ("args_regex", "command_regex", "exclude_command_regex", "text_regex", "not_text_regex"):
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"{field} must be a non-empty string")
+        elif key == "source":
+            if value not in ("output", "error"):
+                errors.append(f"{field} must be 'output' or 'error'")
+        elif key == "include_shell_writes":
+            if not isinstance(value, bool):
+                errors.append(f"{field} must be boolean")
+        else:
+            errors.append(f"Unknown spec field {field}")
 
 
 def validate_gate(gate: dict[str, Any]) -> list[str]:
@@ -109,29 +134,38 @@ def validate_gate(gate: dict[str, Any]) -> list[str]:
         errors.append("id must match ^[a-z0-9][a-z0-9_-]{1,63}$")
 
     action = gate.get("action")
-    if action not in VALID_ACTIONS:
-        errors.append(f"action must be one of {sorted(VALID_ACTIONS)}")
-    if gate.get("state", "candidate") not in VALID_STATES:
-        errors.append(f"state must be one of {sorted(VALID_STATES)}")
-    if gate.get("track", "objective") not in VALID_TRACKS:
-        errors.append(f"track must be one of {sorted(VALID_TRACKS)}")
-    if gate.get("scope", "global") not in VALID_SCOPES:
-        errors.append(f"scope must be one of {sorted(VALID_SCOPES)}")
+    for key, default, allowed in (
+        ("action", None, VALID_ACTIONS),
+        ("state", "candidate", VALID_STATES),
+        ("track", "objective", VALID_TRACKS),
+        ("scope", "global", VALID_SCOPES),
+    ):
+        value = gate.get(key, default)
+        if not isinstance(value, str) or value not in allowed:
+            errors.append(f"{key} must be one of {sorted(allowed)}")
     if not isinstance(gate.get("reason"), str) or not gate["reason"].strip():
         errors.append("reason must be a non-empty string")
 
     cond = gate.get("condition")
-    if not isinstance(cond, dict) or cond.get("type") not in VALID_CONDITIONS:
+    if not isinstance(cond, dict) or not isinstance(cond.get("type"), str) or cond["type"] not in VALID_CONDITIONS:
         errors.append(f"condition.type must be one of {sorted(VALID_CONDITIONS)}")
     else:
         ctype = cond["type"]
+        for key in SPEC_FIELDS:
+            if key in cond:
+                _validate_spec(cond[key], f"condition.{key}", errors)
+        for key in ("same_signature", "always_require", "auto_release_on_followup"):
+            if key in cond and not isinstance(cond[key], bool):
+                errors.append(f"condition.{key} must be boolean")
+        if "max_blocks_per_arm" in cond and (type(cond["max_blocks_per_arm"]) is not int or cond["max_blocks_per_arm"] < 0):
+            errors.append("condition.max_blocks_per_arm must be a non-negative integer")
         if ctype == "match" and not isinstance(cond.get("match"), dict):
             errors.append("match condition requires 'match' object")
         elif ctype == "sequence":
             if not isinstance(cond.get("trigger"), dict):
                 errors.append("sequence condition requires 'trigger' object")
             mode = cond.get("mode", "require_prior")
-            if mode not in VALID_SEQUENCE_MODES:
+            if not isinstance(mode, str) or mode not in VALID_SEQUENCE_MODES:
                 errors.append(f"sequence.mode must be one of {sorted(VALID_SEQUENCE_MODES)}")
             elif mode == "require_prior" and not isinstance(cond.get("require_event"), dict):
                 errors.append("sequence(require_prior) requires 'require_event' object")
@@ -144,21 +178,38 @@ def validate_gate(gate: dict[str, Any]) -> list[str]:
             if not isinstance(cond.get("trigger"), dict) or not isinstance(cond.get("count_event"), dict):
                 errors.append("count condition requires 'trigger' and 'count_event' objects")
             thr = cond.get("threshold", 3)
-            if not isinstance(thr, int) or thr < 1 or thr > 100:
+            if type(thr) is not int or thr < 1 or thr > 100:
                 errors.append("count condition threshold must be int in [1, 100]")
 
         # P0-7: Enforce per-event action protocol compatibility
-        kinds = _trigger_kinds(cond)
+        trigger = cond.get("match" if ctype == "match" else "trigger")
+        kind = trigger.get("kind", "pre_tool") if isinstance(trigger, dict) else "pre_tool"
+        kinds = {k for k in (kind if isinstance(kind, list) else [kind]) if isinstance(k, str)}
         if action == "ask" and not kinds.issubset({"pre_tool"}):
             errors.append("action 'ask' is only supported on pre_tool events")
         if action == "deny" and not kinds.issubset({"pre_tool", "stop"}):
             errors.append("action 'deny' is only supported on pre_tool or stop events")
 
+    if "resolved_by" in gate:
+        _validate_spec(gate["resolved_by"], "resolved_by", errors)
     applies_when = gate.get("applies_when")
     if applies_when is not None:
         if not isinstance(applies_when, dict):
             errors.append("applies_when must be an object")
         else:
+            lists = {"cwd_globs", "exclude_cwd_globs", "workspace_markers_any", "workspace_markers_none"}
+            for key, value in applies_when.items():
+                if key in lists:
+                    if not isinstance(value, list) or not value or not all(isinstance(v, str) and v.strip() for v in value):
+                        errors.append(f"applies_when.{key} must be a non-empty list of strings")
+                elif key not in ("workspace_types", "session_signals_any"):
+                    errors.append(f"Unknown applies_when field {key}")
+            signals = applies_when.get("session_signals_any", [])
+            if not isinstance(signals, list):
+                errors.append("applies_when.session_signals_any must be a list")
+            else:
+                for i, signal in enumerate(signals):
+                    _validate_spec(signal, f"applies_when.session_signals_any[{i}]", errors)
             wtypes = applies_when.get("workspace_types")
             if wtypes is not None:
                 if not isinstance(wtypes, list) or not all(str(w).lower() in VALID_WORKSPACE_TYPES for w in wtypes):
@@ -168,23 +219,34 @@ def validate_gate(gate: dict[str, Any]) -> list[str]:
     return errors
 
 
-def load_gates_dir(gates_dir: Path, scope: str) -> list[dict[str, Any]]:
+def load_gates_dir(gates_dir: Path, scope: str, *, contents: dict[str, bytes] | None = None) -> list[dict[str, Any]]:
     gates: list[dict[str, Any]] = []
-    if not gates_dir.exists():
+    if contents is None and not gates_dir.exists():
         return gates
-    for f in sorted(gates_dir.iterdir()):
+    files = (gates_dir / name for name in contents) if contents is not None else gates_dir.iterdir()
+    for f in sorted(files):
         if f.suffix.lower() not in (".json", ".yaml", ".yml"):
             continue
-        data = _load_structured_file(f)
-        items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+        raw = contents[f.name].decode("utf-8-sig") if contents is not None else f.read_text(encoding="utf-8-sig")
+        data = _parse_structured_file(f, raw)
+        items = data if isinstance(data, list) else [data]
         for g in items:
             if isinstance(g, dict):
-                g_copy = dict(g)
-                g_copy["scope"] = scope
-                g_copy.setdefault("state", "candidate")
-                g_copy.setdefault("track", "objective")
-                gates.append(g_copy)
+                gates.append({"state": "candidate", "track": "objective", **g, "scope": scope})
     return gates
+
+
+def set_gate_mode(gate: dict[str, Any], mode: str) -> None:
+    """Keep a temporary hint reversible across CLI and UI changes."""
+    if mode == "hint":
+        if gate["action"] != "hint":
+            gate["original_action"] = gate["action"]
+        gate["action"] = "hint"
+        gate["state"] = "enforce"
+    else:
+        if mode == "enforce" and gate["action"] == "hint" and gate.get("original_action") in ("ask", "deny"):
+            gate["action"] = gate.pop("original_action")
+        gate["state"] = mode
 
 
 def save_gate(gates_dir: Path, gate: dict[str, Any], fmt: str = "json") -> Path:
@@ -194,21 +256,6 @@ def save_gate(gates_dir: Path, gate: dict[str, Any], fmt: str = "json") -> Path:
     ext = ".yaml" if fmt == "yaml" else ".json"
     out = gates_dir / f"{gate['id']}{ext}"
     return _dump_structured_file(out, gate)
-
-
-def compute_project_gates_hash(project_dir: Path) -> str:
-    """Deterministic content hash over project `.scargate/gates/` for first-time trust verification."""
-    gates_dir = project_dir / ".scargate" / "gates"
-    h = hashlib.sha256()
-    if not gates_dir.exists():
-        return ""
-    for f in sorted(gates_dir.iterdir()):
-        if f.is_file() and f.suffix.lower() in (".json", ".yaml", ".yml"):
-            h.update(f.name.encode("utf-8"))
-            h.update(b"\0")
-            h.update(f.read_bytes())
-            h.update(b"\0")
-    return h.hexdigest()[:16]
 
 
 def _load_trust_map(state_dir: Path) -> dict[str, str]:
@@ -246,8 +293,7 @@ def merge_and_budget_gates(
     1. All gates validated; invalid gates skipped with warning.
     2. Project gates NEVER displace/overwrite global gates (same-id project gate coexists with
        `project:<id>` prefix so a repo can never shadow a global rule with a dead matcher!).
-    3. Budget <= `max_enforce_budget`: sorted by action severity first (deny > ask > hint),
-       protecting global deny gates from being crowded out by project hints.
+    3. Reserve the enforce budget for global gates first, then sort by action severity within each scope.
     """
     warnings: list[str] = []
     merged: list[dict[str, Any]] = []
@@ -282,11 +328,10 @@ def merge_and_budget_gates(
     enforce_gates = [g for g in merged if g.get("state") == "enforce"]
     non_enforce = [g for g in merged if g.get("state") != "enforce"]
 
-    # Sort by severity FIRST (deny > ask > hint), then global safety preference, then id
     enforce_gates.sort(
         key=lambda g: (
-            ACTION_PRIORITY.get(g.get("action", "hint"), 0),
             1 if g.get("scope") == "global" else 0,
+            ACTION_PRIORITY.get(g.get("action", "hint"), 0),
             g.get("id", ""),
         ),
         reverse=True,
@@ -309,57 +354,62 @@ def compile_gates(
     state_dir: Path,
     *,
     project_dir: Path | None = None,
-    mode: str = "shadow",
+    mode: str | None = None,
+    client_modes: dict[str, str] | None = None,
     max_enforce_budget: int = MAX_ACTIVE_ENFORCE_BUDGET,
 ) -> tuple[Path, list[dict[str, Any]], list[str]]:
-    """Atomically compile gates ONLY into trusted `state_dir` (NEVER inside repo `cwd`)."""
+    """Compile a global baseline and bind each project cache to it and to the approved content."""
+    global_path = state_dir / "compiled_gates.json"
+    previous = {}
+    if global_path.exists():
+        try:
+            previous = json.loads(global_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            pass
+    modes = {**previous.get("client_modes", {}), **(client_modes or {})}
     global_gates = load_gates_dir(state_dir / "gates", scope="global")
-    project_gates: list[dict[str, Any]] = []
-    warnings: list[str] = []
-
-    if project_dir is not None:
-        if is_project_trusted(state_dir, project_dir):
-            project_gates = load_gates_dir(project_dir / ".scargate" / "gates", scope="project")
-        else:
-            warnings.append(
-                f"Untrusted project gates at {project_dir / '.scargate' / 'gates'} skipped; run `scar trust` first."
-            )
-
-    merged, merge_warns = merge_and_budget_gates(global_gates, project_gates, max_enforce_budget=max_enforce_budget)
-    warnings.extend(merge_warns)
-
-    if project_dir is not None:
-        pkey = project_compiled_key(str(project_dir))
-        out_path = state_dir / "compiled" / f"{pkey}.json"
-    else:
-        out_path = state_dir / "compiled_gates.json"
-
+    baseline, warnings = merge_and_budget_gates(global_gates, max_enforce_budget=max_enforce_budget)
     payload = {
         "schema_version": 1,
-        "mode": mode,
+        "mode": mode or previous.get("mode", "shadow"),
+        "client_modes": modes,
         "max_enforce_budget": max_enforce_budget,
-        "gates": merged,
+        "gates": baseline,
     }
-    _atomic_write_text(out_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    raw = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    _atomic_write_text(global_path, raw)
+    global_hash = hashlib.sha256(raw.encode()).hexdigest()
+    out_path, merged = global_path, baseline
+    selected = os.path.normcase(os.path.abspath(project_dir)) if project_dir is not None else None
+    trust = _load_trust_map(state_dir)
+    cache_dir = state_dir / "compiled"
+    active = set()
+    for project in sorted(set(trust) | ({selected} if selected else set())):
+        directory = Path(project) / ".scargate" / "gates"
+        approved = trust.get(project)
+        if not approved and not directory.exists():
+            continue
+        try:
+            contents: dict[str, bytes] = {}
+            if not approved or compute_project_gates_hash(project, contents=contents) != approved:
+                warnings.append(f'Untrusted project gates at {directory} skipped. Review changes and run `scar trust "{project}"`.')
+                continue
+            local = load_gates_dir(directory, scope="project", contents=contents)
+            combined, issues = merge_and_budget_gates(global_gates, local, max_enforce_budget=max_enforce_budget)
+        except Exception as exc:
+            warnings.append(f"Skipped project {project}: {exc}")
+            continue
+        warnings.extend(f"{project}: {issue}" for issue in issues if issue not in warnings)
+        cache = cache_dir / f"{project_compiled_key(project)}.json"
+        compiled = dict(payload, gates=combined, project_dir=project, project_hash=approved, global_hash=global_hash)
+        _atomic_write_text(cache, json.dumps(compiled, ensure_ascii=False, indent=2) + "\n")
+        active.add(cache)
+        if selected == project:
+            out_path, merged = cache, combined
 
-    # P1 fix: refresh all previously compiled trusted projects whenever global rules are recompiled
-    if project_dir is None:
-        for proj_str in _load_trust_map(state_dir):
-            p = Path(proj_str)
-            if p.exists() and is_project_trusted(state_dir, p):
-                pgs = load_gates_dir(p / ".scargate" / "gates", scope="project")
-                m_proj, _ = merge_and_budget_gates(global_gates, pgs, max_enforce_budget=max_enforce_budget)
-                pkey = project_compiled_key(str(p))
-                _atomic_write_text(
-                    state_dir / "compiled" / f"{pkey}.json",
-                    json.dumps(
-                        {"schema_version": 1, "mode": mode, "max_enforce_budget": max_enforce_budget, "gates": m_proj},
-                        ensure_ascii=False,
-                        indent=2,
-                    )
-                    + "\n",
-                )
-
+    for cache in cache_dir.glob("*.json"):
+        if cache not in active and re.fullmatch(r"[0-9a-f]{16}\.json", cache.name):
+            cache.unlink(missing_ok=True)
     return out_path, merged, warnings
 
 

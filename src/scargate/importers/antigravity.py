@@ -5,11 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections import deque
 from pathlib import Path
 from typing import Any
 
-from scargate.hook_runtime import extract_exit_code, make_event, normalize_agy_tool
+from scargate.hook_runtime import classify_tool_result, make_event, normalize_agy_tool
 from scargate.importers.qoder import INTERNAL_MARKERS, NOISE_SUBSTRINGS
 
 
@@ -39,7 +38,7 @@ def _infer_cwd_from_args(args: dict[str, Any]) -> str:
     return ""
 
 
-def parse_antigravity_jsonl(path: Path) -> dict[str, Any] | None:
+def parse_antigravity_jsonl(path: Path, *, overrides: dict | None = None) -> dict[str, Any] | None:
     """Parse AGY `transcript.jsonl` pairing `PLANNER_RESPONSE.tool_calls` with `GENERIC` results."""
     raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
     if any(m in raw_text for m in INTERNAL_MARKERS):
@@ -53,7 +52,7 @@ def parse_antigravity_jsonl(path: Path) -> dict[str, Any] | None:
             session_id = parts[idx + 1]
 
     events: list[dict[str, Any]] = []
-    pending_calls: deque[tuple[str, dict[str, Any], str]] = deque()
+    pending_calls: dict[str, tuple[str, dict[str, Any]]] = {}
     first_ts = ""
     session_cwd = ""
 
@@ -87,6 +86,8 @@ def parse_antigravity_jsonl(path: Path) -> dict[str, Any] | None:
                         outcome="ok",
                         cwd=session_cwd,
                         timestamp=ts,
+                        history_index=len(events),
+                        overrides=overrides,
                     )
                 )
         elif t == "PLANNER_RESPONSE":
@@ -101,7 +102,8 @@ def parse_antigravity_jsonl(path: Path) -> dict[str, Any] | None:
                     inferred = _infer_cwd_from_args(norm_args)
                     if inferred and not session_cwd:
                         session_cwd = inferred
-                    tuid = f"ag:{obj.get('step_index', len(events))}:{idx_tc}"
+                    call_id = tc.get("id") or tc.get("call_id") or tc.get("tool_call_id") or tc.get("toolCallId")
+                    tuid = str(call_id or f"ag:{obj.get('step_index', len(events))}:{idx_tc}")
                     events.append(
                         make_event(
                             session_id=session_id,
@@ -112,26 +114,25 @@ def parse_antigravity_jsonl(path: Path) -> dict[str, Any] | None:
                             outcome="unknown",
                             cwd=session_cwd,
                             timestamp=ts,
+                            history_index=len(events),
+                            overrides=overrides,
                             tool_use_id=f"pre:{tuid}",
                         )
                     )
-                    pending_calls.append((raw_name, norm_args, tuid))
-        elif t == "GENERIC" and isinstance(content, str):
+                    pending_calls[tuid] = (raw_name, norm_args)
+        elif t == "GENERIC" and isinstance(content, (str, dict)):
             raw_tool = ""
             tinput: Any = None
-            tuid = ""
+            tuid = str(obj.get("call_id") or obj.get("tool_call_id") or obj.get("toolCallId") or "")
             if pending_calls:
-                raw_tool, tinput, tuid = pending_calls.popleft()
+                if tuid not in pending_calls:
+                    tuid = next(iter(pending_calls))
+                raw_tool, tinput = pending_calls.pop(tuid)
             else:
-                m_cmd = re.search(r"CommandLine:\s*(.+)", content)
+                m_cmd = re.search(r"CommandLine:\s*(.+)", content) if isinstance(content, str) else None
                 raw_tool = "run_command" if m_cmd else "tool"
-                tinput = {"CommandLine": m_cmd.group(1).strip()} if m_cmd else content[:300]
+                tinput = {"CommandLine": m_cmd.group(1).strip()} if m_cmd else None
 
-            low_c = content.lower()
-            ec = extract_exit_code(content)
-            is_err = (ec is not None and ec != 0) or (
-                ec is None and any(m in low_c[:240] for m in ("error:", "traceback", "failed to ", "exception"))
-            )
             events.append(
                 make_event(
                     session_id=session_id,
@@ -139,12 +140,11 @@ def parse_antigravity_jsonl(path: Path) -> dict[str, Any] | None:
                     kind="post_tool",
                     raw_tool=raw_tool,
                     tool_input=tinput,
-                    text=content[:400],
-                    outcome="fail" if is_err else "ok",
-                    exit_code=ec if ec is not None else (1 if is_err else 0),
-                    error_text=content[:400] if is_err else "",
+                    **classify_tool_result(content, agy=True),
                     cwd=session_cwd,
                     timestamp=ts,
+                    history_index=len(events),
+                    overrides=overrides,
                     tool_use_id=f"post:{tuid}" if tuid else "",
                 )
             )
@@ -167,6 +167,7 @@ def import_antigravity_sessions(
     root: Path | None = None,
     *,
     exclude_session_ids: set[str] | None = None,
+    overrides: dict | None = None,
 ) -> list[dict[str, Any]]:
     base = root or (Path.home() / ".gemini" / "antigravity" / "brain")
     if not base.exists():
@@ -190,7 +191,7 @@ def import_antigravity_sessions(
     for p in candidates:
         if any(ex and ex in str(p) for ex in excluded):
             continue
-        sess = parse_antigravity_jsonl(p)
+        sess = parse_antigravity_jsonl(p, overrides=overrides)
         if sess:
             sessions.append(sess)
     return sessions

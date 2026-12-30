@@ -1,8 +1,7 @@
 """Zero-third-party-dependency hot path for scargate hooks AND offline backtesting.
 
 CRITICAL CONTRACT:
-- Import ONLY minimal Python stdlib (`json`, `os`, `re`, `sys`, `time`, `zlib`) so Windows
-  cold-start stays ~120ms p50 / <170ms p95 without any background daemon.
+- Use only the Python standard library so Windows cold-start remains lightweight without a daemon.
 - Both live hooks and offline backtest share `evaluate_gate` + `normalize_hook_payload` here
   to guarantee 100% online/offline parity.
 - Never read untrusted compiled files from `cwd`; read ONLY from trusted `state_dir`.
@@ -13,6 +12,7 @@ CRITICAL CONTRACT:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -68,8 +68,10 @@ CLIENT_CAPABILITIES: dict[str, set[str]] = {
         "pre_tool",
         "post_tool",
         "stop",
+        "user_prompt_submit",
         "post_output_text",
         "error_text",
+        "pre_inline_hint",
     },
 }
 
@@ -103,11 +105,52 @@ SHELL_WRAPPERS = {
 
 POSIX_C_FLAG_RE = re.compile(r"^-[a-z]*c$", re.IGNORECASE)
 EXIT_CODE_RE = re.compile(r"(?:exit\s*code|exited\s+with\s+code|returncode)\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
+APPLY_PATCH_PATH_RE = re.compile(
+    r"^\*{3}\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$",
+    re.MULTILINE,
+)
+CODEX_TEXT_FAIL_RE = re.compile(
+    r"(?:Traceback \(most recent call last\):|={3,}\s*\d+\s+failed\b)",
+    re.IGNORECASE,
+)
+USER_REJECTION_MARKERS = (
+    "aborted by user",
+    "rejected by user",
+    "user declined",
+    "denied by user",
+    "user doesn't want",
+    "browser use rejected",
+    "interrupted by user",
+)
+ERR_MARKERS = (
+    "command failed", "traceback (most recent", "non-zero exit", "tool_use_error", "script failed",
+    *USER_REJECTION_MARKERS,
+)
+
+
+def extract_apply_patch_paths(patch_text: str) -> list[str]:
+    """Extract all target file paths from Codex `apply_patch` payloads (supports multi-file patches)."""
+    if not patch_text or "*** Begin Patch" not in patch_text:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in APPLY_PATCH_PATH_RE.finditer(patch_text):
+        p = normalize_path(m.group(1).strip().strip('"').strip("'"))
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
 
 
 def sanitize_session_id(session_id: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", (session_id or "default").strip())
     return (cleaned or "default")[:80]
+
+
+def session_file_key(client: str, session_id: str) -> str:
+    client = canonicalize_client(client)
+    digest = hashlib.sha256(f"{client}\0{session_id}".encode()).hexdigest()[:20]
+    return f"{sanitize_session_id(client)}-{sanitize_session_id(session_id)}-{digest}"
 
 
 def normalize_path(path: str) -> str:
@@ -120,6 +163,29 @@ def project_compiled_key(cwd: str) -> str:
     c1 = zlib.crc32(raw) & 0xFFFFFFFF
     c2 = zlib.adler32(raw) & 0xFFFFFFFF
     return f"{c1:08x}{c2:08x}"
+
+
+def compute_project_gates_hash(project_dir: str, *, contents: dict[str, bytes] | None = None) -> str:
+    """Hash only top-level rule files. The compiler parses the exact bytes that were checked."""
+    directory = os.path.join(project_dir, ".scargate", "gates")
+    try:
+        with os.scandir(directory) as entries:
+            names = sorted(
+                (f.name for f in entries if f.name.lower().endswith((".json", ".yaml", ".yml")) and f.is_file()),
+                key=os.path.normcase,
+            )
+    except FileNotFoundError:
+        return ""
+    digest = hashlib.sha256()
+    for name in names:
+        digest.update(name.encode("utf-8") + b"\0")
+        with open(os.path.join(directory, name), "rb") as f:
+            raw = f.read()
+        digest.update(raw)
+        digest.update(b"\0")
+        if contents is not None:
+            contents[name] = raw
+    return digest.hexdigest()[:16]
 
 
 def canonicalize_client(client: str) -> str:
@@ -222,89 +288,79 @@ def canonicalize_tool(raw_tool: str, args_text: str = "", tool_aliases: dict | N
     return low or "unknown"
 
 
-def _split_top_level(cmd: str) -> tuple[list[str], bool]:
-    """Quote-aware top-level split on &&, ||, &, ;, |. Returns (raw_segments, ok)."""
-    if not cmd or len(cmd) > MAX_SHELL_LEN:
-        return [], False
-    segments: list[str] = []
-    buf: list[str] = []
-    quote: str | None = None
+class _QuotedOperator(str):
+    """Keep literal '>' arguments distinct from redirects until targets have been extracted."""
+
+
+def _scan_shell(cmd: str) -> tuple[list[list[str]], list[str], bool]:
+    """Tokenize the supported shell subset before removing quotes and escape information."""
+    if len(cmd) > MAX_SHELL_LEN:
+        return [], [], False
+    segments, operators, tokens, buf = [], [], [], []
+    quote = ""
+    started = False
     i = 0
-    n = len(cmd)
-    while i < n:
+    while i < len(cmd):
         ch = cmd[i]
+        nxt = cmd[i + 1:i + 2]
+        i += 1
         if quote:
-            buf.append(ch)
-            if ch == "\\" and quote == '"' and i + 1 < n:
+            if ch == quote:
+                quote = ""
+            elif ch == "\\" and quote == '"' and nxt in ('"', "\\"):
+                buf.append(nxt)
                 i += 1
-                buf.append(cmd[i])
-            elif ch == quote:
-                quote = None
-            i += 1
+            else:
+                buf.append(ch)
             continue
         if ch in ("'", '"'):
             quote = ch
+            started = True
+            continue
+        if ch == "\\" and nxt and nxt in " \t|&;>'\"":
+            buf.append(nxt)
+            i += 1
+            started = True
+            continue
+        if ch == "&" and nxt == ">" and not started:
+            ch = ">"
+            i += 1
+            nxt = cmd[i:i + 1]
+        if not ch.isspace() and ch not in ">|&;":
             buf.append(ch)
-            i += 1
+            started = True
             continue
-        if ch in (";", "\n"):
-            seg = "".join(buf).strip()
-            if seg:
-                segments.append(seg)
+        if started:
+            word = "".join(buf)
+            if ch != ">" or word not in ("1", "2"):
+                tokens.append(_QuotedOperator(word) if word in (">", ">>") else word)
             buf = []
-            i += 1
-            continue
-        if ch == "|":
-            seg = "".join(buf).strip()
-            if seg:
-                segments.append(seg)
-            buf = []
-            i += 2 if (i + 1 < n and cmd[i + 1] == "|") else 1
-            continue
-        if ch == "&":
-            # Keep PowerShell call operator `& ` at start of segment and redirections like `2>&1`
-            prev_ch = cmd[i - 1] if i > 0 else ""
-            next_ch = cmd[i + 1] if i + 1 < n else ""
-            if next_ch == "&":
-                seg = "".join(buf).strip()
-                if seg:
-                    segments.append(seg)
-                buf = []
+            started = False
+        if ch == ">":
+            if nxt == "&" and cmd[i + 1:i + 2].isdigit():
                 i += 2
-                continue
-            if prev_ch == ">" or not "".join(buf).strip():
-                buf.append(ch)
+            else:
+                tokens.append(">>" if nxt == ">" else ">")
+                i += int(nxt == ">")
+        elif ch in "|&;\n":
+            if ch == "&" and not tokens and nxt.isspace():
+                continue  # PowerShell call operator
+            op = ";" if ch == "\n" else ch
+            if ch in "|&" and nxt == ch:
+                op += ch
                 i += 1
-                continue
-            seg = "".join(buf).strip()
-            if seg:
-                segments.append(seg)
-            buf = []
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    if quote is not None:
-        return [], False
-    tail = "".join(buf).strip()
-    if tail:
-        segments.append(tail)
-    return segments, True
-
-
-def _tokenize_segment(seg: str) -> tuple[list[str], bool]:
-    import shlex
-
-    try:
-        tokens = shlex.split(seg, posix=True)
-        return tokens, bool(tokens)
-    except ValueError:
-        try:
-            tokens = shlex.split(seg, posix=False)
-            cleaned = [t.strip("\"'") for t in tokens if t.strip("\"'")]
-            return cleaned, bool(cleaned)
-        except ValueError:
-            return [], False
+            if tokens:
+                segments.append(tokens)
+                operators.append(op)
+                tokens = []
+    if quote:
+        return [], [], False
+    if started:
+        word = "".join(buf)
+        tokens.append(_QuotedOperator(word) if word in (">", ">>") else word)
+    if tokens:
+        segments.append(tokens)
+    return segments, operators[:max(0, len(segments) - 1)], True
 
 
 def _prog_name(token: str) -> str:
@@ -334,39 +390,37 @@ def _is_wrapper_flag(kind: str, tok: str) -> bool:
     return False
 
 
-def parse_shell_command(cmd: str, _depth: int = 0) -> tuple[list[list[str]], bool]:
-    """Top-level shell splitter + 1-layer wrapper unwrapper (handles bash -lc, pwsh -Command, etc.)."""
+def _parse_shell(cmd: str, depth: int = 0) -> tuple[list[list[str]], list[str], bool]:
     if not isinstance(cmd, str) or not cmd.strip():
-        return [], True
-    raw_segs, ok = _split_top_level(cmd.strip())
+        return [], [], True
+    segments, operators, ok = _scan_shell(cmd.strip())
     if not ok:
-        return [], False
-    result: list[list[str]] = []
-    for raw in raw_segs:
-        stripped = raw[1:].strip() if raw.startswith("& ") else raw
-        tokens, tok_ok = _tokenize_segment(stripped)
-        if not tok_ok:
-            return [], False
-        tokens = _strip_env_prefix(tokens)
-        if not tokens:
-            continue
-        prog = _prog_name(tokens[0])
-        if _depth == 0 and prog in SHELL_WRAPPERS:
-            wkind = SHELL_WRAPPERS[prog]
-            unwrapped = False
-            for idx, tok in enumerate(tokens[1:], start=1):
-                if _is_wrapper_flag(wkind, tok) and idx + 1 < len(tokens):
-                    inner_cmd = " ".join(tokens[idx + 1 :])
-                    inner_segs, inner_ok = parse_shell_command(inner_cmd, _depth=1)
-                    if not inner_ok:
-                        return [], False
-                    result.extend(inner_segs)
-                    unwrapped = True
+        return [], [], False
+    result, links = [], []
+    for pos, segment in enumerate(segments):
+        tokens = _strip_env_prefix(segment)
+        if pos:
+            links.append(operators[pos - 1])
+        wrapper = SHELL_WRAPPERS.get(_prog_name(tokens[0])) if not depth else None
+        if wrapper:
+            for idx, tok in enumerate(tokens[1:-1], start=1):
+                if _is_wrapper_flag(wrapper, tok):
+                    inner, connections, ok = _parse_shell(" ".join(tokens[idx + 1:]), depth=1)
+                    if not ok or not inner:
+                        return [], [], False
+                    result.extend(inner)
+                    links.extend(connections)
                     break
-            if unwrapped:
-                continue
-        result.append(tokens)
-    return result, True
+            else:
+                result.append(tokens)
+        else:
+            result.append(tokens)
+    return result, links, True
+
+
+def parse_shell_command(cmd: str) -> tuple[list[list[str]], bool]:
+    segments, _, ok = _parse_shell(cmd)
+    return segments, ok
 
 
 def _clean_write_target(tok: str) -> str:
@@ -406,25 +460,11 @@ def extract_shell_write_targets(segments: list[list[str]]) -> list[str]:
         i = 0
         while i < len(seg):
             tok = seg[i]
-            m = re.match(r"^(?:1|2|&)?>>?(.*)$", tok)
-            if m:
-                rest = m.group(1)
-                if rest:
-                    _add(rest)
-                elif i + 1 < len(seg):
+            if tok in (">", ">>") and not isinstance(tok, _QuotedOperator):
+                if i + 1 < len(seg):
                     _add(seg[i + 1])
-                    i += 1
-                i += 1
+                i += 2
                 continue
-            # Attached redirect like `echo hi>>.env`, ignoring quoted messages like `"a => b"` or `"a -> b"`
-            if ">" in tok and not tok.startswith("-") and " " not in tok and "=>" not in tok and "->" not in tok:
-                parts = re.split(r"(?:1|2|&)?>>?", tok, maxsplit=1)
-                if len(parts) == 2 and parts[1]:
-                    _add(parts[1])
-                    if parts[0]:
-                        clean_seg.append(parts[0])
-                    i += 1
-                    continue
             clean_seg.append(tok)
             i += 1
 
@@ -590,6 +630,13 @@ def check_gate_client_compatibility(gate: dict, client: str) -> tuple[bool, list
     return (len(reasons) == 0), reasons
 
 
+def normalized_tool_use_id(event: dict) -> str:
+    """Pair phases while preserving nested call suffixes such as call:2."""
+    raw = str(event.get("tool_use_id") or "")
+    prefix, sep, rest = raw.partition(":")
+    return rest if sep and prefix in ("pre", "post", "fail") else raw
+
+
 def command_signature(event: dict) -> str:
     """Stable short signature for `same_signature` count gates (e.g. `shell:pytest`, `shell:git:push`)."""
     tool = event.get("tool", "unknown")
@@ -618,6 +665,46 @@ def extract_exit_code(text: str) -> int | None:
     return None
 
 
+def classify_tool_result(response: object, *, is_error: bool = False, agy: bool = False) -> dict:
+    """Normalize structured exits and textual fallbacks identically for live and imported results."""
+    code = None
+    stderr = ""
+    available = response is not None
+    if isinstance(response, dict):
+        for key in ("exitCode", "exit_code"):
+            if type(response.get(key)) is int:
+                code = response[key]
+                break
+        available = any(response.get(k) is not None for k in ("stdout", "stderr", "output"))
+        stdout = str(response.get("stdout") or response.get("output") or "")
+        stderr = str(response.get("stderr") or "")
+        text = (stdout + "\n" + stderr).strip()
+        if response.get("interrupted"):
+            is_error, stderr = True, "interrupted"
+        is_error = is_error or bool(response.get("is_error"))
+    elif isinstance(response, str):
+        text = response
+    else:
+        text = "" if response is None else json.dumps(response, ensure_ascii=False)
+    if code is None:
+        code = extract_exit_code(text)
+    if code is None:
+        low = text.lower()
+        failed = any(m in low for m in ERR_MARKERS) or bool(CODEX_TEXT_FAIL_RE.search(text))
+        if agy and any(m in low[:240] for m in ("error:", "traceback", "failed to ", "exception")):
+            failed = True
+        if response is not None or is_error:
+            code = int(is_error or failed)
+    outcome = "fail" if is_error or code else ("unknown" if code is None else "ok")
+    return {
+        "outcome": outcome,
+        "exit_code": code,
+        "error_text": (stderr or text) if outcome == "fail" else "",
+        "text": "" if agy else text,
+        "output_text_available": available and not agy,
+    }
+
+
 def make_event(
     *,
     session_id: str,
@@ -634,12 +721,13 @@ def make_event(
     event_id: str = "",
     tool_use_id: str = "",
     output_text_available: bool = True,
+    history_index: int | None = None,
     overrides: dict | None = None,
 ) -> dict:
     """Build the single canonical Event dictionary used across hooks, importers, and backtest."""
     prof = _client_profile_for(client, overrides)
-    cmd_keys = tuple(prof.get("command_keys") or ()) + DEFAULT_COMMAND_KEYS
-    path_keys = tuple(prof.get("path_keys") or ()) + DEFAULT_PATH_KEYS
+    cmd_keys = DEFAULT_COMMAND_KEYS + tuple(prof.get("command_keys") or ())
+    path_keys = DEFAULT_PATH_KEYS + tuple(prof.get("path_keys") or ())
     tool_aliases = prof.get("tool_aliases") if isinstance(prof.get("tool_aliases"), dict) else None
 
     if isinstance(tool_input, dict):
@@ -656,7 +744,7 @@ def make_event(
                 break
     elif isinstance(tool_input, str):
         args_text = tool_input[:MAX_ARGS_TEXT]
-        command = tool_input if raw_tool.lower() in ("bash", "shell", "exec", "exec_command", "run_command") else ""
+        command = tool_input if raw_tool.lower() in ("bash", "shell", "exec", "exec_command", "run_command", "apply_patch") else ""
         path = ""
     else:
         args_text = ""
@@ -664,9 +752,16 @@ def make_event(
         path = ""
 
     tool = canonicalize_tool(raw_tool, args_text, tool_aliases=tool_aliases) if raw_tool else ""
+    connectors = []
     if tool == "shell" and command:
-        segments, parse_ok = parse_shell_command(command)
+        segments, connectors, parse_ok = _parse_shell(command)
         write_targets = extract_shell_write_targets(segments) if parse_ok else []
+    elif tool == "edit" and ("*** Begin Patch" in command or "*** Begin Patch" in args_text):
+        segments, parse_ok = [], True
+        patch_src = command if "*** Begin Patch" in command else args_text
+        write_targets = extract_apply_patch_paths(patch_src)
+        if not path and write_targets:
+            path = write_targets[0]
     else:
         segments, parse_ok = [], True
         write_targets = []
@@ -676,20 +771,23 @@ def make_event(
     if outcome == "unknown" and exit_code is not None:
         outcome = "ok" if exit_code == 0 else "fail"
 
-    ts = timestamp or time.strftime("%Y-%m-%dT%H:%M:%S")
+    ts = timestamp if history_index is not None else timestamp or time.strftime("%Y-%m-%dT%H:%M:%S")
     norm_p = normalize_path(path)
+    fingerprint = ""
+    if tool_use_id:
+        full_input = json.dumps([client, cwd, raw_tool, tool_input], sort_keys=True, separators=(",", ":"))
+        fingerprint = hashlib.sha256(full_input.encode()).hexdigest()
     if event_id:
         eid = event_id
     else:
-        nonce = tool_use_id or str(time.time_ns())
-        raw_id = f"{session_id}|{ts}|{nonce}|{kind}|{tool}|{norm_p}|{command[:80]}|{text[:80]}".encode("utf-8")
-        c1 = zlib.crc32(raw_id) & 0xFFFFFFFF
-        c2 = zlib.adler32(raw_id) & 0xFFFFFFFF
-        eid = f"{c1:08x}{c2:08x}"[:14]
+        nonce = history_index if history_index is not None else time.time_ns()
+        identity = [client, session_id, ts, kind, tool_use_id, nonce]
+        eid = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:20]
 
     return {
         "event_id": eid,
         "tool_use_id": tool_use_id,
+        "input_fingerprint": fingerprint,
         "session_id": session_id or "default",
         "client": canonicalize_client(client),
         "timestamp": ts,
@@ -698,6 +796,7 @@ def make_event(
         "raw_tool": raw_tool,
         "command": command[:MAX_ARGS_TEXT],
         "command_segments": segments,
+        "command_connectors": connectors,
         "write_targets": write_targets,
         "parse_ok": parse_ok,
         "path": norm_p,
@@ -776,20 +875,13 @@ def normalize_hook_payload(client: str, phase: str, payload: dict, *, overrides:
             )
         if low_ev == "posttooluse":
             err = str(payload.get("error") or "")
-            ec = extract_exit_code(err) if err else 0
-            outcome = "fail" if err else "ok"
-            # CRITICAL (Cantus P0): AGY PostToolUse stdin omits stdout -> output_text_available=False!
             return make_event(
                 session_id=session_id,
                 client="antigravity",
                 kind="post_tool",
                 raw_tool=raw_tool,
                 tool_input=tool_args,
-                text="",
-                output_text_available=False,
-                outcome=outcome,
-                exit_code=ec if ec is not None else (1 if err else 0),
-                error_text=err,
+                **classify_tool_result(err, is_error=bool(err), agy=True),
                 cwd=cwd,
                 tool_use_id=f"post:{tuid}" if tuid else "",
                 overrides=overrides,
@@ -840,44 +932,13 @@ def normalize_hook_payload(client: str, phase: str, payload: dict, *, overrides:
             overrides=overrides,
         )
     if low_ev == "posttooluse":
-        resp = payload.get("tool_response")
-        exit_code = None
-        err = ""
-        text = ""
-        outcome = "ok"
-        is_shell = canonicalize_tool(raw_tool) == "shell"
-        if isinstance(resp, dict):
-            if isinstance(resp.get("exitCode"), int):
-                exit_code = resp["exitCode"]
-            elif isinstance(resp.get("exit_code"), int):
-                exit_code = resp["exit_code"]
-            stdout = str(resp.get("stdout") or "")
-            stderr = str(resp.get("stderr") or "")
-            text = (stdout + "\n" + stderr).strip()
-            if exit_code is not None and exit_code != 0:
-                outcome = "fail"
-                err = stderr or stdout
-            elif resp.get("interrupted"):
-                outcome = "fail"
-                err = "interrupted"
-        elif isinstance(resp, str):
-            text = resp
-            if is_shell:
-                ec = extract_exit_code(resp)
-                if ec is not None and ec != 0:
-                    exit_code = ec
-                    outcome = "fail"
-                    err = resp
         return make_event(
             session_id=session_id,
             client=c,
             kind="post_tool",
             raw_tool=raw_tool,
             tool_input=tool_input,
-            text=text,
-            outcome=outcome,
-            exit_code=exit_code,
-            error_text=err,
+            **classify_tool_result(payload.get("tool_response")),
             cwd=cwd,
             tool_use_id=f"post:{tuid}" if tuid else "",
             overrides=overrides,
@@ -933,7 +994,7 @@ def _safe_regex_search(pattern: str, text: str) -> bool:
         return False
 
 
-def _match_path_globs(candidate_paths: list[str], path_globs: list[str]) -> bool:
+def _match_path_globs(candidate_paths: list[str], path_globs: list[str], excluded: list[str]) -> bool:
     import fnmatch
 
     for raw_p in candidate_paths:
@@ -942,7 +1003,10 @@ def _match_path_globs(candidate_paths: list[str], path_globs: list[str]) -> bool
             continue
         low_p = p.lower()
         base = low_p.rsplit("/", 1)[-1]
-        if any(fnmatch.fnmatch(low_p, g.lower()) or fnmatch.fnmatch(base, g.lower()) for g in path_globs):
+        # A single tool invocation can modify both an excluded file and a protected one.
+        if any(fnmatch.fnmatch(low_p, g.lower()) or fnmatch.fnmatch(base, g.lower()) for g in excluded):
+            continue
+        if not path_globs or any(fnmatch.fnmatch(low_p, g.lower()) or fnmatch.fnmatch(base, g.lower()) for g in path_globs):
             return True
     return False
 
@@ -966,7 +1030,9 @@ def matches_spec_tri(event: dict, spec: dict) -> str:
         if event.get("kind") not in kinds:
             return TRI_NOT_MATCHED
 
-    path_globs = spec.get("path_globs")
+    path_globs = spec.get("path_globs") or []
+    excluded_paths = spec.get("exclude_path_globs") or []
+    excluded_command = spec.get("exclude_command_regex")
     include_shell_writes = bool(spec.get("include_shell_writes", True))
     ev_tool = event.get("tool", "")
     shell_write_fallback = False
@@ -979,26 +1045,32 @@ def matches_spec_tri(event: dict, spec: dict) -> str:
                 include_shell_writes
                 and path_globs
                 and ev_tool == "shell"
-                and event.get("write_targets")
+                and (event.get("write_targets") or not event.get("parse_ok", True))
                 and any(t in ("edit", "write") for t in tools)
             ):
                 shell_write_fallback = True
             else:
                 return TRI_NOT_MATCHED
 
+    if not event.get("parse_ok", True) and (path_globs or excluded_paths or excluded_command or event.get("input_unknown")):
+        return TRI_UNKNOWN
     outcome_spec = spec.get("outcome")
-    if outcome_spec:
-        outcomes = [outcome_spec] if isinstance(outcome_spec, str) else list(outcome_spec)
-        if event.get("outcome") not in outcomes:
-            return TRI_NOT_MATCHED
-
     needs_shell = any(k in spec for k in ("program", "args_contains_all", "args_contains_any", "command_regex"))
-    if needs_shell:
+    targets = event.get("write_targets") or []
+    if needs_shell or (excluded_command and ev_tool == "shell"):
         if not event.get("parse_ok", True):
             return TRI_UNKNOWN
         segs: list[list[str]] = event.get("command_segments") or []
         if not segs:
-            return TRI_NOT_MATCHED
+            return TRI_UNKNOWN if excluded_command else TRI_NOT_MATCHED
+        if excluded_command:
+            remaining = [seg for seg in segs if not _safe_regex_search(excluded_command, " ".join(seg))]
+            if not remaining:
+                return TRI_NOT_MATCHED
+            if targets and len(remaining) < len(segs) and (path_globs or excluded_paths):
+                remaining_targets = extract_shell_write_targets(remaining)
+                targets = [p for p in targets if p in remaining_targets]
+            segs = remaining
         prog_spec = spec.get("program")
         progs = ({p.lower() for p in ([prog_spec] if isinstance(prog_spec, str) else prog_spec)} if prog_spec else None)
         req_all = [t.lower() for t in (spec.get("args_contains_all") or [])]
@@ -1024,14 +1096,34 @@ def matches_spec_tri(event: dict, spec: dict) -> str:
         if not seg_matched:
             return TRI_NOT_MATCHED
 
-    if path_globs:
-        candidates = list(event.get("write_targets") or []) if shell_write_fallback else ([event.get("path", "")] + (list(event.get("write_targets") or []) if (include_shell_writes and ev_tool == "shell") else []))
-        if not _match_path_globs(candidates, path_globs):
+    if path_globs or excluded_paths:
+        candidates = [] if shell_write_fallback else [event.get("path", "")]
+        if ev_tool in ("edit", "write") or (include_shell_writes and ev_tool == "shell"):
+            candidates.extend(targets)
+        if not any(candidates):
+            if path_globs:
+                return TRI_NOT_MATCHED
+            if ev_tool in ("edit", "write", "read"):
+                return TRI_UNKNOWN
+        elif not _match_path_globs(candidates, path_globs, excluded_paths):
             return TRI_NOT_MATCHED
 
     args_re = spec.get("args_regex")
     if args_re and not _safe_regex_search(args_re, event.get("args_text", "")):
         return TRI_NOT_MATCHED
+
+    if outcome_spec:
+        outcomes = [outcome_spec] if isinstance(outcome_spec, str) else outcome_spec
+        if event.get("outcome") not in outcomes:
+            if event.get("kind") == "post_tool" and event.get("outcome") == "unknown":
+                return TRI_UNKNOWN
+            return TRI_NOT_MATCHED
+        # Aggregate success only proves component success in a pure AND chain.
+        if (
+            needs_shell and event.get("kind") == "post_tool" and event.get("outcome") == "ok"
+            and any(op != "&&" for op in event.get("command_connectors", []))
+        ):
+            return TRI_UNKNOWN
 
     text_re = spec.get("text_regex")
     not_text_re = spec.get("not_text_regex")
@@ -1130,12 +1222,15 @@ def check_applies_when_tri(applies_when: dict, event: dict, history: list[dict])
     cwd_norm = normalize_path(cwd)
 
     cwd_globs = applies_when.get("cwd_globs")
-    if cwd_globs:
+    excluded_cwds = applies_when.get("exclude_cwd_globs")
+    if cwd_globs or excluded_cwds:
         import fnmatch
 
         if not cwd_norm:
             return TRI_UNKNOWN
-        if not any(fnmatch.fnmatch(cwd_norm.lower(), g.lower()) for g in cwd_globs):
+        if excluded_cwds and any(fnmatch.fnmatch(cwd_norm.lower(), g.lower()) for g in excluded_cwds):
+            return TRI_NOT_MATCHED
+        if cwd_globs and not any(fnmatch.fnmatch(cwd_norm.lower(), g.lower()) for g in cwd_globs):
             return TRI_NOT_MATCHED
 
     wtypes = applies_when.get("workspace_types") or []
@@ -1174,8 +1269,15 @@ def check_applies_when_tri(applies_when: dict, event: dict, history: list[dict])
     signals_any = applies_when.get("session_signals_any")
     if signals_any:
         window = history + [event]
-        if not any(matches_spec(e, sig) for sig in signals_any for e in window):
-            return TRI_NOT_MATCHED
+        unknown = False
+        for sig in signals_any:
+            for candidate in window:
+                state = matches_spec_tri(candidate, sig)
+                if state == TRI_MATCHED:
+                    return TRI_MATCHED
+                if state == TRI_UNKNOWN:
+                    unknown = True
+        return TRI_UNKNOWN if unknown else TRI_NOT_MATCHED
 
     return TRI_MATCHED
 
@@ -1183,6 +1285,15 @@ def check_applies_when_tri(applies_when: dict, event: dict, history: list[dict])
 def check_applies_when(applies_when: dict, event: dict, history: list[dict]) -> bool:
     """Boolean wrapper over `check_applies_when_tri` (`unknown` is conservatively False online)."""
     return check_applies_when_tri(applies_when, event, history) == TRI_MATCHED
+
+
+def _own_block(event: dict, gate: dict, trigger: dict) -> bool:
+    if event.get("outcome") != "blocked":
+        return False
+    if "winning_gate" in event or "decision" in event:
+        return event.get("winning_gate") == gate.get("id")
+    # Older single-rule replays only set the outcome, without a delivered decision.
+    return matches_spec(event, trigger)
 
 
 def evaluate_gate_tri(
@@ -1212,7 +1323,7 @@ def evaluate_gate_tri(
         probe = gate.get("workspace_probe")
         if probe:
             if not run_probe:
-                return TRI_NOT_MATCHED, ""
+                return TRI_UNKNOWN, ""
             violated, probe_msg = run_workspace_probe(probe, event.get("cwd", ""), session_start_epoch)
             if not violated:
                 return TRI_NOT_MATCHED, ""
@@ -1232,19 +1343,24 @@ def evaluate_gate_tri(
             req_spec = cond.get("require_event") or {}
             always_require = bool(cond.get("always_require", not since_spec))
 
-            since_idx = -1
+            since_idx = last_uncertain = -1
             if since_spec:
                 for idx, h in enumerate(history):
-                    if matches_spec(h, since_spec):
+                    since = matches_spec_tri(h, since_spec)
+                    if since == TRI_MATCHED:
                         since_idx = idx
+                    elif since == TRI_UNKNOWN:
+                        last_uncertain = idx
                 if since_idx == -1 and not always_require:
-                    return TRI_NOT_MATCHED, ""
+                    return (TRI_UNKNOWN if last_uncertain >= 0 else TRI_NOT_MATCHED), ""
 
-            search_slice = history[since_idx + 1 :] if since_idx >= 0 else history
             saw_unknown = False
-            for h in search_slice:
-                r_state = matches_spec_tri(h, req_spec)
+            for idx in range(since_idx + 1, len(history)):
+                r_state = matches_spec_tri(history[idx], req_spec)
                 if r_state == TRI_MATCHED:
+                    if idx <= last_uncertain:
+                        saw_unknown = True
+                        continue
                     return TRI_NOT_MATCHED, ""
                 if r_state == TRI_UNKNOWN:
                     saw_unknown = True
@@ -1260,32 +1376,32 @@ def evaluate_gate_tri(
                 return TRI_NOT_MATCHED, ""
             auto_release_on_followup = bool(cond.get("auto_release_on_followup", True))
             max_blocks_per_arm = int(cond.get("max_blocks_per_arm", 2))
-            armed = False
+            armed = TRI_NOT_MATCHED
             blocks_since_arm = 0
             for h in history:
-                if armed:
-                    if matches_spec(h, rel_spec):
-                        armed = False
-                        blocks_since_arm = 0
+                if armed != TRI_NOT_MATCHED:
+                    release = matches_spec_tri(h, rel_spec)
+                    if release == TRI_MATCHED:
+                        armed = TRI_NOT_MATCHED
                         continue
-                    if matches_spec(h, arm_spec):
-                        armed = True
-                        blocks_since_arm = 0
+                    if release == TRI_UNKNOWN:
+                        armed = TRI_UNKNOWN
                         continue
-                    if auto_release_on_followup and h.get("kind") == "user_msg":
-                        armed = False
-                        blocks_since_arm = 0
-                        continue
-                    if h.get("outcome") == "blocked" and matches_spec(h, trigger):
-                        blocks_since_arm += 1
-                        if max_blocks_per_arm > 0 and blocks_since_arm >= max_blocks_per_arm:
-                            armed = False
-                            blocks_since_arm = 0
-                else:
-                    if matches_spec(h, arm_spec):
-                        armed = True
-                        blocks_since_arm = 0
-            if armed:
+                arm = matches_spec_tri(h, arm_spec)
+                if arm == TRI_MATCHED:
+                    armed = TRI_MATCHED
+                    blocks_since_arm = 0
+                elif arm == TRI_UNKNOWN:
+                    armed = TRI_UNKNOWN
+                elif auto_release_on_followup and h.get("kind") == "user_msg":
+                    armed = TRI_NOT_MATCHED
+                elif armed != TRI_NOT_MATCHED and _own_block(h, gate, trigger):
+                    blocks_since_arm += 1
+                    if max_blocks_per_arm > 0 and blocks_since_arm >= max_blocks_per_arm:
+                        armed = TRI_NOT_MATCHED
+            if armed == TRI_UNKNOWN:
+                return TRI_UNKNOWN, ""
+            if armed == TRI_MATCHED:
                 return TRI_MATCHED, gate.get("reason", f"Action held by gate {gate.get('id', '')} until explicit release")
             return TRI_NOT_MATCHED, ""
 
@@ -1301,21 +1417,31 @@ def evaluate_gate_tri(
         threshold = int(cond.get("threshold", 3))
         cur_sig = command_signature(event)
 
-        cnt = 0
+        # Track both extremes so a later known reset or enough definite hits resolve uncertainty.
+        minimum = maximum = 0
         for h in history:
-            if h.get("outcome") == "blocked" and matches_spec(h, trigger):
-                if not same_sig or command_signature(h) == cur_sig:
-                    cnt = 0
-                    continue
-            if reset_spec and matches_spec(h, reset_spec):
-                if not same_sig or command_signature(h) == cur_sig:
-                    cnt = 0
-                    continue
-            if matches_spec(h, count_spec):
-                if not same_sig or command_signature(h) == cur_sig:
-                    cnt += 1
-        if cnt >= threshold:
+            if same_sig and command_signature(h) != cur_sig:
+                continue
+            if _own_block(h, gate, trigger):
+                minimum = maximum = 0
+                continue
+            if h.get("outcome") == "blocked":
+                continue
+            reset = matches_spec_tri(h, reset_spec) if reset_spec else TRI_NOT_MATCHED
+            if reset == TRI_MATCHED:
+                minimum = maximum = 0
+                continue
+            counted = matches_spec_tri(h, count_spec)
+            if counted == TRI_MATCHED:
+                minimum += 1
+            if counted != TRI_NOT_MATCHED:
+                maximum += 1
+            if reset == TRI_UNKNOWN:
+                minimum = 0
+        if minimum >= threshold:
             return TRI_MATCHED, gate.get("reason", f"Count threshold ({threshold}) reached for gate {gate.get('id', '')}")
+        if maximum >= threshold:
+            return TRI_UNKNOWN, ""
         return TRI_NOT_MATCHED, ""
 
     return TRI_NOT_MATCHED, ""
@@ -1364,44 +1490,50 @@ def evaluate_event(
     effective_client = canonicalize_client(client or event.get("client", ""))
 
     for gate in gates:
-        state = gate.get("state", "shadow")
-        if state in ("retired", "candidate"):
-            continue
-        if state == "enforce":
-            if effective_client in CLIENT_CAPABILITIES:
-                supported, _ = check_gate_client_compatibility(gate, effective_client)
-                if not supported:
-                    continue
-            elif client_capabilities is not None:
-                req_caps = set(gate.get("requires_events") or [])
-                if not req_caps.issubset(client_capabilities):
-                    continue
-
-        triggered, detail = evaluate_gate(
-            gate,
-            event,
-            history,
-            session_start_epoch=session_start_epoch,
-            run_probe=run_probe,
-        )
-        if not triggered:
-            continue
-
-        action = gate.get("action", "hint")
-        hit = {
-            "gate_id": gate.get("id", "unknown"),
-            "action": action,
-            "state": state,
-            "scope": gate.get("scope", "global"),
-            "reason": detail,
-            "hint_text": gate.get("hint_text") or detail,
-        }
-        if state == "shadow":
-            shadow_hits.append(hit)
-        elif state == "enforce":
-            if action == "hint" and hit["gate_id"] in sent_hints:
+        try:
+            state = gate.get("state", "shadow")
+            if state in ("retired", "candidate"):
                 continue
-            enforce_hits.append(hit)
+            if state == "enforce":
+                if effective_client in CLIENT_CAPABILITIES:
+                    supported, _ = check_gate_client_compatibility(gate, effective_client)
+                    if not supported:
+                        continue
+                elif client_capabilities is not None:
+                    req_caps = set(gate.get("requires_events") or [])
+                    if not req_caps.issubset(client_capabilities):
+                        continue
+
+            triggered, detail = evaluate_gate(
+                gate,
+                event,
+                history,
+                session_start_epoch=session_start_epoch,
+                run_probe=run_probe,
+            )
+            if not triggered:
+                continue
+
+            action = gate.get("action", "hint")
+            if action not in ACTION_PRIORITY:
+                continue
+            hit = {
+                "gate_id": gate.get("id", "unknown"),
+                "action": action,
+                "state": state,
+                "scope": gate.get("scope", "global"),
+                "reason": detail,
+                "hint_text": gate.get("hint_text") or detail,
+            }
+            if state == "shadow":
+                shadow_hits.append(hit)
+            elif state == "enforce":
+                if action == "hint" and hit["gate_id"] in sent_hints:
+                    continue
+                enforce_hits.append(hit)
+        except Exception:
+            # A malformed rule must never discard a decision from another gate.
+            continue
 
     if not enforce_hits:
         return {
@@ -1468,22 +1600,42 @@ def _load_session_history(session_file: str) -> tuple[list[dict], set[str], floa
     return events, sent_hints, start_epoch, carryovers
 
 
-def _load_compiled_gates(state_dir: str, cwd: str) -> tuple[list[dict], str]:
-    """Read compiled gates ONLY from trusted `state_dir` (NEVER from untrusted `cwd`)."""
-    mode = "shadow"
-    if cwd:
-        proj_key = project_compiled_key(cwd)
-        proj_compiled = os.path.join(state_dir, "compiled", f"{proj_key}.json")
-        if os.path.exists(proj_compiled):
-            with open(proj_compiled, "r", encoding="utf-8-sig") as fp:
-                data = json.load(fp)
-            return data.get("gates") or [], data.get("mode", "shadow")
-    global_compiled = os.path.join(state_dir, "compiled_gates.json")
-    if os.path.exists(global_compiled):
-        with open(global_compiled, "r", encoding="utf-8-sig") as fp:
-            data = json.load(fp)
-        return data.get("gates") or [], data.get("mode", "shadow")
-    return [], mode
+def _load_compiled_gates(state_dir: str, cwd: str, client: str = "") -> tuple[list[dict], str]:
+    """Use the global baseline even when a project cache is stale, missing or unreadable."""
+    global_path = os.path.join(state_dir, "compiled_gates.json")
+    if not os.path.isfile(global_path):
+        return [], "shadow"
+    with open(global_path, encoding="utf-8-sig") as fp:
+        raw = fp.read()
+    data = json.loads(raw)
+    gates = data.get("gates") or []
+    mode = (data.get("client_modes") or {}).get(client, data.get("mode", "shadow"))
+    if not cwd:
+        return gates, mode
+
+    trust_path = os.path.join(state_dir, "trusted_projects.json")
+    if not os.path.isfile(trust_path):
+        return gates, mode
+    try:
+        with open(trust_path, encoding="utf-8-sig") as fp:
+            trust = json.load(fp)
+        project = os.path.normcase(os.path.abspath(cwd))
+        while project not in trust:
+            parent = os.path.dirname(project)
+            if parent == project:
+                return gates, mode
+            project = parent
+        trusted = trust[project]
+        cache = os.path.join(state_dir, "compiled", project_compiled_key(project) + ".json")
+        with open(cache, encoding="utf-8-sig") as fp:
+            cached = json.load(fp)
+        if cached.get("project_dir") != project or cached.get("global_hash") != hashlib.sha256(raw.encode()).hexdigest():
+            return gates, mode
+        if trusted and cached.get("project_hash") == trusted and compute_project_gates_hash(project) == trusted:
+            gates = gates + [g for g in cached["gates"] if g.get("scope") == "project"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return gates, mode
 
 
 def _default_state_dir() -> str:
@@ -1638,7 +1790,7 @@ def handle_hook_invocation(
 
         overrides = load_client_overrides(sdir)
         event = normalize_hook_payload(c, phase, payload, overrides=overrides)
-        sid = sanitize_session_id(event["session_id"])
+        sid = session_file_key(c, event["session_id"])
         session_file = os.path.join(sdir, "sessions", f"{sid}.jsonl")
         ledger_file = os.path.join(sdir, "ledger.jsonl")
 
@@ -1651,24 +1803,22 @@ def handle_hook_invocation(
             pass
 
         history, sent_hints, start_epoch, carryovers = _load_session_history(session_file)
-        gates, global_mode = _load_compiled_gates(sdir, event.get("cwd", ""))
+        gates, global_mode = _load_compiled_gates(sdir, event.get("cwd", ""), c)
 
         if global_mode == "shadow":
             gates = [dict(g, state="shadow") if g.get("state") == "enforce" else g for g in gates]
 
         hook_ev_name = str(payload.get("hookEventName") or payload.get("hook_event_name") or phase)
 
-        # P0-2: Dedup double-mounted calls on (tool_use_id, kind, command_signature, path) so reused IDs never bypass!
+        # Retry signatures are deliberately coarse. Double mounting requires identical full input.
         tuid = event.get("tool_use_id", "")
         cur_sig = command_signature(event)
-        cur_path = event.get("path", "")
         if tuid and event["kind"] in ("pre_tool", "post_tool"):
             for prev in reversed(history[-12:]):
                 if (
                     prev.get("tool_use_id") == tuid
                     and prev.get("kind") == event["kind"]
-                    and command_signature(prev) == cur_sig
-                    and prev.get("path", "") == cur_path
+                    and prev.get("input_fingerprint") == event["input_fingerprint"]
                 ):
                     rc_d, out_d, err_d, _, _ = _emit_client_output(
                         c,
@@ -1705,7 +1855,8 @@ def handle_hook_invocation(
                 still_violated = still_res["decision"] == "deny"
                 unres_event = dict(event)
                 unres_event["decision"] = "allow"
-                unres_event["winning_gate"] = prev_stop_deny.get("winning_gate") if still_violated else None
+                unres_event["previous_stop_gate"] = prev_stop_deny.get("winning_gate")
+                unres_event["winning_gate"] = still_res["winning_gate"] if still_violated else None
                 unres_event["outcome"] = "unresolved_stop" if still_violated else "ok"
                 _safe_append_jsonl(sdir, session_file, {"rec_type": "event", "epoch": time.time(), "event": unres_event}, c, phase)
                 _safe_append_jsonl(
@@ -1724,8 +1875,9 @@ def handle_hook_invocation(
                         "outcome": unres_event["outcome"],
                         "parse_ok": True,
                         "decision": "allow",
+                        "previous_stop_gate": unres_event["previous_stop_gate"],
                         "winning_gate": unres_event["winning_gate"],
-                        "enforce_hits": [],
+                        "enforce_hits": [h["gate_id"] for h in still_res["enforce_hits"]],
                         "shadow_hits": [],
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
                     },
@@ -1733,7 +1885,7 @@ def handle_hook_invocation(
                     phase,
                 )
                 if still_violated:
-                    gid = prev_stop_deny.get("winning_gate") or "stop-gate"
+                    gid = still_res["winning_gate"]
                     _safe_append_jsonl(
                         sdir,
                         session_file,
@@ -1741,6 +1893,7 @@ def handle_hook_invocation(
                             "rec_type": "unresolved_carryover",
                             "epoch": time.time(),
                             "gate_id": gid,
+                            "previous_stop_gate": unres_event["previous_stop_gate"],
                             "message": f"[scargate unresolved:{gid}] Prior turn exited with unresolved stop violation: {still_res['reason']}",
                         },
                         c,

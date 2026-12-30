@@ -18,11 +18,11 @@ import re
 from pathlib import Path
 from typing import Any
 
-from scargate.backtest import backtest_gate_on_sessions
+from scargate.backtest import backtest_gates_temporal
 from scargate.dsl import validate_gate
-from scargate.hook_runtime import command_signature, evaluate_gate
+from scargate.hook_runtime import USER_REJECTION_MARKERS, command_signature, evaluate_gate
 from scargate.providers import LLMProvider
-from scargate.redact import redact_text
+from scargate.redact import redact_args, redact_text
 
 CORRECTION_PATTERNS = [
     r"别(?:再|乱|直接|动|改|用|跑|写|删|猜|编|装|开|问|老是|总|一上来|抢|提|放)",
@@ -49,16 +49,6 @@ CORRECTION_PATTERNS = [
     r"\bdon'?t\b|\bdo not\b|\brevert\b|\bundo\b|\bnever\b|\binstead of\b|\bwhy did you\b|\byou forgot\b",
 ]
 CORRECTION_RE = re.compile("|".join(CORRECTION_PATTERNS), re.IGNORECASE)
-
-USER_REJECTION_MARKERS = (
-    "aborted by user",
-    "rejected by user",
-    "user declined",
-    "denied by user",
-    "user doesn't want",
-    "browser use rejected",
-    "interrupted by user",
-)
 
 RHETORICAL_FP_RE = re.compile(r"对不对|不知道.*对不对|我有点忘了|我懒得写了", re.IGNORECASE)
 TEMP_EXCEPTION_RE = re.compile(r"这次先|今天先|临时先|先凑合|急着交|just this once|for now only|temporarily skip", re.IGNORECASE)
@@ -134,7 +124,7 @@ def extract_stage1_signals(sessions: list[dict[str, Any]], *, window_radius: int
                             "session_id": sess["session_id"],
                             "event_id": ev["event_id"],
                             "tool": ev.get("tool", ""),
-                            "preview": redact_text((ev.get("command") or ev.get("args_text") or "")[:140]),
+                            "preview": (redact_text(ev.get("command", "")) or redact_args(ev.get("args_text", "")))[:140],
                             "error": redact_text(low_err[:120]),
                         }
                     )
@@ -153,7 +143,7 @@ def extract_stage1_signals(sessions: list[dict[str, Any]], *, window_radius: int
                                 "event_id": ev["event_id"],
                                 "signature": sig,
                                 "tool": ev.get("tool", ""),
-                                "preview": redact_text((ev.get("command") or ev.get("args_text") or "")[:140]),
+                                "preview": (redact_text(ev.get("command", "")) or redact_args(ev.get("args_text", "")))[:140],
                             }
                         )
                 elif ev.get("outcome") == "ok":
@@ -176,9 +166,9 @@ def extract_stage1_signals(sessions: list[dict[str, Any]], *, window_radius: int
                             "kind": pe["kind"],
                             "tool": pe.get("tool", ""),
                             "outcome": pe.get("outcome", "unknown"),
-                            "command": redact_text(pe.get("command", "")[:140]),
-                            "path": redact_text(pe.get("path", "")[:120]),
-                            "args_preview": redact_text(pe.get("args_text", "")[:140]),
+                            "command": redact_text(pe.get("command", ""))[:140],
+                            "path": redact_text(pe.get("path", ""))[:120],
+                            "args_preview": redact_args(pe.get("args_text", ""))[:140],
                         }
                         for pe in evs[start:idx]
                         if pe.get("kind") in ("pre_tool", "post_tool")
@@ -193,7 +183,7 @@ def extract_stage1_signals(sessions: list[dict[str, Any]], *, window_radius: int
                             "matched_keywords": sorted({m.lower() for m in hits})[:5],
                             "likely_one_off": bool(TEMP_EXCEPTION_RE.search(txt)),
                             "likely_vague": bool(VAGUE_ONLY_RE.match(txt.strip())),
-                            "user_message": redact_text(txt[:260]),
+                            "user_message": redact_text(txt)[:260],
                             "prior_events": prior,
                         }
                     )
@@ -373,8 +363,13 @@ def mine_candidate_from_window(
             "user_message": window["user_message"],
         }
 
-    gate = res["gate"]
-    cited_id = str(res.get("cited_event_id") or "")
+    gate = dict(res["gate"], state="candidate", scope="global", high_risk=False)
+    cited_id = res.get("cited_event_id")
+    prior_ids = {ev["event_id"] for ev in window.get("prior_events", [])}
+    source = [
+        s for s in sessions
+        if s["client"] == window["client"] and s["session_id"] == window["session_id"]
+    ]
     gate["provenance"] = {
         "source": "mined",
         "window_id": window["window_id"],
@@ -383,13 +378,17 @@ def mine_candidate_from_window(
         "cited_event_id": cited_id,
     }
 
-    # Code-verified evidence check: if cited_event_id is given, gate MUST fire on it!
-    if cited_id and not verify_gate_against_cited_event(gate, sessions, cited_id):
+    if (
+        not isinstance(cited_id, str)
+        or not cited_id.strip()
+        or cited_id not in prior_ids
+        or not verify_gate_against_cited_event(gate, source, cited_id)
+    ):
         return {
             "status": "discarded_unverified",
             "window_id": window["window_id"],
             "gate_id": gate["id"],
-            "reason": f"Compiled gate did not trigger on cited event {cited_id}",
+            "reason": "Missing or unverified evidence in this correction window",
         }
 
     return {"status": "candidate", "window_id": window["window_id"], "gate": gate}
@@ -414,14 +413,16 @@ def pin_rule(
             "soft_text": redacted_rule,
         }
 
-    gate = res["gate"]
-    gate["scope"] = scope
+    gate = dict(res["gate"], scope=scope, state="candidate", high_risk=False)
     gate["provenance"] = {"source": "pinned", "raw_rule": redacted_rule}
-    bt = backtest_gate_on_sessions(gate, sessions, max_samples=10)
+    temporal = backtest_gates_temporal([gate], sessions)
+    result = temporal["gates"][0]
+    bt = dict(result["overall"], sample_hits=(result["train_samples"] + result["holdout_samples"])[:10])
     return {
         "enforceable": True,
         "gate": gate,
         "backtest": bt,
+        "temporal_backtest": temporal,
     }
 
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -25,7 +26,7 @@ from scargate.providers import discover_local_cli_binary
 SCARGATE_TAG = "--scargate-managed"
 AGY_HOOK_NAME = "scargate"
 HOOK_EVENTS_CLAUDE_LIKE = ("PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "UserPromptSubmit")
-HOOK_EVENTS_CODEX = ("PreToolUse", "PostToolUse", "Stop")
+HOOK_EVENTS_CODEX = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop")
 HOOK_EVENTS_AGY = ("PreToolUse", "PostToolUse", "PreInvocation", "Stop")
 
 
@@ -51,7 +52,7 @@ def detect_clients() -> list[dict[str, Any]]:
         ("qoder", "verified", home / ".qoder" / "settings.json", "qodercli"),
         ("claude", "verified", home / ".claude" / "settings.json", "claude"),
         ("antigravity", "verified", home / ".gemini" / "config" / "hooks.json", "agy"),
-        ("codex", "experimental", home / ".codex" / "hooks.json", "codex"),
+        ("codex", "verified", home / ".codex" / "hooks.json", "codex"),
     ]
     found: list[dict[str, Any]] = []
     for name, support_level, cfg_path, cli_key in specs:
@@ -127,7 +128,14 @@ def _is_scargate_subhook(sub: Any) -> bool:
     if not isinstance(sub, dict):
         return False
     cmd = str(sub.get("command") or "")
-    return SCARGATE_TAG in cmd or "scargate/bin/hook_runtime.py" in cmd.replace("\\", "/") or "hook_runtime.py" in cmd
+    normalized = cmd.replace("\\", "/")
+    return bool(
+        re.search(r"""(?:^|[\s"'])--scargate-managed(?=$|[\s"'])""", cmd)
+        or re.search(
+            r"""(?:^|[/\s"'])\.?scargate/bin/(?:hook_runtime\.py|scar-hook\.(?:sh|cmd))(?=$|[\s"'])""",
+            normalized, re.IGNORECASE,
+        )
+    )
 
 
 def _strip_scargate_from_entries(entries: list[Any]) -> tuple[list[Any], int]:
@@ -143,7 +151,7 @@ def _strip_scargate_from_entries(entries: list[Any]) -> tuple[list[Any], int]:
             kept_subs = [s for s in subhooks if not _is_scargate_subhook(s)]
             diff = len(subhooks) - len(kept_subs)
             removed += diff
-            if kept_subs:
+            if kept_subs or not diff:
                 new_grp = dict(grp)
                 new_grp["hooks"] = kept_subs
                 kept_groups.append(new_grp)
@@ -293,7 +301,16 @@ def mount_hooks(
                 }
             ],
         }
-        data[AGY_HOOK_NAME] = agy_block
+        existing = data.get(AGY_HOOK_NAME, {})
+        if not isinstance(existing, dict):
+            raise ValueError("Expected an object for the scargate hook group")
+        for event in HOOK_EVENTS_AGY:
+            prior = existing.get(event, [])
+            if not isinstance(prior, list):
+                raise ValueError(f"Expected a list for scargate.{event}")
+            kept, _ = _strip_scargate_from_entries(prior)
+            agy_block[event] = kept + agy_block[event]
+        data[AGY_HOOK_NAME] = {**existing, **agy_block}
         _atomic_write_text(target, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         return {
             "client": c,

@@ -14,7 +14,21 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from scargate.hook_runtime import command_signature, evaluate_gate, matches_spec, sanitize_session_id
+from scargate.hook_runtime import (
+    CLIENT_CAPABILITIES,
+    USER_REJECTION_MARKERS,
+    TRI_MATCHED,
+    TRI_NOT_MATCHED,
+    TRI_UNKNOWN,
+    canonicalize_client,
+    evaluate_gate_tri,
+    matches_spec,
+    matches_spec_tri,
+    normalized_tool_use_id,
+    sanitize_session_id,
+    session_file_key,
+)
+from scargate.redact import redact_text
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -34,9 +48,22 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def load_session_events(state_dir: Path, session_id: str) -> list[dict[str, Any]]:
-    sfile = state_dir / "sessions" / f"{sanitize_session_id(session_id)}.jsonl"
-    return [r["event"] for r in _read_jsonl(sfile) if r.get("rec_type") == "event" and isinstance(r.get("event"), dict)]
+def load_session_events(state_dir: Path, session_id: str, client: str = "") -> list[dict[str, Any]]:
+    """Read legacy sessions first, filtering collisions by the original ID and client."""
+    clients = [canonicalize_client(client)] if client else CLIENT_CAPABILITIES
+    keys = [sanitize_session_id(session_id), *(session_file_key(c, session_id) for c in clients)]
+    events = []
+    for key in keys:
+        for row in _read_jsonl(state_dir / "sessions" / f"{key}.jsonl"):
+            ev = row.get("event")
+            if row.get("rec_type") != "event" or not isinstance(ev, dict):
+                continue
+            if ev.get("session_id", session_id) != session_id:
+                continue
+            if client and ev.get("client") and canonicalize_client(ev["client"]) not in clients:
+                continue
+            events.append(ev)
+    return events
 
 
 def record_feedback(state_dir: Path, event_id: str, gate_id: str, label: str, note: str = "") -> None:
@@ -65,6 +92,205 @@ def load_false_positive_ids(state_dir: Path) -> set[str]:
     return {eid for (_, eid), lbl in load_feedback_map(state_dir).items() if lbl == "false_positive"}
 
 
+def _same_target(before: dict, after: dict) -> bool:
+    """Require the same operation. Changes to the command need explicit recovery evidence."""
+    if before.get("tool") != after.get("tool") or before.get("cwd") != after.get("cwd"):
+        return False
+    if before.get("path") != after.get("path") or before.get("write_targets") != after.get("write_targets"):
+        return False
+    if before.get("tool") == "shell":
+        segments = before.get("command_segments")
+        return bool(segments) and segments == after.get("command_segments") and (
+            before.get("command_connectors", []) == after.get("command_connectors", [])
+        )
+    return bool(before.get("path")) or before.get("args_text") == after.get("args_text")
+
+
+def _successful_post(event: dict) -> bool:
+    if event.get("kind") != "post_tool" or event.get("outcome") != "ok":
+        return False
+    message = (event.get("error_text") or event.get("text") or "").lower()
+    return (
+        event.get("exit_code") in (None, 0)
+        and not str(event.get("tool_use_id", "")).startswith("fail:")
+        and not any(marker in message for marker in USER_REJECTION_MARKERS)
+    )
+
+
+def _approval_event(original: dict, following: list[dict]) -> dict | None:
+    call_id = normalized_tool_use_id(original)
+    if call_id:
+        for event in following:
+            if normalized_tool_use_id(event) != call_id:
+                continue
+            if event.get("kind") == "pre_tool":
+                return None  # Reused ID, no unambiguous result for the original request.
+            if event.get("kind") == "post_tool":
+                return event if _successful_post(event) else None
+    # Legacy clients without IDs can only prove an adjacent, identical operation.
+    if not following or (call_id and normalized_tool_use_id(following[0])):
+        return None
+    first = following[0]
+    return first if _successful_post(first) and _same_target(original, first) else None
+
+
+def _recovery_event(gate: dict, original: dict, following: list[dict], used: set[str]) -> dict | None:
+    condition = gate.get("condition") or {}
+    retry = condition.get("type") in ("sequence", "count")
+    trigger = dict(condition.get("trigger") or {}, kind="post_tool", outcome="ok")
+    resolved_by = gate.get("resolved_by")
+    for event in following:
+        eid = event.get("event_id")
+        if not eid or eid in used or not _successful_post(event):
+            continue
+        if resolved_by and matches_spec(event, resolved_by):
+            return event
+        if retry and _same_target(original, event) and matches_spec(event, trigger):
+            return event
+    return None
+
+
+def _event_summary(event: dict | None) -> dict | None:
+    """Never return raw prompts, command arguments, patch bodies, stdout or feedback notes."""
+    if not event:
+        return None
+    paths = event.get("write_targets") or [event.get("path", "")]
+    preview = ", ".join(p.rsplit("/", 1)[-1] for p in paths[:4] if p)
+    if event.get("tool") == "shell":
+        programs = [s[0].replace("\\", "/").rsplit("/", 1)[-1] for s in event.get("command_segments", []) if s]
+        preview = " ".join(filter(None, [" / ".join(programs[:4]), preview]))
+    return {
+        "event_id": event.get("event_id"), "kind": event.get("kind"), "tool": event.get("tool"),
+        "ts": event.get("timestamp") or event.get("ts"), "outcome": event.get("outcome"),
+        "preview": " ".join(redact_text(preview).split())[:160],
+    }
+
+
+def _turn_after(events: list[dict], pos: int, rows: list[tuple[int, dict]], row_pos: int) -> tuple[list[dict], dict]:
+    # Ledger-only stops exist in older sessions. A denied Stop permits a continuation.
+    stop = {}
+    for i in range(row_pos + 1, len(rows)):
+        candidate = rows[i][1]
+        if candidate.get("kind") == "user_msg":
+            break
+        if candidate.get("kind") == "stop":
+            stop = candidate
+            if stop.get("decision") != "deny" and stop.get("outcome") != "blocked":
+                break
+    following = []
+    if pos >= 0:
+        for i in range(pos + 1, len(events)):
+            ev = events[i]
+            if ev.get("kind") == "user_msg":
+                stop = {}
+                break
+            if ev.get("kind") == "stop" and ev.get("outcome") != "blocked" and ev.get("decision") != "deny":
+                if ev.get("event_id") != stop.get("event_id"):
+                    stop = {}
+                break
+            following.append(ev)
+    return following, stop
+
+
+def _intervention_evidence(
+    gate: dict, row: dict, original: dict, preceding: list[dict], following: list[dict], stop: dict,
+    used: set[str], feedback: str | None, *, shadow: bool,
+) -> dict:
+    gid, eid = gate["id"], row.get("event_id")
+    decision = row.get("decision")
+    approval = _approval_event(original, following) if decision == "ask" and not shadow else None
+    blocked = not shadow and decision in ("deny", "ask") and approval is None
+    clean = stop.get("decision") == "allow" and stop.get("outcome") == "ok"
+    is_fp = feedback == "false_positive"
+    bypass = recovery = prerequisite = uncertain = None
+    condition = gate.get("condition") or {}
+    prior = preceding[-2] if len(preceding) >= 2 and preceding[-2].get("kind") != "stop" else None
+    if blocked and original:
+        trigger = dict(condition.get("match" if condition.get("type") == "match" else "trigger") or {})
+        trigger.setdefault("kind", "pre_tool")
+        for ev in following:
+            handled = ev.get("winning_gate") == gid and ev.get("decision") in ("deny", "ask")
+            if ev.get("outcome") != "blocked" and not handled:
+                state, _ = evaluate_gate_tri(gate, ev, preceding, run_probe=False)
+                if state == TRI_MATCHED:
+                    bypass = ev
+                    break
+                if state == TRI_UNKNOWN and matches_spec_tri(ev, trigger) != TRI_NOT_MATCHED:
+                    uncertain = ev
+            preceding.append(ev)
+        recovery = _recovery_event(gate, original, following, used)
+        required = condition.get("require_event") or condition.get("release_event")
+        if required:
+            for ev in following:
+                if ev is recovery:
+                    break
+                if matches_spec(ev, required):
+                    prerequisite = ev
+
+    if shadow:
+        verdict = "shadow_hit"
+    elif decision == "hint":
+        verdict = "hint_sent"
+    elif approval:
+        verdict = "ask_approved"
+    elif is_fp:
+        verdict = "false_positive"
+    elif stop.get("outcome") == "unresolved_stop" and stop.get("winning_gate") in (None, gid):
+        verdict = "unresolved_stop"
+    elif not clean:
+        verdict = "pending"
+    elif bypass:
+        verdict = "bypass"
+    elif not recovery or uncertain:
+        verdict = "pending"
+    else:
+        verdict = "verified_save"
+        used.add(recovery["event_id"])
+
+    checks = []
+
+    def check(key: str, passed: bool | None, detail: str, ev: dict | None = None) -> None:
+        checks.append({"key": key, "passed": passed, "detail": detail, "event_id": ev.get("event_id") if ev else None})
+
+    if approval:
+        check("blocked", False, "确认后工具已成功执行", approval)
+    elif blocked:
+        check("blocked", True, "门禁拒绝执行" if decision == "deny" else "请求确认后未见批准执行", row)
+    else:
+        check("blocked", False, "影子命中，本门禁未拦截" if shadow else "仅发送提醒", row)
+    if bypass:
+        check("no_bypass", False, "同轮另一次违规操作未被拦下", bypass)
+    elif uncertain or not (blocked and original and clean):
+        check("no_bypass", None, "没有足够证据核验整轮操作", uncertain)
+    else:
+        check("no_bypass", True, "同轮未发现绕过")
+    if recovery:
+        check("recovery", True, "找到成功恢复事件", recovery)
+    elif not blocked or not original or not stop:
+        check("recovery", None, "尚无法核验恢复")
+    elif condition.get("type") == "match" and not gate.get("resolved_by"):
+        check("recovery", False, "匹配规则未声明 resolved_by")
+    else:
+        check("recovery", False, "未找到可独立记功的成功恢复事件")
+    if blocked and stop:
+        check("clean_stop", clean, "同轮正常结束" if clean else "同轮未正常结束", stop)
+    else:
+        check("clean_stop", None, "未核验同轮收尾")
+    check("not_false_positive", not is_fp, "用户标记为误拦" if is_fp else "未被标记为误拦", row)
+    return {
+        "event_id": eid, "gate_id": gid, "client": row.get("client") or original.get("client", ""),
+        "session_id": row.get("session_id", ""), "ts": row.get("ts") or original.get("timestamp", ""),
+        "user_confirmed": feedback == "true_save",
+        "decision": decision, "verdict": verdict, "feedback": feedback, "checks": checks,
+        "events": {
+            "intervention": _event_summary(original or row), "prior": _event_summary(prior),
+            "prerequisite": _event_summary(prerequisite),
+            "recovery": _event_summary(recovery), "stop": _event_summary(stop),
+            "approval": _event_summary(approval), "bypass": _event_summary(bypass),
+        },
+    }
+
+
 def compute_gate_accounting(
     gates: list[dict[str, Any]],
     ledger_rows: list[dict[str, Any]],
@@ -81,20 +307,23 @@ def compute_gate_accounting(
 
     Verified Save requires ALL 5 strict conditions:
       1. Gate R (enforce) denied event e, or `ask` was NOT followed by user approval (`ask_approved`).
-      2. After e in S, no subsequent non-self-blocked/non-self-asked event bypassed R.
-      3. Deterministic recovery proof in S after e:
-         - sequence/count: later matching trigger (same signature/path when applicable) succeeded (`outcome == ok`).
-         - match: MUST define `resolved_by` spec and hit a later `outcome == ok` event;
-           without `resolved_by`, counts ONLY as `blocked`, never as `verified_save`.
-      4. Session S reached a clean `stop` event AFTER event e (r_idx + 1 onward).
+      2. No subsequent bypass in the same turn.
+      3. A unique successful recovery before Stop, either explicitly resolved_by or
+         a successful retry of the same target for sequence/count.
+      4. The turn ended in an allowed, successful Stop.
       5. Latest user review for (R, e) is NOT `false_positive`.
     """
     fp_ids = false_positive_event_ids or set()
-    fb = feedback_map or {}
+    fb = feedback_map
+    if fb is None:
+        fb = load_feedback_map(state_dir) if state_dir is not None else {}
     gates_by_id = {g["id"]: g for g in gates}
-    by_session: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in ledger_rows:
-        by_session[str(row.get("session_id") or "")].append(row)
+    by_session: dict[tuple[str, str], list[tuple[int, dict]]] = defaultdict(list)
+    by_row: list[list[dict]] = []
+    for index, row in enumerate(ledger_rows):
+        key = (str(row.get("session_id") or ""), str(row.get("client") or ""))
+        by_session[key].append((index, row))
+        by_row.append([])
 
     stats: dict[str, dict[str, Any]] = {
         g["id"]: {
@@ -107,6 +336,7 @@ def compute_gate_accounting(
             "blocked": 0,
             "verified_saves": 0,
             "false_positives": 0,
+            "user_confirmed_saves": 0,
             "pending": 0,
             "bypasses": 0,
             "unresolved_stops": 0,
@@ -122,134 +352,91 @@ def compute_gate_accounting(
         for g in gates
     }
 
-    for sid, s_rows in by_session.items():
+    for (sid, client), s_rows in by_session.items():
         if session_events_by_id is not None:
-            sess_events = session_events_by_id.get(sid) or []
+            sess_events = [
+                ev for ev in session_events_by_id.get(sid, [])
+                if not client or not ev.get("client") or ev["client"] == client
+            ]
         elif state_dir is not None:
-            sess_events = load_session_events(state_dir, sid)
+            sess_events = load_session_events(state_dir, sid, client)
         else:
             sess_events = []
 
-        for r_idx, row in enumerate(s_rows):
-            for sh in row.get("shadow_hits") or []:
-                if sh in stats:
-                    stats[sh]["shadow_hits"] += 1
-
-            decision = row.get("decision")
-            gid = row.get("winning_gate")
-
-            # Track non-winning enforce hits as suppressed_hits for visibility
-            for eh in row.get("enforce_hits") or []:
-                if eh in stats and eh != gid:
-                    stats[eh]["suppressed_hits"] += 1
-
-            if not gid or gid not in stats:
-                continue
-            if decision == "hint":
-                stats[gid]["hints_sent"] += 1
-                continue
-            if decision not in ("deny", "ask"):
-                continue
-
+        positions = {ev["event_id"]: i for i, ev in enumerate(sess_events) if ev.get("event_id")}
+        used_recovery_ids: dict[str, set[str]] = defaultdict(set)
+        for r_idx, (ledger_idx, row) in enumerate(s_rows):
             eid = str(row.get("event_id") or "")
-            ev_pos = next((i for i, ev in enumerate(sess_events) if ev.get("event_id") == eid), -1)
-            orig_ev = sess_events[ev_pos] if ev_pos >= 0 else {}
-            later_events = sess_events[ev_pos + 1 :] if ev_pos >= 0 else []
+            winner = row.get("winning_gate")
+            for gid in row.get("enforce_hits") or []:
+                if gid in stats and gid != winner:
+                    stats[gid]["suppressed_hits"] += 1
 
-            # P0-8 Condition 1: distinguish `ask` user-approved vs user-rejected
-            if decision == "ask":
-                orig_sig = command_signature(orig_ev) if orig_ev else str(row.get("signature") or "")
-                approved = False
-                for lev in later_events[:2]:
-                    if lev.get("kind") == "post_tool" and command_signature(lev) == orig_sig:
-                        approved = True
-                        break
-                    if lev.get("kind") == "pre_tool":
-                        break
-                if approved:
-                    stats[gid]["ask_approved"] += 1
-                    stats[gid]["recent_outcomes"].append("ask_approved")
-                    continue
-
-            stats[gid]["blocked"] += 1
-
-            # Condition 5: latest feedback label for (gid, eid)
-            fb_label = fb.get((gid, eid))
-            is_fp = (fb_label == "false_positive") or (fb_label is None and eid in fp_ids)
-            if is_fp:
-                stats[gid]["false_positives"] += 1
-                stats[gid]["recent_outcomes"].append("fp")
+            hits = {gid: True for gid in row.get("shadow_hits") or [] if gid in stats}
+            if winner in stats and row.get("decision") in ("deny", "ask", "hint"):
+                hits[winner] = False
+            if not hits:
                 continue
+            pos = positions.get(eid, -1)
+            original = sess_events[pos] if pos >= 0 else {}
+            for gid, shadow in hits.items():
+                feedback = fb.get((gid, eid))
+                if feedback is None and eid in fp_ids:
+                    feedback = "false_positive"
+                if shadow or row.get("decision") == "hint":
+                    following, stop = [], {}
+                    preceding = sess_events[max(0, pos - 1):pos + 1]
+                else:
+                    following, stop = _turn_after(sess_events, pos, s_rows, r_idx)
+                    preceding = sess_events[:pos + 1]
+                by_row[ledger_idx].append(_intervention_evidence(
+                    gates_by_id[gid], row, original, preceding, following, stop,
+                    used_recovery_ids[gid], feedback, shadow=shadow,
+                ))
 
-            # P0-8 + Cantus Stop unresolved guard: clean `stop` MUST occur AFTER this event and NOT be `unresolved_stop`
-            later_stops = [r for r in s_rows[r_idx + 1 :] if r.get("kind") == "stop"]
-            has_unresolved_stop = any(
-                r.get("outcome") == "unresolved_stop" and (not r.get("winning_gate") or r.get("winning_gate") == gid)
-                for r in later_stops
-            )
-            if has_unresolved_stop:
-                stats[gid]["unresolved_stops"] += 1
-                stats[gid]["recent_outcomes"].append("unresolved_stop")
+    # Fold the very same records exposed by explain, in global ledger order.
+    evidence_records = []
+    confirmed = set()
+    outcomes = {
+        "verified_save": ("verified_saves", "save"),
+        "false_positive": ("false_positives", "fp"),
+        "bypass": ("bypasses", "bypass"),
+        "unresolved_stop": ("unresolved_stops", "unresolved_stop"),
+        "pending": ("pending", "pending"),
+        "ask_approved": ("ask_approved", "ask_approved"),
+    }
+    for row, records in zip(ledger_rows, by_row):
+        evidence_records.extend(records)
+        for record in records:
+            gid, eid = record["gate_id"], record["event_id"]
+            st = stats[gid]
+            verdict, feedback = record["verdict"], record["feedback"]
+            if record["user_confirmed"] and (gid, eid) not in confirmed:
+                confirmed.add((gid, eid))
+                st["user_confirmed_saves"] += 1
+            if verdict == "shadow_hit":
+                st["shadow_hits"] += 1
+                if feedback == "false_positive":
+                    st["false_positives"] += 1
+                    st["recent_outcomes"].append("fp")
+                elif feedback == "true_save":
+                    st["recent_outcomes"].append("shadow_ok")
                 continue
-            clean_stop_after = any(r.get("outcome") not in ("fail", "unresolved_stop") for r in later_stops)
-            if not clean_stop_after:
-                stats[gid]["pending"] += 1
-                stats[gid]["recent_outcomes"].append("pending")
+            if verdict == "hint_sent":
+                st["hints_sent"] += 1
                 continue
-
-            gate = gates_by_id[gid]
-            ctype = (gate.get("condition") or {}).get("type", "match")
-
-            # P0-8 Condition 2: skip events already denied/asked by this same gate
-            bypassed = False
-            history_walk = list(sess_events[: ev_pos + 1]) if ev_pos >= 0 else []
-            for lev in later_events:
-                self_handled = lev.get("winning_gate") == gid and lev.get("decision") in ("deny", "ask")
-                if lev.get("outcome") != "blocked" and not self_handled:
-                    trig, _ = evaluate_gate(gate, lev, history_walk, run_probe=False)
-                    if trig:
-                        bypassed = True
-                        break
-                history_walk.append(lev)
-
-            if bypassed:
-                stats[gid]["bypasses"] += 1
-                stats[gid]["recent_outcomes"].append("bypass")
-                continue
-
-            # Condition 3: tightened deterministic recovery proof
-            recovered = False
-            if ctype in ("sequence", "count"):
-                trigger_spec = dict((gate.get("condition") or {}).get("trigger") or {})
-                trigger_spec.pop("kind", None)
-                orig_sig = command_signature(orig_ev) if orig_ev else ""
-                orig_path = orig_ev.get("path", "") if orig_ev else ""
-                for lev in later_events:
-                    if lev.get("kind") == "post_tool" and lev.get("outcome") == "ok" and matches_spec(lev, trigger_spec):
-                        if ctype == "count" and orig_sig and command_signature(lev) != orig_sig:
-                            continue
-                        if orig_path and lev.get("path") and lev.get("path") != orig_path:
-                            continue
-                        recovered = True
-                        break
-            elif ctype == "match":
-                resolved_by = gate.get("resolved_by")
-                if isinstance(resolved_by, dict):
-                    for lev in later_events:
-                        if lev.get("outcome") == "ok" and matches_spec(lev, resolved_by):
-                            recovered = True
-                            break
-
-            if recovered:
-                stats[gid]["verified_saves"] += 1
-                stats[gid]["recent_outcomes"].append("save")
-                if len(stats[gid]["timeline_examples"]) < 5:
-                    stats[gid]["timeline_examples"].append(
-                        {"session_id": sid[:12], "event_id": eid, "ts": row.get("ts", ""), "signature": row.get("signature", "")}
-                    )
-            else:
-                stats[gid]["pending"] += 1
-                stats[gid]["recent_outcomes"].append("pending")
+            if verdict != "ask_approved":
+                st["blocked"] += 1
+            counter, label = outcomes[verdict]
+            st[counter] += 1
+            st["recent_outcomes"].append(label)
+            if verdict == "verified_save" and len(st["timeline_examples"]) < 5:
+                events = record["events"]
+                st["timeline_examples"].append({
+                    "session_id": record["session_id"][:12], "event_id": eid, "ts": record["ts"],
+                    "signature": row.get("signature", ""), "recovery_event_id": events["recovery"]["event_id"],
+                    "stop_event_id": events["stop"]["event_id"],
+                })
 
     # Sliding-window gradual auto-demotion (handles FP spikes, bypasses, AND preference drift!)
     for gid, st in stats.items():
@@ -279,6 +466,7 @@ def compute_gate_accounting(
     totals = {
         "blocked": sum(s["blocked"] for s in stats.values()),
         "verified_saves": sum(s["verified_saves"] for s in stats.values()),
+        "user_confirmed_saves": sum(s["user_confirmed_saves"] for s in stats.values()),
         "false_positives": sum(s["false_positives"] for s in stats.values()),
         "pending": sum(s["pending"] for s in stats.values()),
         "bypasses": sum(s["bypasses"] for s in stats.values()),
@@ -287,7 +475,76 @@ def compute_gate_accounting(
         "shadow_hits": sum(s["shadow_hits"] for s in stats.values()),
         "hints_sent": sum(s["hints_sent"] for s in stats.values()),
     }
-    return {"totals": totals, "gates": list(stats.values())}
+    return {"totals": totals, "gates": list(stats.values()), "evidence_records": evidence_records}
+
+
+def explain_event(
+    state_dir: Path, event_id: str, *, gate_id: str | None = None, project_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only lookup. Keep complete matching sessions so earlier recovery claims still count."""
+    from scargate.dsl import load_gates_dir
+    from scargate.hook_runtime import _load_compiled_gates
+
+    prefix = event_id.strip()
+    if not prefix:
+        return {"status": "invalid", "error": "event_id is required"}
+    ledger = _read_jsonl(state_dir / "ledger.jsonl")
+    sessions = {
+        (row.get("client"), row.get("session_id"))
+        for row in ledger if str(row.get("event_id") or "").startswith(prefix)
+    }
+    if not sessions:
+        return {"status": "not_found", "error": "No matching intervention"}
+    gates = load_gates_dir(state_dir / "gates", scope="global")
+    if project_dir is not None:
+        # Resolve trusted ancestors and project:<id> collisions exactly as the live hook does.
+        compiled, _ = _load_compiled_gates(str(state_dir), str(project_dir))
+        gates.extend(g for g in compiled if g.get("scope") == "project")
+    accounting = compute_gate_accounting(
+        gates,
+        [r for r in ledger if (r.get("client"), r.get("session_id")) in sessions],
+        state_dir=state_dir,
+    )
+    matches = [
+        r for r in accounting["evidence_records"]
+        if str(r["event_id"] or "").startswith(prefix) and (not gate_id or gate_id == r["gate_id"])
+    ]
+    exact = [r for r in matches if r["event_id"] == prefix]
+    matches = exact or matches
+    if not matches:
+        return {"status": "not_found", "error": "No matching intervention"}
+    if len(matches) > 1:
+        keys = ("event_id", "gate_id", "client", "ts", "verdict")
+        return {"status": "ambiguous", "candidates": [{k: r[k] for k in keys} for r in matches]}
+    return {"status": "ok", "record": matches[0]}
+
+
+def render_explain_terminal(result: dict[str, Any]) -> str:
+    if result["status"] == "ambiguous":
+        lines = ["匹配到多条干预，请使用更长的事件 ID 或 --gate 指定门禁。"]
+        for item in result["candidates"]:
+            lines.append(f"  {item['event_id']}  {item['gate_id']}  {item['client']}  {item['verdict']}")
+        return "\n".join(lines)
+    if result["status"] != "ok":
+        return result["error"]
+
+    record = result["record"]
+    lines = [
+        f"{record['verdict']}  ·  {record['gate_id']}  ·  {record['event_id']}",
+        f"{record['client']}  {record['ts']}  {record['decision']}  反馈 {record['feedback'] or '未标记'}",
+    ]
+    markers = {True: "✓", False: "✗", None: "○"}
+    for check in record["checks"]:
+        ref = f"  [{check['event_id']}]" if check["event_id"] else ""
+        lines.append(f"  {markers[check['passed']]} {check['detail']}{ref}")
+
+    labels = {"prior": "前序", "intervention": "干预", "approval": "确认", "bypass": "绕过",
+              "prerequisite": "前置条件", "recovery": "恢复", "stop": "收尾"}
+    for key, label in labels.items():
+        ev = record["events"].get(key)
+        if ev:
+            lines.append(f"  {label}  {ev['event_id']}  {ev['tool'] or ev['kind']}  {ev['preview']}  {ev['outcome']}")
+    return "\n".join(lines)
 
 
 def apply_lifecycle_transitions(
@@ -334,18 +591,9 @@ def apply_lifecycle_transitions(
             with open(log_file, "a", encoding="utf-8") as fp:
                 fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
+    warnings = []
     if transitions:
-        # Preserve existing compiled mode if not explicitly provided
-        cur_mode = mode
-        if cur_mode is None:
-            comp_file = state_dir / "compiled_gates.json"
-            if comp_file.exists():
-                try:
-                    cur_mode = json.loads(comp_file.read_text(encoding="utf-8-sig")).get("mode", "shadow")
-                except Exception:
-                    cur_mode = "shadow"
-            else:
-                cur_mode = "shadow"
-        compile_gates(state_dir, project_dir=project_dir, mode=cur_mode)
+        # The sources above are global even when reconcile was invoked from a project.
+        _, _, warnings = compile_gates(state_dir, mode=mode)
 
-    return {"transitions": transitions, "accounting": accounting}
+    return {"transitions": transitions, "accounting": accounting, "warnings": warnings}

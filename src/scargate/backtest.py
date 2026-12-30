@@ -2,10 +2,44 @@
 
 from __future__ import annotations
 
+import math
+from datetime import datetime, timezone
 from typing import Any
 
-from scargate.hook_runtime import TRI_MATCHED, TRI_UNKNOWN, evaluate_gate_tri
+from scargate.hook_runtime import (
+    TRI_MATCHED,
+    TRI_NOT_MATCHED,
+    TRI_UNKNOWN,
+    canonicalize_client,
+    check_gate_client_compatibility,
+    evaluate_gate_tri,
+    matches_spec_tri,
+    normalized_tool_use_id,
+)
 from scargate.redact import redact_text
+
+
+def _utc_seconds(value: Any) -> float:
+    raw = str(value).strip()
+    try:
+        stamp = float(raw)
+    except ValueError:
+        try:
+            dt = datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+        except ValueError:
+            return -math.inf
+        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+    if not math.isfinite(stamp):
+        return -math.inf
+    return stamp / 1000 if abs(stamp) >= 1e12 else stamp
+
+
+def _unique_sessions(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    unique = {}
+    for session in sessions:
+        key = (canonicalize_client(session.get("client", "")), session.get("session_id"))
+        unique.setdefault(key, session)
+    return list(unique.values())
 
 
 def temporal_split_sessions(
@@ -15,18 +49,19 @@ def temporal_split_sessions(
     cutoff_timestamp: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
     """Chronologically split sessions into train (T-) and holdout (T+) to prevent leakage."""
-    ordered = sorted(sessions, key=lambda s: str(s.get("started_at") or ""))
+    ordered = _unique_sessions(sorted(sessions, key=lambda s: _utc_seconds(s.get("started_at"))))
     if not ordered:
         return [], [], ""
     if cutoff_timestamp:
-        train = [s for s in ordered if str(s.get("started_at") or "") < cutoff_timestamp]
-        holdout = [s for s in ordered if str(s.get("started_at") or "") >= cutoff_timestamp]
+        boundary = _utc_seconds(cutoff_timestamp)
+        train = [s for s in ordered if _utc_seconds(s.get("started_at")) < boundary]
+        holdout = ordered[len(train):]
         return train, holdout, cutoff_timestamp
 
     idx = max(1, min(len(ordered) - 1, int(len(ordered) * split_ratio))) if len(ordered) > 1 else len(ordered)
     train = ordered[:idx]
     holdout = ordered[idx:]
-    cutoff = str(holdout[0].get("started_at") or "") if holdout else str(ordered[-1].get("started_at") or "")
+    cutoff = str((holdout[0] if holdout else ordered[-1]).get("started_at") or "")
     return train, holdout, cutoff
 
 
@@ -35,42 +70,61 @@ def backtest_gate_on_sessions(
     sessions: list[dict[str, Any]],
     *,
     max_samples: int = 20,
+    hit_positions: set[tuple[str, str, int]] | None = None,
 ) -> dict[str, Any]:
     """Single-pass replay of ONE gate at $0 LLM cost with runtime-matched block simulation."""
     samples: list[dict[str, Any]] = []
-    sessions_hit: set[str] = set()
-    unknown_sessions: set[str] = set()
+    sessions = _unique_sessions(sessions)
+    n_sess_hit = n_unknown = unsupported = 0
     total_hits = 0
     total_events = 0
     shell_events = 0
     unparsed_shell_events = 0
-    is_deny = gate.get("action") == "deny"
+    action = gate.get("action", "hint")
+    cond = gate.get("condition") or {}
+    trigger = dict(cond.get("match" if cond.get("type") == "match" else "trigger") or {})
+    trigger.setdefault("kind", "pre_tool")
 
     for sess in sessions:
         evs = sess.get("events") or []
+        client = sess.get("client") or (evs[0].get("client") if evs else "")
+        if not check_gate_client_compatibility(gate, client)[0]:
+            unsupported += 1
+            n_unknown += 1
+            continue
         history: list[dict[str, Any]] = []
-        sess_key = f"{sess.get('client')}:{sess.get('session_id')}"
-        sess_saw_unknown = False
-        sess_had_known = False
-        for ev in evs:
+        blocked_ids: set[str] = set()
+        sess_saw_unknown = hit = False
+        for position, ev in enumerate(evs):
+            call_id = normalized_tool_use_id(ev)
+            if call_id and ev.get("kind") == "post_tool" and call_id in blocked_ids:
+                blocked_ids.remove(call_id)
+                continue
+            if call_id and ev.get("kind") == "pre_tool":
+                blocked_ids.discard(call_id)
             total_events += 1
             if ev.get("tool") == "shell" and ev.get("kind") == "pre_tool":
                 shell_events += 1
                 if not ev.get("parse_ok", True):
                     unparsed_shell_events += 1
 
+            if action == "hint" and (hit or ev.get("kind") == "stop"):
+                history.append(ev)
+                continue
             tri_state, detail = evaluate_gate_tri(gate, ev, history, run_probe=False)
-            stored = dict(ev)
-            if tri_state == TRI_UNKNOWN:
+            stored = ev
+            if tri_state == TRI_UNKNOWN and matches_spec_tri(ev, trigger) != TRI_NOT_MATCHED:
                 sess_saw_unknown = True
-            else:
-                sess_had_known = True
             if tri_state == TRI_MATCHED:
                 total_hits += 1
-                sessions_hit.add(sess_key)
-                # P0-4 parity: simulate blocked outcome in history so count/forbid_until match live runtime!
-                if is_deny:
-                    stored["outcome"] = "blocked"
+                hit = True
+                if hit_positions is not None:
+                    # Compare every intervention, including events past the preview limit and repeated IDs.
+                    hit_positions.add((canonicalize_client(client), str(sess.get("session_id", "")), position))
+                if action == "deny":
+                    stored = dict(ev, outcome="blocked", decision="deny", winning_gate=gate["id"])
+                    if call_id and ev.get("kind") == "pre_tool":
+                        blocked_ids.add(call_id)
                 if len(samples) < max_samples:
                     samples.append(
                         {
@@ -87,27 +141,29 @@ def backtest_gate_on_sessions(
                         }
                     )
             history.append(stored)
-        if sess_saw_unknown and not sess_had_known and sess_key not in sessions_hit:
-            unknown_sessions.add(sess_key)
+        if hit:
+            n_sess_hit += 1
+        elif sess_saw_unknown:
+            n_unknown += 1
 
-    n_sess_hit = len(sessions_hit)
-    n_unknown = len(unknown_sessions)
-    effective_sessions = max(len(sessions) - n_unknown, 0)
-    return {
-        "gate_id": gate.get("id", "unknown"),
-        "total_hits": total_hits,
-        "sessions_hit": n_sess_hit,
-        "unknown_sessions": n_unknown,
-        "effective_sessions": effective_sessions,
-        "avg_hits_per_hit_session": round(total_hits / n_sess_hit, 2) if n_sess_hit else 0.0,
-        "session_hit_ratio": round(n_sess_hit / effective_sessions, 4) if effective_sessions else 0.0,
-        "total_sessions": len(sessions),
-        "total_events": total_events,
-        "shell_events": shell_events,
-        "unparsed_shell_events": unparsed_shell_events,
-        "unparsed_shell_rate": round(unparsed_shell_events / shell_events, 4) if shell_events else 0.0,
-        "sample_hits": samples,
-    }
+    return _replay_stats(
+        gate_id=gate.get("id", "unknown"), total_hits=total_hits, sessions_hit=n_sess_hit,
+        unknown_sessions=n_unknown, unsupported_sessions=unsupported, total_sessions=len(sessions),
+        total_events=total_events, shell_events=shell_events, unparsed_shell_events=unparsed_shell_events,
+        sample_hits=samples,
+    )
+
+
+def _replay_stats(**counts: Any) -> dict[str, Any]:
+    hits = counts["sessions_hit"]
+    effective = counts["total_sessions"] - counts["unknown_sessions"]
+    shells = counts["shell_events"]
+    return dict(
+        counts, effective_sessions=effective,
+        avg_hits_per_hit_session=round(counts["total_hits"] / hits, 2) if hits else 0.0,
+        session_hit_ratio=round(hits / effective, 4) if effective else 0.0,
+        unparsed_shell_rate=round(counts["unparsed_shell_events"] / shells, 4) if shells else 0.0,
+    )
 
 
 def _is_noisy(stats: dict[str, Any], *, max_avg_per_session: float, max_session_ratio: float) -> bool:
@@ -131,14 +187,27 @@ def backtest_gates_temporal(
     max_session_ratio: float = 0.5,
 ) -> dict[str, Any]:
     """Run leak-free temporal-split backtest with scale-aware train+holdout noise gating (P0-6)."""
-    train, holdout, cutoff = temporal_split_sessions(
-        sessions, split_ratio=split_ratio, cutoff_timestamp=cutoff_timestamp
+    split = temporal_split_sessions(sessions, split_ratio=split_ratio, cutoff_timestamp=cutoff_timestamp)
+    return backtest_split(
+        gates, *split, max_avg_hits_per_session=max_avg_hits_per_session, max_session_ratio=max_session_ratio
     )
+
+
+def backtest_split(
+    gates: list[dict[str, Any]],
+    train: list[dict[str, Any]],
+    holdout: list[dict[str, Any]],
+    cutoff: str,
+    *,
+    max_avg_hits_per_session: float = 8.0,
+    max_session_ratio: float = 0.5,
+) -> dict[str, Any]:
+    """Evaluate exactly the partitions frozen before candidate generation."""
     results: list[dict[str, Any]] = []
     shell_total = 0
     shell_unparsed = 0
 
-    for sess in sessions:
+    for sess in train + holdout:
         for ev in sess.get("events") or []:
             if ev.get("tool") == "shell" and ev.get("kind") == "pre_tool":
                 shell_total += 1
@@ -152,6 +221,16 @@ def backtest_gates_temporal(
         tr_hits = tr["total_hits"]
         ho_hits = ho["total_hits"]
         total_unique_sessions = tr["sessions_hit"] + ho["sessions_hit"]
+        # Pin previews need the original aggregate metrics without replaying both partitions twice.
+        overall = _replay_stats(
+            gate_id=tr["gate_id"], total_hits=tr_hits + ho_hits, sessions_hit=total_unique_sessions,
+            unknown_sessions=tr["unknown_sessions"] + ho["unknown_sessions"],
+            unsupported_sessions=tr["unsupported_sessions"] + ho["unsupported_sessions"],
+            total_sessions=tr["total_sessions"] + ho["total_sessions"],
+            total_events=tr["total_events"] + ho["total_events"],
+            shell_events=tr["shell_events"] + ho["shell_events"],
+            unparsed_shell_events=tr["unparsed_shell_events"] + ho["unparsed_shell_events"],
+        )
         action = gate.get("action", "hint")
         high_risk = bool(gate.get("high_risk", False))
         is_pinned = (gate.get("provenance") or {}).get("source") == "pinned"
@@ -163,7 +242,7 @@ def backtest_gates_temporal(
         if noisy:
             verdict = "reject_noisy"
         elif tr_hits == 0 and ho_hits == 0:
-            verdict = "reject_zero_hit"
+            verdict = "insufficient_evidence" if tr["unknown_sessions"] + ho["unknown_sessions"] else "reject_zero_hit"
         elif not high_risk and not is_pinned and total_unique_sessions < 2:
             # Anti-noise recurrence gate: single-session exceptions stay in shadow, never auto-admitted!
             verdict = "one_off_shadow_only"
@@ -180,11 +259,13 @@ def backtest_gates_temporal(
                 "condition_type": (gate.get("condition") or {}).get("type", "match"),
                 "train_hits": tr_hits,
                 "train_sessions": tr["sessions_hit"],
-                "train_avg_per_session": tr["avg_hits_per_session"] if "avg_hits_per_session" in tr else tr["avg_hits_per_hit_session"],
+                "train_avg_per_session": tr["avg_hits_per_hit_session"],
                 "holdout_hits": ho_hits,
                 "holdout_sessions": ho["sessions_hit"],
                 "holdout_avg_per_session": ho["avg_hits_per_hit_session"],
-                "unknown_sessions": tr.get("unknown_sessions", 0) + ho.get("unknown_sessions", 0),
+                "unknown_sessions": overall["unknown_sessions"],
+                "unsupported_sessions": overall["unsupported_sessions"],
+                "overall": overall,
                 "total_unique_sessions": total_unique_sessions,
                 "verdict": verdict,
                 "holdout_samples": ho["sample_hits"],

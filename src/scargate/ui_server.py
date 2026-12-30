@@ -21,6 +21,7 @@ import webbrowser
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files as resource_files
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -31,8 +32,10 @@ from scargate.backtest import backtest_gates_temporal
 from scargate.dsl import (
     MAX_ACTIVE_ENFORCE_BUDGET,
     compile_gates,
+    is_project_trusted,
     load_gates_dir,
     save_gate,
+    set_gate_mode,
     validate_gate,
 )
 from scargate.importers import SUPPORTED_CLIENTS, load_sessions
@@ -40,6 +43,7 @@ from scargate.lifecycle import (
     _read_jsonl,
     apply_lifecycle_transitions,
     compute_gate_accounting,
+    explain_event,
     load_feedback_map,
     record_feedback,
 )
@@ -51,9 +55,10 @@ from scargate.miner import (
     pin_rule,
 )
 from scargate.providers import build_provider
+from scargate.refine import apply_refinement, preview_refinements
 
-ALLOWED_ACTIONS = {"set_mode", "reconcile", "pin_preview", "pin_save", "mark_feedback"}
-ALLOWED_UI_PROVIDERS = {"auto", "qodercli", "claude", "byok"}
+ALLOWED_ACTIONS = {"set_mode", "reconcile", "pin_preview", "pin_save", "mark_feedback", "refine_preview", "refine_apply"}
+ALLOWED_UI_PROVIDERS = {"auto", "qodercli", "claude", "codex", "agy", "byok"}
 
 
 class UIContext:
@@ -73,31 +78,38 @@ class UIContext:
         self.project_dir = project_dir
         self._sessions = sessions
         self._provider_override = provider_override
+        self.launch_token = secrets.token_urlsafe(24)
         self.token = secrets.token_urlsafe(24)
         self.csp_nonce = secrets.token_urlsafe(16)
         self._lock = threading.Lock()
         self._preview_cache: dict[str, dict[str, Any]] = {}
+        self._refine_cache: dict[str, tuple[Path | None, dict]] = {}
 
     def get_sessions(self) -> list[dict[str, Any]]:
         if self._sessions is None:
             self._sessions = load_sessions(self.clients)
         return self._sessions
 
-    def _current_mode(self) -> str:
-        comp = self.state_dir / "compiled_gates.json"
-        if not comp.exists():
-            return "shadow"
-        # Fail loudly on corrupt compiled file instead of silently downgrading to shadow
-        data = json.loads(comp.read_text(encoding="utf-8-sig"))
-        return str(data.get("mode", "shadow"))
+    def exchange_launch_token(self, token: str) -> bool:
+        with self._lock:
+            if not token or not _safe_eq(token, self.launch_token):
+                return False
+            self.launch_token = ""
+            return True
 
     def build_state(self) -> dict[str, Any]:
         with self._lock:
             sessions = self.get_sessions()
             stage1 = extract_stage1_signals(sessions)
             gates = load_gates_dir(self.state_dir / "gates", scope="global")
+            warnings = []
             if self.project_dir is not None:
-                gates.extend(load_gates_dir(self.project_dir / ".scargate" / "gates", scope="project"))
+                if is_project_trusted(self.state_dir, self.project_dir):
+                    gates.extend(load_gates_dir(self.project_dir / ".scargate" / "gates", scope="project"))
+                else:
+                    warnings.append(f'项目规则未受信任或已变更。核对后运行 scar trust "{self.project_dir}"。')
+            compiled_path = self.state_dir / "compiled_gates.json"
+            compiled = json.loads(compiled_path.read_text(encoding="utf-8-sig")) if compiled_path.exists() else {}
             bt = backtest_gates_temporal(gates, sessions, split_ratio=0.7)
             ledger = _read_jsonl(self.state_dir / "ledger.jsonl")
             fb = load_feedback_map(self.state_dir)
@@ -123,7 +135,9 @@ class UIContext:
 
             return {
                 "version": __version__,
-                "mode": self._current_mode(),
+                "mode": compiled.get("mode", "shadow"),
+                "client_modes": compiled.get("client_modes", {}),
+                "warnings": warnings,
                 "max_enforce_budget": MAX_ACTIVE_ENFORCE_BUDGET,
                 "hook_errors": hook_errors,
                 "funnel": stage1["funnel"],
@@ -159,25 +173,15 @@ class UIContext:
                 for f in sorted(gdir.glob("*.json")) if gdir.exists() else []:
                     g = json.loads(f.read_text(encoding="utf-8-sig"))
                     if g.get("id") == gid:
-                        if new_mode == "hint":
-                            if g.get("action") != "hint":
-                                g["original_action"] = g.get("action", "deny")
-                            g["action"] = "hint"
-                            g["state"] = "enforce"
-                        elif new_mode == "enforce":
-                            if g.get("action") == "hint" and g.get("original_action") in ("deny", "ask"):
-                                g["action"] = g["original_action"]
-                            g["state"] = "enforce"
-                        else:
-                            g["state"] = new_mode
+                        set_gate_mode(g, new_mode)
                         save_gate(gdir, g)
-                        _, _, warns = compile_gates(self.state_dir, project_dir=self.project_dir, mode=self._current_mode())
+                        _, _, warns = compile_gates(self.state_dir, project_dir=self.project_dir if scope == "project" else None)
                         return {"ok": True, "gate_id": gid, "state": g["state"], "action": g["action"], "warnings": warns}
                 raise ValueError(f"Gate '{gid}' not found")
 
             if action == "reconcile":
                 res = apply_lifecycle_transitions(self.state_dir, project_dir=self.project_dir)
-                return {"ok": True, "transitions": res["transitions"]}
+                return {"ok": True, "transitions": res["transitions"], "warnings": res["warnings"]}
 
             if action == "mark_feedback":
                 gid = str(body.get("gate_id") or "")
@@ -188,6 +192,29 @@ class UIContext:
                 record_feedback(self.state_dir, eid, gid, lbl, note=str(body.get("note") or ""))
                 return {"ok": True}
 
+            if action == "refine_preview":
+                scope = body.get("scope", "global")
+                if scope not in ("global", "project") or (scope == "project" and self.project_dir is None):
+                    raise ValueError("Invalid refinement scope or missing project directory")
+                project = self.project_dir if scope == "project" else None
+                result = preview_refinements(self.state_dir, str(body.get("gate_id") or ""),
+                                             self.get_sessions(), project_dir=project)
+                pid = secrets.token_urlsafe(12)
+                self._refine_cache[pid] = (project, result)
+                if len(self._refine_cache) > 20:
+                    self._refine_cache.pop(next(iter(self._refine_cache)))
+                return {"ok": True, "preview_id": pid, "result": result}
+
+            if action == "refine_apply":
+                if set(body) != {"action", "preview_id", "pick"}:
+                    raise ValueError("refine_apply only accepts preview_id and pick")
+                pid = str(body["preview_id"])
+                if pid not in self._refine_cache:
+                    raise ValueError("Invalid or expired preview_id. Run refine_preview first.")
+                project, preview = self._refine_cache.pop(pid)
+                return apply_refinement(self.state_dir, preview, self.get_sessions(),
+                                        pick=body["pick"], project_dir=project)
+
             if action == "pin_preview":
                 rule_text = str(body.get("rule") or "").strip()
                 if not rule_text:
@@ -197,10 +224,12 @@ class UIContext:
                     raise ValueError("Invalid scope")
                 if scope == "project" and self.project_dir is None:
                     raise ValueError("No project directory configured for project scope")
-                prov_name = str(body.get("provider") or "auto").lower()
-                if prov_name not in ALLOWED_UI_PROVIDERS:
+                prov_name = str(body["provider"]).lower() if body.get("provider") else None
+                if prov_name and prov_name not in ALLOWED_UI_PROVIDERS:
                     raise ValueError(f"Provider must be one of {sorted(ALLOWED_UI_PROVIDERS)}")
-                prov = self._provider_override or build_provider({"provider": prov_name, "model": str(body.get("model") or "fast")})
+                prov = self._provider_override or build_provider(
+                    {"provider": prov_name, "model": body.get("model")}, state_dir=self.state_dir
+                )
                 res = pin_rule(rule_text, prov, self.get_sessions(), scope=scope)
                 pid = secrets.token_urlsafe(12)
                 self._preview_cache[pid] = res
@@ -235,187 +264,28 @@ class UIContext:
                     raise ValueError(f"Invalid gate schema: {'; '.join(errs)}")
                 gdir = (self.project_dir / ".scargate" / "gates") if (scope == "project" and self.project_dir) else (self.state_dir / "gates")
                 saved = save_gate(gdir, gate)
-                _, _, warns = compile_gates(self.state_dir, project_dir=self.project_dir, mode=self._current_mode())
+                _, _, warns = compile_gates(self.state_dir, project_dir=self.project_dir if scope == "project" else None)
                 return {"ok": True, "saved_path": str(saved), "gate_id": gate["id"], "state": gate["state"], "warnings": warns}
 
         raise ValueError("Unhandled action")
 
 
-def _render_ui_html(token: str, csp_nonce: str) -> str:
-    return f"""<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>scargate 控制台 · 吃一堑，长一闸</title>
-<style>
-  :root {{ --bg:#0b1020; --card:#131a2e; --border:#24304d; --text:#e5ecf6; --muted:#93a4c3; --green:#10b981; --amber:#f59e0b; --red:#ef4444; --blue:#38bdf8; }}
-  * {{ box-sizing:border-box; }}
-  body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); }}
-  .wrap {{ max-width:1160px; margin:0 auto; padding:22px 20px 60px; }}
-  header {{ display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; border-bottom:1px solid var(--border); padding-bottom:14px; margin-bottom:18px; }}
-  h1 {{ margin:0; font-size:21px; }}
-  .tabs {{ display:flex; gap:8px; flex-wrap:wrap; margin-bottom:18px; }}
-  .tab {{ background:var(--card); color:var(--muted); border:1px solid var(--border); padding:8px 14px; border-radius:10px; cursor:pointer; font-size:13.5px; font-weight:600; }}
-  .tab.active {{ color:var(--text); border-color:var(--blue); background:rgba(56,189,248,.12); }}
-  .panel {{ display:none; }} .panel.active {{ display:block; }}
-  .grid-4 {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin-bottom:18px; }}
-  .kpi, .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; }}
-  .kpi .lbl {{ color:var(--muted); font-size:12px; }} .kpi .val {{ font-size:26px; font-weight:700; margin-top:4px; }}
-  .ok {{ color:var(--green); }} .warn {{ color:var(--amber); }} .bad {{ color:var(--red); }} .info {{ color:var(--blue); }} .muted {{ color:var(--muted); font-size:12.5px; }}
-  .pill {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:11.5px; font-weight:600; }}
-  .pill.green {{ background:rgba(16,185,129,.15); color:var(--green); }} .pill.amber {{ background:rgba(245,158,11,.15); color:var(--amber); }}
-  .pill.red {{ background:rgba(239,68,68,.15); color:var(--red); }} .pill.slate {{ background:rgba(148,163,184,.14); color:#cbd5e1; }}
-  button.btn {{ background:#1d2844; color:var(--text); border:1px solid var(--border); padding:5px 10px; border-radius:8px; cursor:pointer; font-size:12px; margin-right:4px; }}
-  button.btn:hover {{ border-color:var(--blue); }}
-  button.btn.primary {{ background:var(--green); color:#04130d; border-color:var(--green); font-weight:700; }}
-  table {{ width:100%; border-collapse:collapse; font-size:13px; }}
-  th, td {{ text-align:left; padding:9px 8px; border-bottom:1px solid var(--border); vertical-align:top; }}
-  th {{ color:var(--muted); font-size:12px; }}
-  select, textarea {{ width:100%; background:#0e1528; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:10px; font-size:13.5px; }}
-  pre {{ background:#090e1a; padding:12px; border-radius:8px; overflow:auto; font-size:12px; border:1px solid var(--border); }}
-  .lane-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; }}
-  .gate-card {{ background:#0f1629; border:1px solid var(--border); border-radius:10px; padding:12px; margin-bottom:10px; }}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <div><h1>scargate 控制台 · 吃一堑，长一闸</h1><div class="muted" id="hdr-sub">加载本地账本中...</div></div>
-    <div><button class="btn" data-ui-cmd="reconcile">执行生命周期自动降级同步</button><button class="btn" data-ui-cmd="refresh">刷新</button></div>
-  </header>
+def _load_ui_asset(name: str) -> str:
+    return (resource_files("scargate") / "ui_assets" / name).read_text(encoding="utf-8")
 
-  <nav class="tabs" id="tab-bar">
-    <button class="tab active" data-tab="overview">📊 功劳与体检总览</button>
-    <button class="tab" data-tab="gates">🛡️ 门禁控制台</button>
-    <button class="tab" data-tab="lab">⚡ 定向进化实验室</button>
-    <button class="tab" data-tab="clients">🔌 客户端与提供方设置</button>
-  </nav>
 
-  <section id="tab-overview" class="panel active">
-    <div class="grid-4" id="kpis"></div>
-    <div class="card"><h3>“吃一堑 vs 长一闸”近期纠偏样本</h3><div id="scars-list"></div></div>
-    <div class="card"><h3>AGENTS.md 红黄绿体检表</h3><table><thead><tr><th>状态</th><th>章节</th><th>规则</th><th>关联门禁</th></tr></thead><tbody id="agents-body"></tbody></table></div>
-    <div class="card"><h3>📝 个人软偏好卡（未强制）</h3><ul id="soft-list"></ul></div>
-  </section>
-
-  <section id="tab-gates" class="panel"><div class="lane-grid" id="lanes"></div></section>
-
-  <section id="tab-lab" class="panel">
-    <div class="card">
-      <h3>⚡ 输入一句自然语言规矩 → 翻译 DSL + 1 秒历史离线回测</h3>
-      <p class="muted">离线回测全程 0 Token 在本地运行；仅翻译规矩本身会调用所选提供方。</p>
-      <textarea id="pin-input" rows="3" placeholder="输入你想给 AI 立的规矩..."></textarea>
-      <div style="margin-top:10px;display:flex;gap:8px;align-items:center;">
-        <select id="pin-scope" style="width:180px;"><option value="global">全局作用域 (~/.scargate)</option><option value="project">项目作用域 (.scargate)</option></select>
-        <button class="btn primary" data-ui-cmd="pin-preview">翻译并回测历史</button>
-      </div>
-      <div id="pin-result" style="margin-top:14px;"></div>
-    </div>
-  </section>
-
-  <section id="tab-clients" class="panel">
-    <div class="card">
-      <h3>本机已探测 AI 客户端（安全只读视图 · 复制命令执行挂载/卸载）</h3>
-      <table><thead><tr><th>客户端</th><th>支持状态</th><th>已安装</th><th>已挂载</th><th>配置文件</th><th>一键复制命令</th></tr></thead><tbody id="clients-body"></tbody></table>
-    </div>
-  </section>
-</div>
-<script nonce="{csp_nonce}">
-const TOKEN = {json.dumps(token)};
-let LAST_PREVIEW_ID = null;
-
-function esc(s) {{ return String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
-async function apiGet(path) {{
-  const r = await fetch(path, {{ headers: {{ 'X-Scargate-Token': TOKEN }} }});
-  if (!r.ok) throw new Error(await r.text());
-  return r.json();
-}}
-async function apiPost(payload) {{
-  const r = await fetch('/api/action', {{
-    method: 'POST',
-    headers: {{ 'Content-Type': 'application/json', 'X-Scargate-Token': TOKEN }},
-    body: JSON.stringify(payload)
-  }});
-  const data = await r.json();
-  if (!r.ok) throw new Error(data.error || 'Request failed');
-  return data;
-}}
-document.addEventListener('click', async (ev) => {{
-  const btn = ev.target.closest('button');
-  if (!btn) return;
-  if (btn.dataset.tab) {{
-    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
-    btn.classList.add('active');
-    return;
-  }}
-  if (btn.dataset.mode && btn.dataset.gateId) {{
-    if (btn.dataset.mode === 'retired' && !confirm('确认退役门禁 ' + btn.dataset.gateId + ' ？')) return;
-    await apiPost({{ action: 'set_mode', gate_id: btn.dataset.gateId, scope: btn.dataset.scope, new_mode: btn.dataset.mode }});
-    await refresh();
-    return;
-  }}
-  const cmd = btn.dataset.uiCmd;
-  if (cmd === 'refresh') {{ await refresh(); }}
-  else if (cmd === 'reconcile') {{
-    const res = await apiPost({{ action: 'reconcile' }});
-    alert(res.transitions.length ? ('已降级 ' + res.transitions.length + ' 条门禁') : '当前无需降级');
-    await refresh();
-  }}
-  else if (cmd === 'pin-preview') {{
-    const rule = document.getElementById('pin-input').value.trim();
-    if (!rule) return;
-    const out = document.getElementById('pin-result');
-    out.innerHTML = '<div class="muted">正在翻译并跑本地离线回测...</div>';
-    try {{
-      const res = await apiPost({{ action: 'pin_preview', rule, scope: document.getElementById('pin-scope').value }});
-      LAST_PREVIEW_ID = res.preview_id;
-      const p = res.result;
-      if (!p.enforceable) {{
-        out.innerHTML = `<div class="gate-card"><span class="pill slate">软偏好 · 未强制</span><p>${{esc(p.reason)}}</p><button class="btn primary" data-ui-cmd="pin-save" data-save-state="shadow">归档到个人软偏好卡</button></div>`;
-      }} else {{
-        const bt = p.backtest || {{}};
-        const samples = (bt.sample_hits || []).slice(0,5).map(s => `<li><code>[${{esc(s.client)}}:${{esc(s.session_id)}}]</code> ${{esc(s.preview)}}</li>`).join('');
-        out.innerHTML = `<div class="gate-card"><div><strong>${{esc(p.gate.id)}}</strong> · 历史离线回测命中 <strong>${{bt.total_hits ?? 0}}</strong> 次（跨 ${{bt.sessions_hit ?? 0}} 个会话）</div><pre>${{esc(JSON.stringify(p.gate, null, 2))}}</pre><ul>${{samples || '<li class="muted">历史会话中未命中</li>'}}</ul><button class="btn primary" data-ui-cmd="pin-save" data-save-state="shadow">保存为影子观察</button><button class="btn" data-ui-cmd="pin-save" data-save-state="enforce">直接开启硬拦截</button></div>`;
-      }}
-    }} catch (e) {{ out.innerHTML = `<div class="bad">失败：${{esc(e.message)}}</div>`; }}
-  }}
-  else if (cmd === 'pin-save' && LAST_PREVIEW_ID) {{
-    await apiPost({{ action: 'pin_save', preview_id: LAST_PREVIEW_ID, state: btn.dataset.saveState || 'shadow' }});
-    LAST_PREVIEW_ID = null;
-    alert('已保存并重新编译！');
-    await refresh();
-  }}
-}});
-async function refresh() {{
-  const s = await apiGet('/api/state');
-  const enCnt = s.gates.filter(g => g.state === 'enforce').length;
-  document.getElementById('hdr-sub').textContent = `v${{s.version}} · 模式=${{s.mode}} · Enforce ${{enCnt}}/${{s.max_enforce_budget}} · 会话=${{s.funnel.sessions_scanned}} · 异常=${{s.hook_errors}}`;
-  document.getElementById('kpis').innerHTML = `
-    <div class="kpi"><div class="lbl">Verified Saves（拦截后合规完成）</div><div class="val ok">${{s.totals.verified_saves}}</div></div>
-    <div class="kpi"><div class="lbl">硬拦截 / 未决</div><div class="val info">${{s.totals.blocked}} / ${{s.totals.pending}}</div></div>
-    <div class="kpi"><div class="lbl">诚实误拦 / 绕过</div><div class="val bad">${{s.totals.false_positives}} / ${{s.totals.bypasses}}</div></div>
-    <div class="kpi"><div class="lbl">历史纠偏窗口</div><div class="val warn">${{s.funnel.correction_windows}}</div></div>`;
-  document.getElementById('scars-list').innerHTML = (s.scars_preview || []).map(w => `<div style="padding:6px 0;border-bottom:1px dashed var(--border);"><span class="pill red">${{esc(w.client)}}</span> <strong>${{esc(w.user_message)}}</strong></div>`).join('') || '<div class="muted">暂无样本</div>';
-  document.getElementById('agents-body').innerHTML = (s.agents_md_rows || []).map(r => `<tr><td><span class="pill ${{r.status==='green'?'green':r.status==='red'?'red':'amber'}}">${{esc(r.status)}}</span></td><td>${{esc(r.section)}}</td><td>${{esc(r.text)}}</td><td><code>${{esc(r.gate_id||'—')}}</code></td></tr>`).join('') || '<tr><td colspan="4" class="muted">未指定 AGENTS.md</td></tr>';
-  document.getElementById('soft-list').innerHTML = (s.soft_preferences || []).map(p => `<li>${{esc(p)}} <span class="pill slate">软偏好 · 未强制</span></li>`).join('') || '<li class="muted">暂无软偏好</li>';
-  const groups = [['candidate','📝 待批阅候选'],['shadow','👁️ 影子观察'],['enforce','🛡️ 强制生效'],['retired','🪦 退役坟场']];
-  document.getElementById('lanes').innerHTML = groups.map(([st, title]) => {{
-    const items = s.gates.filter(g => g.state === st);
-    const cards = items.map(g => {{
-      const bt = g.backtest || {{}}; const ac = g.accounting || {{}};
-      return `<div class="gate-card"><div><strong><code>${{esc(g.id)}}</code></strong> <span class="pill slate">${{esc(g.action)}}</span> <span class="pill slate">${{esc(g.scope)}}</span></div><div class="muted" style="margin:4px 0;">${{esc(g.reason)}}</div><div class="muted">回测: train=${{bt.train_hits??0}} / holdout=${{bt.holdout_hits??0}} (${{esc(bt.verdict||'—')}}) · Saves=${{ac.verified_saves??0}} FP=${{ac.false_positives??0}}</div><div style="margin-top:8px;"><button class="btn" data-gate-id="${{esc(g.id)}}" data-scope="${{esc(g.scope)}}" data-mode="enforce">Enforce</button><button class="btn" data-gate-id="${{esc(g.id)}}" data-scope="${{esc(g.scope)}}" data-mode="shadow">Shadow</button><button class="btn" data-gate-id="${{esc(g.id)}}" data-scope="${{esc(g.scope)}}" data-mode="hint">Hint</button><button class="btn" data-gate-id="${{esc(g.id)}}" data-scope="${{esc(g.scope)}}" data-mode="retired">Retire</button></div></div>`;
-    }}).join('') || '<div class="muted">空</div>';
-    return `<div class="card"><h3>${{title}} (${{items.length}})</h3>${{cards}}</div>`;
-  }}).join('');
-  document.getElementById('clients-body').innerHTML = (s.clients || []).map(c => `<tr><td><strong>${{esc(c.client)}}</strong></td><td><span class="pill ${{c.support_level==='verified'?'green':'amber'}}">${{esc(c.support_level)}}</span></td><td>${{c.installed?'✅':'—'}}</td><td>${{c.mounted?'✅':'未挂载'}}</td><td><code>${{esc(c.config_path)}}</code></td><td><code>scar init --client ${{esc(c.client)}} --shadow</code></td></tr>`).join('');
-}}
-refresh();
-</script>
-</body>
-</html>"""
+def _render_ui_html(token: str = "", csp_nonce: str = "") -> str:
+    del token  # Browser session authenticates via HttpOnly SameSite=Strict cookie only.
+    html = _load_ui_asset("index.html")
+    tokens_css = _load_ui_asset("tokens.css")
+    app_css = _load_ui_asset("app.css")
+    app_js = _load_ui_asset("app.js")
+    return (
+        html.replace("__SCARGATE_NONCE__", csp_nonce)
+        .replace("/*__SCARGATE_TOKENS_CSS__*/", tokens_css)
+        .replace("/*__SCARGATE_APP_CSS__*/", app_css)
+        .replace("/*__SCARGATE_APP_JS__*/", app_js)
+    )
 
 
 def _safe_eq(a: str, b: str) -> bool:
@@ -476,7 +346,7 @@ def create_ui_server(ctx: UIContext, *, port: int = 0) -> ThreadingHTTPServer:
 
             if parsed.path == "/":
                 qtok = (query.get("token") or [""])[0]
-                if qtok and _safe_eq(qtok, ctx.token):
+                if qtok and ctx.exchange_launch_token(qtok):
                     # Exchange query token into HttpOnly SameSite=Strict cookie and strip from URL
                     self.send_response(HTTPStatus.FOUND)
                     self.send_header("Set-Cookie", f"scargate_tok={ctx.token}; HttpOnly; SameSite=Strict; Path=/")
@@ -487,31 +357,63 @@ def create_ui_server(ctx: UIContext, *, port: int = 0) -> ThreadingHTTPServer:
                 if not self._valid_api_token():
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid scargate token"})
                     return
-                body = _render_ui_html(ctx.token, ctx.csp_nonce).encode("utf-8")
+                body = _render_ui_html("", ctx.csp_nonce).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Content-Security-Policy", f"default-src 'self'; script-src 'nonce-{ctx.csp_nonce}'; style-src 'unsafe-inline'")
+                self.send_header(
+                    "Content-Security-Policy",
+                    (
+                        f"default-src 'self'; "
+                        f"img-src 'self' data:; "
+                        f"script-src 'nonce-{ctx.csp_nonce}'; "
+                        f"style-src 'nonce-{ctx.csp_nonce}'; "
+                        f"base-uri 'none'; "
+                        f"form-action 'none'; "
+                        f"frame-ancestors 'none'"
+                    ),
+                )
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
                 return
 
-            if parsed.path == "/api/state":
+            if parsed.path in ("/api/state", "/api/explain"):
                 if not self._valid_api_token():
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid scargate token"})
                     return
-                self._send_json(HTTPStatus.OK, ctx.build_state())
+                if parsed.path == "/api/state":
+                    self._send_json(HTTPStatus.OK, ctx.build_state())
+                    return
+                try:
+                    with ctx._lock:
+                        result = explain_event(
+                            ctx.state_dir, query.get("event_id", [""])[0],
+                            gate_id=query.get("gate_id", [None])[0], project_dir=ctx.project_dir,
+                        )
+                except (OSError, ValueError):
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not read local evidence"})
+                    return
+                status = {"ok": HTTPStatus.OK, "not_found": HTTPStatus.NOT_FOUND,
+                          "ambiguous": HTTPStatus.CONFLICT, "invalid": HTTPStatus.BAD_REQUEST}
+                self._send_json(status[result["status"]], result)
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
         def do_POST(self) -> None:
-            if not self._valid_host() or not self._valid_origin_for_post():
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Host or Origin header"})
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length < 0 or length > 262_144:
+                    raise ValueError("Invalid Content-Length")
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
                 return
-            if not self._valid_api_token():
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid scargate token"})
+            if not self._valid_host() or not self._valid_origin_for_post() or not self._valid_api_token():
+                # Closing with unread request bytes can reset the connection on Windows before the 403 arrives.
+                self.connection.settimeout(1)
+                self.rfile.read(length)
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Host, Origin or scargate token"})
                 return
             parsed = urlparse(self.path)
             if parsed.path != "/api/action":
@@ -520,13 +422,6 @@ def create_ui_server(ctx: UIContext, *, port: int = 0) -> ThreadingHTTPServer:
             ctype = (self.headers.get("Content-Type") or "").lower()
             if "application/json" not in ctype:
                 self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Content-Type must be application/json"})
-                return
-            try:
-                length = int(self.headers.get("Content-Length") or "0")
-                if length < 0 or length > 262_144:
-                    raise ValueError("Invalid Content-Length")
-            except ValueError:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
                 return
             try:
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -548,7 +443,7 @@ def run_ui_server(
 ) -> None:
     ctx = UIContext(state_dir=state_dir, clients=clients, agents_md=agents_md, project_dir=project_dir)
     server = create_ui_server(ctx, port=0)
-    url = f"http://127.0.0.1:{server.server_port}/?token={ctx.token}"
+    url = f"http://127.0.0.1:{server.server_port}/?token={ctx.launch_token}"
     print(f"scargate UI running (on-demand, press Ctrl+C to stop): {url}")
     if open_browser:
         try:

@@ -53,6 +53,19 @@ def test_ui_server_security_hardening_and_preview_bound_pin_save(tmp_path: Path)
     try:
         base = f"http://127.0.0.1:{port}"
 
+        launch_url = f"{base}/?token={ctx.launch_token}"
+        assert ctx.launch_token != ctx.token
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        with opener.open(launch_url, timeout=5) as resp:
+            assert resp.geturl() == f"{base}/" and resp.status == 200
+        with opener.open(f"{base}/api/state", timeout=5) as resp:
+            assert resp.status == 200
+        try:
+            urllib.request.urlopen(launch_url, timeout=5)
+            raise AssertionError("A used launch token must not issue another session cookie")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+
         # 1. Missing token -> 403; query token on /api/state also rejected (header/cookie only!)
         for url in (f"{base}/api/state", f"{base}/api/state?token={ctx.token}"):
             try:
@@ -130,6 +143,99 @@ def test_ui_server_security_hardening_and_preview_bound_pin_save(tmp_path: Path)
         )
         res_s = json.loads(urllib.request.urlopen(req_s, timeout=5).read().decode("utf-8"))
         assert res_s["gate_id"] == "use-uv-instead-pip" and res_s["state"] == "shadow"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ui_assets_packaging_and_zero_unsafe_patterns():
+    from importlib.resources import files as resource_files
+    import re
+
+    assets_dir = resource_files("scargate") / "ui_assets"
+    required = ("tokens.css", "app.css", "index.html", "app.js")
+    for name in required:
+        text = (assets_dir / name).read_text(encoding="utf-8")
+        assert text.strip(), f"{name} must not be empty"
+        assert "innerHTML" not in text, f"{name} must not contain innerHTML"
+        assert "onclick=" not in text.lower(), f"{name} must not contain inline onclick="
+        assert "http://" not in text.lower() and "https://" not in text.lower(), f"{name} must not reference external URLs"
+        assert not re.search(r"\bstyle\s*=", text, re.IGNORECASE), f"{name} must not contain inline style="
+
+    app_js = (assets_dir / "app.js").read_text(encoding="utf-8")
+    assert "credentials: 'same-origin'" in app_js
+    assert "X-Scargate-Token" not in app_js
+    assert "const TOKEN" not in app_js
+    assert not re.search(r"\b(alert|confirm|prompt)\s*\(", app_js)
+
+
+def test_ui_server_strict_csp_no_token_leak_and_cookie_only_flow(tmp_path: Path):
+    import re
+
+    save_gate(
+        tmp_path / "gates",
+        {
+            "id": "demo-cookie-gate",
+            "action": "deny",
+            "state": "shadow",
+            "reason": "Demo cookie flow",
+            "condition": {"type": "match", "match": {"tool": "shell", "program": "rm"}},
+        },
+    )
+    compile_gates(tmp_path, mode="shadow")
+
+    ctx = UIContext(state_dir=tmp_path, sessions=[], provider_override=_FakePinProvider())
+    server = create_ui_server(ctx, port=0)
+    port = server.server_port
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        launch_token = ctx.launch_token
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        with opener.open(f"{base}/?token={launch_token}", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.geturl() == f"{base}/"
+            csp = resp.headers.get("Content-Security-Policy") or ""
+            assert f"script-src 'nonce-{ctx.csp_nonce}'" in csp
+            assert f"style-src 'nonce-{ctx.csp_nonce}'" in csp
+            assert "'unsafe-inline'" not in csp
+            assert "base-uri 'none'" in csp
+            assert "form-action 'none'" in csp
+            assert "frame-ancestors 'none'" in csp
+
+            html = resp.read().decode("utf-8")
+            assert ctx.token not in html
+            assert launch_token not in html
+            assert "__SCARGATE_" not in html
+            assert "innerHTML" not in html
+            assert "onclick=" not in html.lower()
+            assert not re.search(r"\bstyle\s*=", html, re.IGNORECASE)
+            scripts = re.findall(r"<script\b[^>]*>", html, re.IGNORECASE)
+            styles = re.findall(r"<style\b[^>]*>", html, re.IGNORECASE)
+            assert scripts and all(f'nonce="{ctx.csp_nonce}"' in tag for tag in scripts)
+            assert styles and all(f'nonce="{ctx.csp_nonce}"' in tag for tag in styles)
+
+        # Cookie-only POST without X-Scargate-Token header succeeds on valid Origin
+        req_rec = urllib.request.Request(
+            f"{base}/api/action",
+            data=json.dumps({"action": "reconcile"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": base},
+            method="POST",
+        )
+        with opener.open(req_rec, timeout=5) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8"))["ok"] is True
+
+        req_mode = urllib.request.Request(
+            f"{base}/api/action",
+            data=json.dumps({"action": "set_mode", "gate_id": "demo-cookie-gate", "scope": "global", "new_mode": "hint"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": base},
+            method="POST",
+        )
+        with opener.open(req_mode, timeout=5) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8"))["action"] == "hint"
     finally:
         server.shutdown()
         server.server_close()

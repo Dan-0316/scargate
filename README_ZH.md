@@ -7,7 +7,7 @@
 把你反复纠正 AI 的真实教训，编译成 **0 常驻后台、平时 0 Token、越线毫秒级拦下、习惯变化后自动退场** 的跨工具个人安全闸。
 
 [![Version](https://img.shields.io/badge/version-v1.0.0-0d6e6e?style=flat-square)](#)
-[![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_Qoder_%7C_Antigravity-0b0f14?style=flat-square)](#)
+[![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_Qoder_%7C_Antigravity_%7C_Codex_CLI-0b0f14?style=flat-square)](#)
 [![Zero Bloat](https://img.shields.io/badge/runtime-0_Daemon_%C2%B7_0_VectorDB_%C2%B7_0_Token-334155?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](./LICENSE)
 
@@ -40,11 +40,11 @@
 
 <img src="./docs/assets/evolution_flywheel.svg" alt="scargate 自我进化五步闭环与演进路线图" width="100%" />
 
-1. **挖掘历史教训（只读零改动）**：扫描你本机的 Claude Code / Qoder / Antigravity / Codex 对话记录，自动捞出反复纠正、手动拒绝和连续报错死循环，顺手给现有 `AGENTS.md` 出一张红黄绿体检矩阵。
-2. **0 元历史回测验真（1 秒出结果）**：无论是自动挖出的候选，还是你用大白话立的新规矩（`scar pin`），都会先用你本机过往会话做一次免费的时间切分回测（训练集 / 留出集 + `≥2` 场会话复发门槛），当场摊开历史命中与噪点，你点头才启用。
-3. **毫秒级实时拦截（~26–33 ms）**：正常干活 0 Token 静音放行；伸手越线瞬间拦下并直接说明缺哪一步。
-4. **严格 5 条件记功（`Verified Saves`）**：从原始日志纯函数重算——必须同时满足 **真硬拦 + 非误拦 + 未绕过 + AI 自行改对完工 + 干净收尾** 才计 1 次挽救，绝不把误拦包装成战绩。
-5. **习惯漂移自动退场**：活跃硬门禁严控上限（`≤15` 条）。滑动窗口持续观察——一旦你换了工具链（如从 `npm` 迁到 `pnpm`）并连续放行旧提醒，系统自动将过时规矩降级归档进 **退役坟场**，绝不越用越烦人。
+1. **挖掘历史纠偏。** `scar mine` 按客户端和会话 ID 去重，再按 UTC 开始时间切分。只有较早的训练集用于生成候选和核对引用。
+2. **检验是否复发。** `scar pin` 和 `scar review` 分别显示训练集与留出集命中。普通挖掘规则需跨至少两个会话复发，硬门禁还需命中留出集。未通过准入时，批阅需要二次确认才能强制启用。
+3. **本地执行。** 各客户端可分别设为影子或强制模式。实时判定与回测共用匹配器，日常拦截不调用模型。
+4. **严格记功。** 真正拦截后，必须在同一轮正常结束前有成功恢复证据，期间没有绕过，也未被标记为误拦。同一条门禁对一次恢复只记一次功。
+5. **自动降级。** `scar review` 或 `scar reconcile` 按账本原始顺序评估近期表现。最多启用 15 条门禁，全局规则优先。
 
 ---
 
@@ -55,7 +55,7 @@
 - **前置顺序闸（Sequence）**：改完 `.py` 源码 → 必须先过 `pytest` → 才放行发布/提交；若本次只改了文档，直接静音放行。
 - **死循环熔断（Count）**：同一条失败命令连撞 3 次南墙，第 4 次刚想盲目重跑立刻熔断叫停；一旦换思路修好，计数自动清零。
 - **敏感文件双防（Edit + Shell Redirect）**：不只拦编辑器直改 `.env`，连命令行里的 `>> .env`、`tee`、`sed -i`、`cp`、`mv`、`Out-File` 也能在执行前双防拦下，收尾再由白名单探针复核。
-- **暂停锁定闸（Forbid Until）**：你说“先暂停”，高危执行动作立刻锁定，直到你亲口说“继续”才优雅解锁。
+- **暂停锁定闸（Forbid Until）** 在收到放行信号后解锁。默认情况下，未重申暂停的后续用户消息也会解锁，每次锁定最多由该规则拦截两次。
 - **跨任务场景隔离（`applies_when`）**：同一套全局规矩，上午在 Python 后端仓库精准护航，晚上切去写 LaTeX 论文或课程笔记自动 100% 隐身，零跨任务误伤。
 
 ---
@@ -90,7 +90,7 @@
 | **Claude Code** | ✅ 完整支持 | 实时 Hook 拦截与轻提醒 · 历史会话挖掘 · 无损按标签挂载卸载 |
 | **Qoder CLI** | ✅ 完整支持 | 实时 Hook 拦截与轻提醒 · 历史会话挖掘 · 无损按标签挂载卸载 |
 | **Antigravity (AGY)** | ✅ 完整支持 | 原生 `hooks.json` 严格协议适配 · 历史全量解析 · 能力矩阵诚实声明 |
-| **Codex CLI** | 🧪 实验支持 | 历史会话挖掘 + 实验性 Hook 适配 |
+| **Codex CLI** | ✅ 完整支持 | 已实测 `0.180` · 实时 Hook 拦截与提醒 · 多文件 `apply_patch` · `code_mode` 历史导入 |
 | **自定义 Python Agent** | ✅ 内置示例 | 50 行 `@guard` 装饰器直接复用同一套门禁引擎 |
 
 ---
@@ -109,7 +109,7 @@
 ### 🔜 `v1.2 – v1.5` · 即将推出（Coming Soon）
 - **自动缩窄过宽门禁**：离线分析真实误拦现场，自动提出更精准的目录、命令或场景范围补丁，并附上修改前后的历史回测对比，由你一键确认合入。
 - **Skill 恢复技能沉淀**：把“被拦下后 AI 反复用同一套有效步骤修好”的排障路径，提炼成极简按需微指南，下次拦截时直接附带递给 AI，减少来回摸索轮数。
-- **Codex 正式版支持与跨端配置同步**：将 Codex CLI 推进到正式级实时 Hook 支持，并让个人门禁库在 Claude Code / Qoder / Antigravity / Codex 之间保持优雅同步。
+- **跨端配置同步。** 在四个客户端间同步前，预览规则变更和各端的能力差异。
 
 ### 🔮 `v2.0` · 探索中（Exploring）
 - **团队签名门禁包市场**：按后端工程、ML/GPU 训练卫生、安全合规等场景，一键安装带内容哈希签名的 `.scargate` 规则包。
@@ -120,7 +120,7 @@
 
 ## 别背任何命令——把安装交给你的 AI 助手
 
-直接把下面这句话发给你的 **Claude Code / Qoder / Antigravity**：
+可以把下面这句话发给 **Claude Code / Qoder CLI / Antigravity / Codex CLI**。
 
 > **“帮我从 `github.com/Dan-0316/scargate` 安装 `scargate`，先跑一遍 `scar doctor` 自检和只读的 `scar audit` 看看我历史里反复踩过哪些坑，再打开本地控制台给我看一眼；在我亲自确认前，不要开启硬拦截。”**
 

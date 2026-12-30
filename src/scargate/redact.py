@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+
+SENSITIVE_KEY = re.compile(r"(?:api[_-]?key|secret|token|password|passwd)$", re.IGNORECASE)
+QUOTED_SECRET = re.compile(
+    r"""(?i)(["'][\w.-]*(?:api[_-]?key|secret|token|password|passwd)["']\s*:\s*)"""
+    r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,}\]]+)"""
+)
 
 SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(sk-[A-Za-z0-9_\-]{12,})\b"), "[REDACTED_API_KEY]"),
@@ -19,7 +26,7 @@ SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 def redact_text(text: str, extra_home_dirs: list[str] | None = None) -> str:
     if not text:
         return ""
-    out = text
+    out = QUOTED_SECRET.sub(r'\1"[REDACTED]"', text)
     for rx, repl in SECRET_PATTERNS:
         out = rx.sub(repl, out)
 
@@ -29,6 +36,28 @@ def redact_text(text: str, extra_home_dirs: list[str] | None = None) -> str:
     for home in homes:
         if not home or len(home) < 4:
             continue
-        for variant in {home, home.replace("\\", "/"), home.replace("/", "\\")}:
+        win = home.replace("/", "\\")
+        for variant in {win, win.replace("\\", "\\\\"), home.replace("\\", "/")}:
             out = re.sub(re.escape(variant), "<HOME>", out, flags=re.IGNORECASE)
     return out
+
+
+def redact_structured(value: object) -> object:
+    if isinstance(value, dict):
+        return {
+            redact_text(str(k)): "[REDACTED]" if SENSITIVE_KEY.search(str(k)) else redact_structured(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_structured(item) for item in value]
+    return redact_text(value) if isinstance(value, str) else value
+
+
+def redact_args(args_text: str) -> str:
+    if args_text.startswith(("{", "[")):
+        try:
+            return json.dumps(redact_structured(json.loads(args_text)), ensure_ascii=False)
+        except json.JSONDecodeError:
+            # Events may already have been truncated by the runtime.
+            pass
+    return redact_text(args_text)

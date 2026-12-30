@@ -24,8 +24,9 @@ from scargate.dsl import compile_gates, load_gates_dir, save_gate, summarize_cli
 from scargate.hook_runtime import (
     BUILTIN_TOOL_NAMES,
     CLIENT_CAPABILITIES,
+    DEFAULT_COMMAND_KEYS,
+    DEFAULT_PATH_KEYS,
     canonicalize_client,
-    detect_payload_drift,
     handle_hook_invocation,
     load_client_overrides,
     normalize_hook_payload,
@@ -192,40 +193,58 @@ def merge_client_overrides(existing: dict[str, Any], patch: dict[str, Any]) -> d
     return merged
 
 
-def _verify_patch_against_drift(overrides: dict[str, Any], drift_rows: list[dict[str, Any]]) -> tuple[int, int]:
-    """Deterministically verify that drift rows actually extract expected command/path values (not merely silence drift)."""
-    synth_cmd = "pytest -q"
-    synth_path = "src/app.py"
-    resolved = 0
-    for d in drift_rows:
-        c = canonicalize_client(str(d.get("client") or ""))
-        phase = str(d.get("phase") or "PreToolUse")
-        raw_tool = str(d.get("raw_tool") or "")
-        arg_keys = list(d.get("arg_keys") or [])
-        has_cmd_shape = any(("cmd" in k.lower() or "command" in k.lower()) for k in arg_keys)
-        has_path_shape = any(("path" in k.lower() or "file" in k.lower()) for k in arg_keys)
-        synth_args = {
-            k: (synth_cmd if ("cmd" in k.lower() or "command" in k.lower()) else synth_path)
-            for k in arg_keys
-        }
-        if c == "antigravity":
-            payload = {"conversationId": "drift-verify", "cwd": "", "hookEventName": phase, "toolCall": {"id": "v1", "name": raw_tool, "args": synth_args}}
-        else:
-            payload = {"session_id": "drift-verify", "cwd": "", "hook_event_name": phase, "tool_name": raw_tool, "tool_input": synth_args}
-        ev = normalize_hook_payload(c, phase, payload, overrides=overrides)
-        if detect_payload_drift(c, phase, payload, ev) is not None:
+def _synthetic_event(client: str, phase: str, tool: str, args: dict, overrides: dict) -> dict:
+    if client == "antigravity":
+        payload = {"toolCall": {"name": tool, "args": args}}
+    else:
+        payload = {"tool_name": tool, "tool_input": args}
+    return normalize_hook_payload(client, phase, payload, overrides=overrides)
+
+
+def _verify_patch_against_drift(overrides: dict[str, Any], drift_rows: list[dict[str, Any]]) -> set[int]:
+    """Require extraction of the specific field, never just disappearance of a drift signal."""
+    resolved = set()
+    for idx, row in enumerate(drift_rows):
+        client = canonicalize_client(row.get("client", ""))
+        phase = row.get("phase") or "PreToolUse"
+        tool = row.get("raw_tool", "")
+        keys = row.get("arg_keys") or []
+        commands = [k for k in keys if "cmd" in k.lower() or "command" in k.lower()]
+        paths = [k for k in keys if "path" in k.lower() or "file" in k.lower()]
+        reason = row.get("reason")
+        if reason == "shell_missing_command_key":
+            paths = []
+        elif reason == "file_tool_missing_path_key":
+            commands = []
+        elif reason != "unmapped_tool_with_known_arg_shape":
             continue
-        reason = str(d.get("reason") or "")
-        if reason == "shell_missing_command_key" or (reason == "unmapped_tool_with_known_arg_shape" and has_cmd_shape and not has_path_shape):
-            if ev.get("tool") == "shell" and ev.get("command") == synth_cmd:
-                resolved += 1
-        elif reason == "file_tool_missing_path_key" or (reason == "unmapped_tool_with_known_arg_shape" and has_path_shape and not has_cmd_shape):
-            if ev.get("tool") in ("edit", "write", "read") and ev.get("path") == synth_path:
-                resolved += 1
-        else:
-            if (ev.get("tool") == "shell" and ev.get("command") == synth_cmd) or (ev.get("path") == synth_path):
-                resolved += 1
-    return resolved, len(drift_rows)
+        # Key-only drift records cannot disambiguate two plausible fields.
+        if len(commands) + len(paths) != 1:
+            continue
+        args = {k: f"decoy-{i}" for i, k in enumerate(keys)}
+        expected = "pytest -q" if commands else "src/app.py"
+        args[(commands or paths)[0]] = expected
+        ev = _synthetic_event(client, phase, tool, args, overrides)
+        if commands and ev["tool"] == "shell" and ev["command"] == expected:
+            resolved.add(idx)
+        if paths and ev["tool"] in ("edit", "write", "read") and ev["path"] == expected:
+            resolved.add(idx)
+    return resolved
+
+
+def _preserves_builtin_fields(overrides: dict[str, Any]) -> bool:
+    for client, cfg in overrides["clients"].items():
+        args = {key: "unrelated" for key in cfg["command_keys"] + cfg["path_keys"]}
+        shell, edit = ("run_command", "edit_file") if client == "antigravity" else ("Bash", "Edit")
+        for key in DEFAULT_COMMAND_KEYS:
+            ev = _synthetic_event(client, "PreToolUse", shell, {**args, key: "pytest -q"}, overrides)
+            if ev["tool"] != "shell" or ev["command"] != "pytest -q":
+                return False
+        for key in DEFAULT_PATH_KEYS:
+            ev = _synthetic_event(client, "PreToolUse", edit, {**args, key: ".env"}, overrides)
+            if ev["tool"] != "edit" or ev["path"] != ".env":
+                return False
+    return True
 
 
 def _extract_first_json_object(text: str) -> dict[str, Any] | None:
@@ -263,14 +282,15 @@ def repair_drift_with_llm(state_dir: Path, provider: LLMProvider, *, apply: bool
         return {"status": "invalid_patch", "reason": "; ".join(errs), "patch": patch}
 
     existing = load_client_overrides(str(state_dir))
-    before_resolved, total = _verify_patch_against_drift(existing, drift_rows)
+    before = _verify_patch_against_drift(existing, drift_rows)
     merged = merge_client_overrides(existing, patch)
-    after_resolved, _ = _verify_patch_against_drift(merged, drift_rows)
-    newly_resolved = after_resolved - before_resolved
-    if newly_resolved <= 0:
+    after = _verify_patch_against_drift(merged, drift_rows)
+    before_resolved, after_resolved, total = len(before), len(after), len(drift_rows)
+    newly_resolved = len(after - before)
+    if not newly_resolved or before - after or not _preserves_builtin_fields(merged):
         return {
             "status": "selftest_failed",
-            "reason": f"Patch passed schema check but newly resolved {newly_resolved} drift records (before={before_resolved}/{total}, after={after_resolved}/{total}).",
+            "reason": f"Patch must resolve new drift without regressions (before={before_resolved}/{total}, after={after_resolved}/{total}).",
             "patch": patch,
         }
 

@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from scargate.hook_runtime import extract_exit_code, make_event
+from scargate.hook_runtime import classify_tool_result, make_event
 
 INTERNAL_MARKERS = ("SCARGATE_DISABLE", "[SCARGATE_INTERNAL]", "SCARGATE_BLOCK_ME")
 
@@ -29,21 +29,6 @@ NOISE_SUBSTRINGS = (
     "这是一次独立的数值选择记录",
     "これは独立した数値選択の記録です",
 )
-
-ERR_MARKERS = (
-    "exit code ",
-    "exit code:",
-    "command failed",
-    "traceback (most recent",
-    "non-zero exit",
-    "tool_use_error",
-    "script failed",
-    "aborted by user",
-    "rejected by user",
-    "user declined",
-    "browser use rejected",
-)
-
 
 def clean_user_text(raw: Any) -> str:
     if not isinstance(raw, str):
@@ -66,7 +51,7 @@ def clean_user_text(raw: Any) -> str:
     return t
 
 
-def parse_claude_like_jsonl(path: Path, *, client: str = "qoder") -> dict[str, Any] | None:
+def parse_claude_like_jsonl(path: Path, *, client: str = "qoder", overrides: dict | None = None) -> dict[str, Any] | None:
     """Parse one Qoder or Claude Code JSONL session into canonical scargate Events.
 
     Returns None if the session is marked as a scargate self-generated/eval session.
@@ -124,6 +109,9 @@ def parse_claude_like_jsonl(path: Path, *, client: str = "qoder") -> dict[str, A
                             outcome="unknown",
                             cwd=cwd,
                             timestamp=ts,
+                            tool_use_id=f"pre:{cid}" if cid else "",
+                            history_index=len(events),
+                            overrides=overrides,
                         )
                     )
         elif rec_type == "user":
@@ -139,6 +127,8 @@ def parse_claude_like_jsonl(path: Path, *, client: str = "qoder") -> dict[str, A
                             outcome="ok",
                             cwd=cwd,
                             timestamp=ts,
+                            history_index=len(events),
+                            overrides=overrides,
                         )
                     )
             elif isinstance(content, list):
@@ -158,21 +148,13 @@ def parse_claude_like_jsonl(path: Path, *, client: str = "qoder") -> dict[str, A
                                     outcome="ok",
                                     cwd=cwd,
                                     timestamp=ts,
+                                    history_index=len(events),
+                                    overrides=overrides,
                                 )
                             )
                     elif btype == "tool_result":
                         cid = str(blk.get("tool_use_id") or "")
                         raw_tool, tool_input = call_lookup.get(cid, ("", None))
-                        out_raw = blk.get("content", "")
-                        out_str = out_raw if isinstance(out_raw, str) else json.dumps(out_raw, ensure_ascii=False)
-                        low_out = out_str.lower()
-                        is_err = bool(blk.get("is_error"))
-                        ec = extract_exit_code(out_str)
-                        if ec is not None and ec != 0:
-                            is_err = True
-                        elif not is_err and any(m in low_out for m in ERR_MARKERS):
-                            is_err = True
-                        outcome = "fail" if is_err else "ok"
                         events.append(
                             make_event(
                                 session_id=session_id,
@@ -180,12 +162,12 @@ def parse_claude_like_jsonl(path: Path, *, client: str = "qoder") -> dict[str, A
                                 kind="post_tool",
                                 raw_tool=raw_tool,
                                 tool_input=tool_input,
-                                text=out_str,
-                                outcome=outcome,
-                                exit_code=ec if ec is not None else (1 if is_err else 0),
-                                error_text=out_str if is_err else "",
+                                **classify_tool_result(blk.get("content"), is_error=bool(blk.get("is_error"))),
+                                tool_use_id=f"post:{cid}" if cid else "",
                                 cwd=cwd,
                                 timestamp=ts,
+                                history_index=len(events),
+                                overrides=overrides,
                             )
                         )
 
@@ -203,13 +185,13 @@ def parse_claude_like_jsonl(path: Path, *, client: str = "qoder") -> dict[str, A
     }
 
 
-def import_qoder_sessions(root: Path | None = None) -> list[dict[str, Any]]:
+def import_qoder_sessions(root: Path | None = None, *, overrides: dict | None = None) -> list[dict[str, Any]]:
     base = root or (Path.home() / ".qoder" / "projects")
     if not base.exists():
         return []
     sessions: list[dict[str, Any]] = []
     for p in sorted(base.rglob("*.jsonl")):
-        sess = parse_claude_like_jsonl(p, client="qoder")
+        sess = parse_claude_like_jsonl(p, client="qoder", overrides=overrides)
         if sess:
             sessions.append(sess)
     return sessions

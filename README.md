@@ -4,10 +4,10 @@
 
 **Stop pasting 200 lines into `AGENTS.md` and hoping your coding agent remembers to read them.**
 
-`scargate` mines the lessons you keep repeating to your AI coding agent, backtests them locally at `$0`, enforces them in milliseconds across **Claude Code**, **Qoder CLI**, and **Antigravity**, and **automatically retires stale rules** when your workflow evolves.
+`scargate` turns repeated corrections into local rules for **Claude Code**, **Qoder CLI**, **Antigravity** and **Codex CLI**. Replay your history at `$0`, review candidates and retire noisy rules as your workflow changes.
 
 [![Version](https://img.shields.io/badge/version-v1.0.0-0d6e6e?style=flat-square)](#)
-[![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_Qoder_%7C_Antigravity-0b0f14?style=flat-square)](#)
+[![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_Qoder_%7C_Antigravity_%7C_Codex_CLI-0b0f14?style=flat-square)](#)
 [![Zero Bloat](https://img.shields.io/badge/runtime-0_Daemon_%C2%B7_0_VectorDB_%C2%B7_0_Token-334155?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](./LICENSE)
 
@@ -40,11 +40,11 @@ Every heavy user of AI coding agents hits the same wall:
 
 <img src="./docs/assets/evolution_flywheel.svg" alt="scargate Self-Evolution Closed Loop and Evolution Roadmap" width="100%" />
 
-1. **Mine Real History (`scar audit` / `scar mine`)**: Scans your local Claude Code, Qoder, Antigravity, and Codex transcripts read-only to surface recurring corrections, rejected actions, and blind retry loops—plus grades your existing `AGENTS.md` with a Red / Yellow / Green coverage matrix.
-2. **`$0` Temporal Split Backtest (`scar pin`)**: Describe a rule in one sentence of plain language, or review a mined candidate. `scargate` replays it locally across your past sessions in ~1 second (chronological train/holdout split + `>=2` distinct sessions recurrence filter) so you see exact historical catches and noise *before* enabling anything.
-3. **Millisecond Stateful Enforcement (~26–33 ms)**: Silent at `0` context tokens during normal coding; steps in the exact instant a rule is crossed across workspaces.
-4. **Honest Credit (`Verified Saves`)**: Recomputed purely from raw logs. A save counts **only** when all 5 conditions hold: *real block + not marked false positive + not bypassed + agent self-corrects and finishes + clean session stop*. False positives are surfaced honestly, never disguised as wins.
-5. **Preference-Drift Auto-Retirement**: Active hard gates stay strictly capped (`<=15`). A sliding window monitors recent blocks and ignores—when your stack shifts (e.g., `npm` → `pnpm`) and you repeatedly let an old rule pass, `scargate` automatically demotes and archives it to a visible **Retired Graveyard**.
+1. **Mine corrections.** `scar mine` groups sessions by client and session ID, sorts by UTC start time and reserves the most recent sessions for evaluation. Only the earlier sessions supply candidate examples and evidence.
+2. **Check recurrence.** `scar pin` and `scar review` show training and holdout hits separately. Ordinary mined rules need two distinct sessions, and hard actions need a holdout hit. Review asks for a second confirmation before overriding a poor verdict.
+3. **Run local hooks.** Start each client in shadow mode. Enforcement uses the same event matcher as replay and makes no model calls.
+4. **Verify recovery.** A block counts only when the agent recovers before a clean Stop in the same turn, without a bypass or a false-positive label. Each gate can claim a recovery event once.
+5. **Retire stale rules.** `scar review` and `scar reconcile` apply demotions using recent outcomes in ledger order. Global rules have first claim on the 15 active slots.
 
 ---
 
@@ -55,7 +55,7 @@ Every heavy user of AI coding agents hits the same wall:
 - **Sequence Gates**: Enforce prerequisites (*edit `.py` → pass `pytest` → allow deploy*), while letting docs-only edits pass silently.
 - **Loop Breakers**: Stop consecutive identical failing commands (`>=3x`) before they burn your time and tokens; automatically resets on recovery.
 - **Dual Sensitive-File Shield**: Catches both direct editor writes (`Edit`/`Write`) *and* common shell workarounds (`>> .env`, `tee`, `sed -i`, `cp`, `mv`, `Out-File`) before execution, backed by an allowlisted end-of-turn probe.
-- **Pause Locks (`forbid_until`)**: When you say *"pause"*, high-risk actions stay locked until you explicitly say *"continue"*.
+- **Pause locks (`forbid_until`)** release on the configured signal. By default a new user message that does not renew the hold also releases it, and each activation allows at most two blocks by that rule.
 - **Cross-Task Isolation (`applies_when`)**: The exact same global rule bank stays active in your Python backend repo and goes **100% silent** when you open a LaTeX paper or Markdown notes folder.
 
 ---
@@ -92,7 +92,7 @@ Not every *"don't do that"* belongs in a hard block:
 | **Claude Code** | ✅ Verified | Live hook blocking & hints · Transcript mining · Lossless tagged mount/unmount |
 | **Qoder CLI** | ✅ Verified | Live hook blocking & hints · Transcript mining · Lossless tagged mount/unmount |
 | **Antigravity (AGY)** | ✅ Verified | Native `hooks.json` strict protojson adapter · Full transcript import · Honest capability matrix |
-| **Codex CLI** | 🧪 Experimental | Transcript mining + experimental hook adapter |
+| **Codex CLI** | ✅ Verified | Tested with `0.180` · Live hooks and hints · Multi-file `apply_patch` · `code_mode` transcript import |
 | **Custom Python Agents** | ✅ Built-in Example | 50-line `@guard` decorator sharing the exact same engine |
 
 ---
@@ -111,7 +111,7 @@ We draw a hard line between **what ships and passes tests today** and **where th
 ### 🔜 `v1.2 – v1.5` — Coming Soon
 - **Auto-Narrowing Overly Broad Gates**: Inspect real false-positive traces and automatically propose tighter path, command, or `applies_when` patches—complete with before/after historical backtest diffs for one-click human approval.
 - **Recovery Skill Synthesis**: Distill recurring *"blocked → how the agent fixed it"* recovery patterns into compact, on-demand micro-playbooks injected alongside a block so agents self-correct on the first retry.
-- **First-Class Codex Live Support & Multi-Harness Sync**: Graduate Codex CLI to full verified live-hook parity and keep one personal gate bank cleanly synchronized across all your local coding tools.
+- **Cross-client configuration sync.** Preview rule changes and differences in client capabilities before applying an update across all four clients.
 
 ### 🔮 `v2.0` — Exploring
 - **Signed Gate Packs Registry**: One-click install of content-hash-verified `.scargate` packs tailored to Python backends, ML/GPU hygiene, security baselines, or regulated workflows.
@@ -122,7 +122,7 @@ We draw a hard line between **what ships and passes tests today** and **where th
 
 ## Zero-Friction Setup — Just Ask Your Agent
 
-No need to memorize CLI flags. Paste this directly into **Claude Code**, **Qoder**, or **Antigravity**:
+Paste this into **Claude Code**, **Qoder CLI**, **Antigravity** or **Codex CLI**.
 
 > *"Install `scargate` from `github.com/Dan-0316/scargate`, run `scar doctor` and a read-only `scar audit` on my recent coding sessions, and open the local console so I can inspect what recurring issues it found—do not enable blocking enforcement until I review and approve."*
 

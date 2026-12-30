@@ -11,22 +11,26 @@ from typing import Any
 
 from scargate import __version__
 from scargate.adapters import detect_clients, mount_hooks, unmount_hooks
-from scargate.backtest import backtest_gates_temporal
+from scargate.backtest import backtest_gates_temporal, backtest_split, temporal_split_sessions
 from scargate.doctor import render_doctor_terminal, repair_drift_with_llm, run_doctor
 from scargate.dsl import (
     MAX_ACTIVE_ENFORCE_BUDGET,
     compile_gates,
     load_gates_dir,
     save_gate,
+    set_gate_mode,
     trust_project,
 )
+from scargate.hook_runtime import canonicalize_client
 from scargate.importers import SUPPORTED_CLIENTS, load_sessions
 from scargate.lifecycle import (
     _read_jsonl,
     apply_lifecycle_transitions,
     compute_gate_accounting,
+    explain_event,
     load_feedback_map,
     record_feedback,
+    render_explain_terminal,
 )
 from scargate.miner import (
     archive_soft_preference,
@@ -37,6 +41,7 @@ from scargate.miner import (
     pin_rule,
 )
 from scargate.providers import ExportPromptProvider, build_provider
+from scargate.refine import apply_refinement, preview_refinements, render_preview, rollback_refinement
 from scargate.report import render_audit_terminal, write_static_report
 
 
@@ -52,14 +57,9 @@ def _load_all_gates(state_dir: Path, project_dir: Path | None = None) -> list[di
     return gates
 
 
-def _current_compiled_mode(state_dir: Path) -> str:
-    comp = state_dir / "compiled_gates.json"
-    if comp.exists():
-        try:
-            return str(json.loads(comp.read_text(encoding="utf-8-sig")).get("mode", "shadow"))
-        except Exception:
-            pass
-    return "shadow"
+def _print_warnings(warnings: list[str]) -> None:
+    for warning in warnings:
+        print(f"  [warn] {warning}", file=sys.stderr)
 
 
 def _build_agents_md_matrix(agents_md: Path | None, gates: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -163,6 +163,9 @@ def cmd_backtest(args: argparse.Namespace) -> int:
 
 
 def cmd_pin(args: argparse.Namespace) -> int:
+    if args.scope == "project" and not args.project:
+        print("--scope project requires --project <directory>", file=sys.stderr)
+        return 2
     sdir = default_state_dir()
     clients = [c.strip() for c in args.clients.split(",") if c.strip()]
     sessions = load_sessions(clients)
@@ -185,14 +188,21 @@ def cmd_pin(args: argparse.Namespace) -> int:
         f"\nOffline backtest on {bt['total_sessions']} sessions: "
         f"{bt['total_hits']} historical hits across {bt['sessions_hit']} sessions."
     )
+    split = res["temporal_backtest"]["gates"][0]
+    print(f"Train hits={split['train_hits']} | Holdout hits={split['holdout_hits']} | Verdict={split['verdict']}")
     for sample in bt["sample_hits"][:5]:
         print(f"  - [{sample['client']}:{sample['session_id']}] {sample['tool']} | {sample['preview']}")
 
-    if args.yes or input("\nSave gate as shadow? [y/N]: ").strip().lower() == "y":
-        gate["state"] = "enforce" if args.enforce else "shadow"
-        target_dir = (Path(args.project) / ".scargate" / "gates") if (args.scope == "project" and args.project) else (sdir / "gates")
+    if not sessions:
+        print("[warn] 0 历史证据 (no historical sessions).", file=sys.stderr)
+    state = "enforce" if args.enforce else "shadow"
+    if args.yes or input(f"\nSave gate as {state}? [y/N]: ").strip().lower() == "y":
+        gate["state"] = state
+        project = Path(args.project) if args.scope == "project" else None
+        target_dir = project / ".scargate" / "gates" if project else sdir / "gates"
         saved = save_gate(target_dir, gate)
-        compile_gates(sdir, project_dir=Path(args.project) if args.project else None, mode="enforce" if args.enforce else _current_compiled_mode(sdir))
+        _, _, warnings = compile_gates(sdir, project_dir=project, mode="enforce" if args.enforce else None)
+        _print_warnings(warnings)
         print(f"Saved gate to {saved} (state={gate['state']}).")
     return 0
 
@@ -201,14 +211,18 @@ def cmd_mine(args: argparse.Namespace) -> int:
     sdir = default_state_dir()
     clients = [c.strip() for c in args.clients.split(",") if c.strip()]
     sessions = load_sessions(clients)
-    stage1 = extract_stage1_signals(sessions)
+    train, holdout, cutoff = temporal_split_sessions(sessions, split_ratio=args.split)
+    stage1 = extract_stage1_signals(train)
     windows = stage1["correction_windows"][: args.max_windows]
+    print(f"Training on {len(train)} sessions, reserving {len(holdout)} for holdout.")
     print(f"Stage-1 found {len(stage1['correction_windows'])} windows; translating top {len(windows)}...")
     if args.export_prompt:
         ExportPromptProvider(Path(args.export_prompt)).complete(json.dumps(windows, ensure_ascii=False, indent=2))
         return 0
 
     provider = build_provider({"provider": args.provider, "model": args.model})
+    gates_dir = sdir / "gates"
+    existing_ids = {g["id"] for g in load_gates_dir(gates_dir, scope="global")}
     saved_gates: list[dict[str, Any]] = []
     soft_cnt = 0
     skipped_one_off = 0
@@ -216,14 +230,19 @@ def cmd_mine(args: argparse.Namespace) -> int:
 
     for w in windows:
         try:
-            out = mine_candidate_from_window(w, provider, sessions)
+            out = mine_candidate_from_window(w, provider, train)
         except Exception as e:
             print(f"  [skip] window {w['window_id']}: {e}")
             continue
         status = out["status"]
         if status == "candidate":
             g = out["gate"]
-            save_gate(sdir / "gates", g)
+            if g["id"] in existing_ids or (gates_dir / f"{g['id']}.json").exists():
+                print(f"  [skip] Gate '{g['id']}' already exists. No changes made.")
+                discarded_cnt += 1
+                continue
+            save_gate(gates_dir, g)
+            existing_ids.add(g["id"])
             saved_gates.append(g)
             print(f"  [candidate] {g['id']} ({g['action']})")
         elif status == "soft_preference":
@@ -247,7 +266,7 @@ def cmd_mine(args: argparse.Namespace) -> int:
         f"soft_archived={soft_cnt} | skipped_one_off={skipped_one_off} | discarded={discarded_cnt}"
     )
     if saved_gates:
-        bt = backtest_gates_temporal(saved_gates, sessions, split_ratio=args.split)
+        bt = backtest_split(saved_gates, train, holdout, cutoff)
         print("\nInstant temporal backtest on mined candidates:")
         for r in bt["gates"]:
             print(
@@ -262,6 +281,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     sdir = default_state_dir()
     proj = Path(args.project) if args.project else None
     rec = apply_lifecycle_transitions(sdir, project_dir=proj)
+    _print_warnings(rec["warnings"])
     if rec["transitions"]:
         print(f"Auto-demoted {len(rec['transitions'])} noisy/drifted gate(s):")
         for t in rec["transitions"]:
@@ -293,33 +313,27 @@ def cmd_review(args: argparse.Namespace) -> int:
                 f"  Backtest    : train={bt['train_hits']} ({bt['train_sessions']}s) | "
                 f"holdout={bt['holdout_hits']} ({bt['holdout_sessions']}s) | verdict={bt['verdict']}"
             )
+        verdict = bt["verdict"] if bt else "no_backtest"
+        if verdict != "admit":
+            print(f"  [WARNING] {verdict} — Enforce requires an explicit override.", file=sys.stderr)
         choice = input("  Action [y=Enforce / s=Shadow / h=Hint / r=Retire / n=Skip / q=Quit]: ").strip().lower()
         if choice == "q":
             break
-        if choice == "y":
-            g["state"] = "enforce"
-            save_gate(gates_dir, g)
-            changed = True
-        elif choice == "s":
-            g["state"] = "shadow"
-            save_gate(gates_dir, g)
-            changed = True
-        elif choice == "h":
-            g["action"] = "hint"
-            g["state"] = "enforce"
-            save_gate(gates_dir, g)
-            changed = True
-        elif choice == "r":
-            g["state"] = "retired"
-            g["demotion_reason"] = "Manually retired during scar review"
+        if choice == "y" and verdict != "admit":
+            if input(f"  Type OVERRIDE to enforce '{g['id']}' despite {verdict}: ").strip() != "OVERRIDE":
+                print("  Enforcement cancelled. Gate unchanged.")
+                continue
+        if choice in ("y", "s", "h", "r"):
+            set_gate_mode(g, {"y": "enforce", "s": "shadow", "h": "hint", "r": "retired"}[choice])
+            if choice == "r":
+                g["demotion_reason"] = "Manually retired during scar review"
             save_gate(gates_dir, g)
             changed = True
 
     if changed:
-        out, merged, warns = compile_gates(sdir, project_dir=proj, mode=_current_compiled_mode(sdir))
+        out, merged, warns = compile_gates(sdir, project_dir=proj)
         print(f"\nRecompiled {len(merged)} gates -> {out}")
-        for w in warns:
-            print(f"  [warn] {w}")
+        _print_warnings(warns)
     return 0
 
 
@@ -328,6 +342,7 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     sdir = default_state_dir()
     proj = Path(args.project) if args.project else None
     res = apply_lifecycle_transitions(sdir, project_dir=proj)
+    _print_warnings(res["warnings"])
     if not res["transitions"]:
         print("Lifecycle up to date: 0 demotions triggered.")
     else:
@@ -337,12 +352,57 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_refine(args: argparse.Namespace) -> int:
+    state = default_state_dir()
+    project = Path(args.project).resolve() if args.project else None
+    try:
+        if args.rollback:
+            result = rollback_refinement(state, args.gate_id, project_dir=project)
+        else:
+            sessions = load_sessions([c.strip() for c in args.clients.split(",") if c.strip()])
+            result = preview_refinements(state, args.gate_id, sessions, project_dir=project)
+            if args.apply:
+                if not 1 <= args.pick <= len(result["candidates"]):
+                    raise ValueError("No such candidate. Run scar refine without --apply to review the options.")
+                if not args.yes:
+                    print(render_preview(result), file=sys.stderr)
+                    print(f"Apply candidate {args.pick} to {args.gate_id}? [y/N] ", file=sys.stderr, end="", flush=True)
+                    if input().strip().lower() != "y":
+                        print('{"cancelled": true}' if args.json else "Cancelled. No changes made.")
+                        return 0
+                result = apply_refinement(state, result, sessions, pick=args.pick, project_dir=project)
+    except (ValueError, OSError, RuntimeError, EOFError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"Refinement failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.apply or args.rollback:
+        print(f"{result['action']} completed for {args.gate_id}. Backup: {result['backup']}")
+        _print_warnings(result["warnings"])
+    else:
+        print(render_preview(result))
+    return 0
+
+
+def cmd_explain(args: argparse.Namespace) -> int:
+    result = explain_event(
+        default_state_dir(), args.event_id, gate_id=args.gate,
+        project_dir=Path(args.project) if args.project else None,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else render_explain_terminal(result))
+    return {"ok": 0, "not_found": 1, "ambiguous": 2, "invalid": 2}[result["status"]]
+
+
 def cmd_feedback(args: argparse.Namespace) -> int:
     sdir = default_state_dir()
     record_feedback(sdir, args.event_id, args.gate_id, args.label, note=args.note)
     print(f"Recorded feedback: ({args.gate_id}, {args.event_id}) -> {args.label}")
     if args.reconcile:
-        apply_lifecycle_transitions(sdir)
+        _print_warnings(apply_lifecycle_transitions(sdir)["warnings"])
     return 0
 
 
@@ -353,13 +413,10 @@ def cmd_mode(args: argparse.Namespace) -> int:
     for f in sorted(gates_dir.glob("*.json")) if gates_dir.exists() else []:
         g = json.loads(f.read_text(encoding="utf-8-sig"))
         if g.get("id") == args.gate_id:
-            if args.new_mode == "hint":
-                g["action"] = "hint"
-                g["state"] = "enforce"
-            else:
-                g["state"] = args.new_mode
+            set_gate_mode(g, args.new_mode)
             save_gate(gates_dir, g)
-            compile_gates(sdir, project_dir=proj, mode=_current_compiled_mode(sdir))
+            _, _, warnings = compile_gates(sdir, project_dir=proj)
+            _print_warnings(warnings)
             print(f"Updated gate '{args.gate_id}' -> state={g['state']}, action={g['action']}")
             return 0
     print(f"Gate '{args.gate_id}' not found in {gates_dir}", file=sys.stderr)
@@ -370,7 +427,9 @@ def cmd_init(args: argparse.Namespace) -> int:
     sdir = default_state_dir()
     mode = "enforce" if args.enforce else "shadow"
     proj = Path(args.project) if args.project else None
-    compiled_path, merged, warns = compile_gates(sdir, project_dir=proj, mode=mode)
+    compiled_path, merged, warns = compile_gates(
+        sdir, project_dir=proj, client_modes={canonicalize_client(args.client): mode}
+    )
     res = mount_hooks(
         args.client,
         state_dir=sdir,
@@ -379,8 +438,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     )
     print(f"Mounted scargate ({mode} mode) to {res['client']} -> {res['config_path']}")
     print(f"Compiled {len(merged)} gates to {compiled_path}")
-    for w in warns:
-        print(f"  [warn] {w}")
+    _print_warnings(warns)
     return 0
 
 
@@ -399,7 +457,9 @@ def cmd_trust(args: argparse.Namespace) -> int:
     sdir = default_state_dir()
     proj = Path(args.project_dir).resolve()
     h = trust_project(sdir, proj)
-    print(f"Trusted project gates at {proj} (sha256 prefix: {h})")
+    out, _, warnings = compile_gates(sdir, project_dir=proj)
+    print(f"Trusted project gates at {proj} (sha256 prefix: {h}). Compiled to {out}")
+    _print_warnings(warnings)
     return 0
 
 
@@ -423,7 +483,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     errors = len(_read_jsonl(sdir / "errors.jsonl"))
     drifts = len(_read_jsonl(sdir / "drift.jsonl"))
     soft = load_soft_preferences(sdir)
-    print(f"scargate v{__version__} | state_dir={sdir} | mode={_current_compiled_mode(sdir)}")
+    compiled = sdir / "compiled_gates.json"
+    data = json.loads(compiled.read_text(encoding="utf-8-sig")) if compiled.exists() else {}
+    mode = data.get("mode", "shadow")
+    print(f"scargate v{__version__} | state_dir={sdir} | default_mode={mode}")
     print(
         f"Gates: total={len(gates)} | enforce={len(enforced)}/{MAX_ACTIVE_ENFORCE_BUDGET} | "
         f"soft_prefs={len(soft)} | hook_errors={errors} | schema_drift={drifts}"
@@ -432,7 +495,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     for c in detect_clients():
         print(
             f"  - {c['client']:<11} [{c['support_level']:<12}] installed={c['installed']} "
-            f"mounted={c['mounted']} config={c['config_path']}"
+            f"mounted={c['mounted']} mode={data.get('client_modes', {}).get(c['client'], mode)} config={c['config_path']}"
         )
     return 0
 
@@ -492,8 +555,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     pm = sub.add_parser("mine", help="Two-stage mining of candidate gates from local sessions")
     pm.add_argument("--clients", default=",".join(SUPPORTED_CLIENTS))
-    pm.add_argument("--provider", default="auto")
-    pm.add_argument("--model", default="fast")
+    pm.add_argument("--provider", default=None)
+    pm.add_argument("--model", default=None)
     pm.add_argument("--max-windows", type=int, default=12)
     pm.add_argument("--split", type=float, default=0.7)
     pm.add_argument("--export-prompt", default="")
@@ -504,8 +567,8 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--clients", default=",".join(SUPPORTED_CLIENTS))
     pp.add_argument("--scope", choices=("global", "project"), default="global")
     pp.add_argument("--project", default="")
-    pp.add_argument("--provider", default="auto")
-    pp.add_argument("--model", default="fast")
+    pp.add_argument("--provider", default=None)
+    pp.add_argument("--model", default=None)
     pp.add_argument("--export-prompt", default="")
     pp.add_argument("--enforce", action="store_true")
     pp.add_argument("-y", "--yes", action="store_true")
@@ -520,6 +583,25 @@ def build_parser() -> argparse.ArgumentParser:
     prec = sub.add_parser("reconcile", help="Apply sliding-window auto-demotions & drift retirements to disk")
     prec.add_argument("--project", default="")
     prec.set_defaults(func=cmd_reconcile)
+
+    pref = sub.add_parser("refine", help="Preview evidence-based gate narrowing or restore a previous version")
+    pref.add_argument("gate_id")
+    pref.add_argument("--project", metavar="DIR")
+    pref.add_argument("--clients", default=",".join(SUPPORTED_CLIENTS))
+    operation = pref.add_mutually_exclusive_group()
+    operation.add_argument("--apply", action="store_true")
+    operation.add_argument("--rollback", action="store_true")
+    pref.add_argument("--pick", type=int, default=1)
+    pref.add_argument("-y", "--yes", action="store_true")
+    pref.add_argument("--json", action="store_true")
+    pref.set_defaults(func=cmd_refine)
+
+    pe = sub.add_parser("explain", help="Trace one intervention by full event ID or unique prefix")
+    pe.add_argument("event_id")
+    pe.add_argument("--gate", metavar="ID")
+    pe.add_argument("--project", metavar="DIR")
+    pe.add_argument("--json", action="store_true")
+    pe.set_defaults(func=cmd_explain)
 
     pfb = sub.add_parser("feedback", help="Mark a ledger event as false_positive or true_save")
     pfb.add_argument("gate_id")
@@ -567,8 +649,8 @@ def build_parser() -> argparse.ArgumentParser:
     pdoc.add_argument("--project", default="")
     pdoc.add_argument("--json", action="store_true")
     pdoc.add_argument("--repair", action="store_true", help="Offline LLM-assisted repair for logged drift.jsonl")
-    pdoc.add_argument("--provider", default="auto")
-    pdoc.add_argument("--model", default="fast")
+    pdoc.add_argument("--provider", default=None)
+    pdoc.add_argument("--model", default=None)
     pdoc.add_argument("-y", "--yes", action="store_true")
     pdoc.set_defaults(func=cmd_doctor)
 

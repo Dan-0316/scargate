@@ -87,10 +87,22 @@ def discover_local_cli_binary(cli_kind: str) -> str | None:
         return in_path
 
     home = Path.home()
+    codex_cands: list[Path] = []
+    winapps = Path(r"C:\Program Files\WindowsApps")
+    if winapps.exists():
+        try:
+            for pkg in sorted(winapps.glob("OpenAI.Codex_*"), reverse=True):
+                exe = pkg / "app" / "resources" / "codex.exe"
+                if exe.exists():
+                    codex_cands.append(exe)
+        except OSError:
+            pass
+    codex_cands.append(home / ".codex" / ".sandbox-bin" / "codex.exe")
+
     candidates: dict[str, list[Path]] = {
         "qodercli": [home / ".qoder" / "bin" / "qodercli" / "qodercli.exe"],
         "claude": [home / ".local" / "bin" / "claude.exe", home / "AppData" / "Roaming" / "npm" / "claude.cmd"],
-        "codex": [home / ".codex" / ".sandbox-bin" / "codex.exe"],
+        "codex": codex_cands,
         "agy": [home / ".local" / "bin" / "agy.exe"],
     }
     for cand in candidates.get(kind, []):
@@ -179,24 +191,33 @@ class ExportPromptProvider(LLMProvider):
         )
 
 
-def build_provider(config: dict[str, Any] | None = None) -> LLMProvider:
-    """Resolve provider from `~/.scargate/config.toml` / env vars / detected local CLI."""
+def build_provider(config: dict[str, Any] | None = None, *, state_dir: Path | None = None) -> LLMProvider:
+    """Explicit arguments take precedence over the environment, then config.toml."""
     cfg = config or {}
-    mode = str(cfg.get("provider") or os.environ.get("SCARGATE_PROVIDER") or "auto").lower()
+    root = state_dir or Path(os.environ.get("SCARGATE_HOME") or Path.home() / ".scargate")
+    path = root / "config.toml"
+    settings = {}
+    if path.is_file():
+        try:
+            import tomllib
+        except ImportError:  # Python 3.10
+            try:
+                import tomli as tomllib
+            except ImportError as exc:
+                raise RuntimeError("Reading config.toml on Python 3.10 requires tomli") from exc
+        settings = tomllib.loads(path.read_text(encoding="utf-8-sig"))
 
-    if mode == "byok" or (mode == "auto" and os.environ.get("SCARGATE_API_KEY")):
-        base_url = str(
-            cfg.get("base_url")
-            or os.environ.get("SCARGATE_BASE_URL")
-            or os.environ.get("OPENAI_BASE_URL")
-            or "https://api.openai.com/v1"
+    mode = str(cfg.get("provider") or os.getenv("SCARGATE_PROVIDER") or settings.get("provider") or "auto").lower()
+    model = cfg.get("model") or os.getenv("SCARGATE_MODEL") or settings.get("model")
+    if mode == "byok" or (mode == "auto" and os.getenv("SCARGATE_API_KEY")):
+        base_url = (
+            cfg.get("base_url") or os.getenv("SCARGATE_BASE_URL") or os.getenv("OPENAI_BASE_URL")
+            or settings.get("base_url") or "https://api.openai.com/v1"
         )
-        model = str(cfg.get("model") or os.environ.get("SCARGATE_MODEL") or "gpt-4o-mini")
-        api_key = str(cfg.get("api_key") or os.environ.get("SCARGATE_API_KEY") or os.environ.get("OPENAI_API_KEY") or "")
-        return OpenAICompatibleProvider(base_url=base_url, model=model, api_key=api_key)
+        api_key = cfg.get("api_key") or os.getenv("SCARGATE_API_KEY") or os.getenv("OPENAI_API_KEY") or settings.get("api_key")
+        return OpenAICompatibleProvider(base_url=base_url, model=model or "gpt-4o-mini", api_key=api_key or "")
 
-    cli_kind = str(cfg.get("cli") or "qodercli")
-    model = str(cfg.get("model") or "fast")
-    if mode in ("qodercli", "claude", "codex", "agy"):
-        cli_kind = mode
-    return LocalCLIProvider(cli_kind=cli_kind, model=model)
+    cli_kind = (cfg.get("cli") or settings.get("cli") or "qodercli") if mode == "auto" else mode
+    if cli_kind not in ("qodercli", "claude", "codex", "agy"):
+        raise ValueError(f"Unknown provider '{cli_kind}'")
+    return LocalCLIProvider(cli_kind=cli_kind, model=model or ("fast" if cli_kind == "qodercli" else "default"))
