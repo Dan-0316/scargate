@@ -195,6 +195,6 @@
     <text x="48" y="538">0 DAEMON</text>
     <text x="190" y="538">0 VECTOR DB</text>
     <text x="358" y="538">0 CONTEXT TOKENS</text>
-    <text x="1232" y="538" text-anchor="end" fill="#CBD5E1">CLAUDE CODE  ·  QODER CLI  ·  ANTIGRAVITY  ·  CODEX CLI</text>
+    <text x="1232" y="538" text-anchor="end" fill="#CBD5E1">CLAUDE CODE  ·  CHATGPT / CODEX  ·  ANTIGRAVITY (GEMINI)  ·  QODER</text>
   </g>
 </svg>

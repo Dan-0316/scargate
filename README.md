@@ -4,10 +4,10 @@
 
 **Stop pasting 200 lines into `AGENTS.md` and hoping your coding agent remembers to read them.**
 
-`scargate` turns repeated corrections into local rules for **Claude Code**, **Qoder CLI**, **Antigravity** and **Codex CLI**. Replay your history at `$0`, review candidates and retire noisy rules as your workflow changes.
+`scargate` turns repeated corrections into local rules across the **Big Three** coding ecosystems — **Claude Code (Anthropic)**, **ChatGPT Desktop / Codex CLI (OpenAI)**, and **Google Antigravity (Gemini)** — plus **Qoder CLI**. Replay your history at `$0`, review candidates and retire noisy rules as your workflow changes.
 
 [![Version](https://img.shields.io/badge/version-v1.2.0-0d6e6e?style=flat-square)](#)
-[![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_Qoder_%7C_Antigravity_%7C_Codex_CLI-0b0f14?style=flat-square)](#)
+[![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_ChatGPT_Codex_%7C_Antigravity_(Gemini)_%7C_Qoder-0b0f14?style=flat-square)](#)
 [![Zero Bloat](https://img.shields.io/badge/runtime-0_Daemon_%C2%B7_0_VectorDB_%C2%B7_0_Token-334155?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](./LICENSE)
 
@@ -95,14 +95,14 @@ Not every *"don't do that"* belongs in a hard block:
 
 ---
 
-## Supported Harnesses
+## Supported Harnesses (Big Three + Qoder)
 
 | Harness | v1.2 Status | Native Capabilities |
 |---|---|---|
-| **Claude Code** | ✅ Verified | Live hook blocking & hints · Transcript mining · Lossless tagged mount/unmount |
+| **Claude Code** *(Anthropic)* | ✅ Verified | Live hook blocking & hints · Transcript mining · Lossless tagged mount/unmount |
+| **ChatGPT Desktop / Codex CLI** *(OpenAI)* | ✅ Verified | Tested with Codex `0.180` (shares `.codex/hooks.json` with ChatGPT Desktop Codex) · Live hooks & hints · Multi-file `apply_patch` · `code_mode` transcript import |
+| **Google Antigravity** *(Gemini)* | ✅ Verified | Native `hooks.json` strict protojson adapter · Full transcript import · Honest capability matrix |
 | **Qoder CLI** | ✅ Verified | Live hook blocking & hints · Transcript mining · Lossless tagged mount/unmount |
-| **Antigravity (AGY)** | ✅ Verified | Native `hooks.json` strict protojson adapter · Full transcript import · Honest capability matrix |
-| **Codex CLI** | ✅ Verified | Tested with `0.180` · Live hooks and hints · Multi-file `apply_patch` · `code_mode` transcript import |
 | **Custom Python Agents** | ✅ Built-in Example | 50-line `@guard` decorator sharing the exact same engine |
 
 ---
@@ -112,7 +112,7 @@ Not every *"don't do that"* belongs in a hard block:
 We draw a hard line between **what ships and passes tests today** and **where the self-evolution engine is heading next**:
 
 ### ✅ `v1.2.0` — Live Now
-- Cross-client transcript mining (`Claude Code`, `Qoder`, `Antigravity`, `Codex CLI 0.180`) & `AGENTS.md` audit matrix
+- Cross-client transcript mining across **Claude Code (Anthropic)**, **ChatGPT Desktop / Codex CLI (OpenAI)**, **Google Antigravity (Gemini)**, and **Qoder CLI**, plus `AGENTS.md` audit matrix
 - `$0` chronological train/holdout backtesting (`>=2` sessions recurrence gate) & 1-sentence `scar pin`
 - Stateful engine (`sequence`, `count`, `forbid_until`, shell-redirect guard, `applies_when` cross-task isolation, plus monotonic exclusions `exclude_path_globs` / `exclude_cwd_globs` / `exclude_command_regex`)
 - **Evidence Attribution (`scar explain` & `GET /api/explain`)**: Read-only 5-check proof chain, unique prefix lookup, 409 ambiguity resolution, and redacted event timelines
@@ -133,7 +133,7 @@ We draw a hard line between **what ships and passes tests today** and **where th
 
 ## Zero-Friction Setup — Just Ask Your Agent
 
-Paste this into **Claude Code**, **Qoder CLI**, **Antigravity** or **Codex CLI**.
+Paste this into **Claude Code**, **ChatGPT Desktop / Codex CLI**, **Google Antigravity (Gemini)**, or **Qoder CLI**.
 
 > *"Install `scargate` from `github.com/Dan-0316/scargate`, run `scar doctor` and a read-only `scar audit` on my recent coding sessions, and open the local console so I can inspect what recurring issues it found—do not enable blocking enforcement until I review and approve."*
 

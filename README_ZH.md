@@ -4,10 +4,10 @@
 
 **别再往 `AGENTS.md` 里堆 200 行规矩，祈祷你的 AI 编程助手次次记得读了。**
 
-把你反复纠正 AI 的真实教训，编译成 **0 常驻后台、平时 0 Token、越线毫秒级拦下、习惯变化后自动退场** 的跨工具个人安全闸。
+把你反复纠正 AI 的真实教训，编译成 **0 常驻后台、平时 0 Token、越线毫秒级拦下、习惯变化后自动退场** 的个人安全闸——原生覆盖 AI 编程**“御三家”**（**Claude Code** · **ChatGPT 桌面端 / Codex** · **Google Antigravity (Gemini)**）及 **Qoder CLI**。
 
 [![Version](https://img.shields.io/badge/version-v1.2.0-0d6e6e?style=flat-square)](#)
-[![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_Qoder_%7C_Antigravity_%7C_Codex_CLI-0b0f14?style=flat-square)](#)
+[![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_ChatGPT_Codex_%7C_Antigravity_(Gemini)_%7C_Qoder-0b0f14?style=flat-square)](#)
 [![Zero Bloat](https://img.shields.io/badge/runtime-0_Daemon_%C2%B7_0_VectorDB_%C2%B7_0_Token-334155?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](./LICENSE)
 
@@ -93,14 +93,14 @@
 
 ---
 
-## 支持哪些 AI 编程工具？
+## 支持哪些 AI 编程工具？（原生覆盖“御三家” + Qoder）
 
 | 客户端 | v1.2 状态 | 你能直接获得的原生能力 |
 |---|---|---|
-| **Claude Code** | ✅ 完整支持 | 实时 Hook 拦截与轻提醒 · 历史会话挖掘 · 无损按标签挂载卸载 |
+| **Claude Code**（Anthropic） | ✅ 完整支持 | 实时 Hook 拦截与轻提醒 · 历史会话挖掘 · 无损按标签挂载卸载 |
+| **ChatGPT 桌面端 / Codex CLI**（OpenAI） | ✅ 完整支持 | 已实测 Codex `0.180`（与 ChatGPT 桌面端 Codex 共用 `.codex/hooks.json`）· 实时 Hook 拦截与提醒 · 多文件 `apply_patch` · `code_mode` 历史导入 |
+| **Google Antigravity**（Gemini） | ✅ 完整支持 | 原生 `hooks.json` 严格协议适配 · 历史全量解析 · 能力矩阵诚实声明 |
 | **Qoder CLI** | ✅ 完整支持 | 实时 Hook 拦截与轻提醒 · 历史会话挖掘 · 无损按标签挂载卸载 |
-| **Antigravity (AGY)** | ✅ 完整支持 | 原生 `hooks.json` 严格协议适配 · 历史全量解析 · 能力矩阵诚实声明 |
-| **Codex CLI** | ✅ 完整支持 | 已实测 `0.180` · 实时 Hook 拦截与提醒 · 多文件 `apply_patch` · `code_mode` 历史导入 |
 | **自定义 Python Agent** | ✅ 内置示例 | 50 行 `@guard` 装饰器直接复用同一套门禁引擎 |
 
 ---
@@ -110,7 +110,7 @@
 我们把 **今天已经测通可用的能力** 和 **下一阶段的自进化路线** 划分得清清楚楚，不画空饼、不混淆现状：
 
 ### ✅ `v1.2.0` · 已上线（Live Now）
-- 跨端历史会话挖掘（Claude Code / Qoder / Antigravity / Codex CLI `0.180`）与 `AGENTS.md` 关联体检
+- 跨端历史会话挖掘（覆盖御三家 **Claude Code / ChatGPT 桌面端 Codex / Google Antigravity (Gemini)** 及 **Qoder CLI**）与 `AGENTS.md` 关联体检
 - 0 元时间切分历史回测（`≥2` 会话复发门槛）与一句话立规矩（`scar pin`）
 - 带状态门禁引擎（顺序闸、死循环熔断、暂停锁定、命令行重定向双防、`applies_when` 场景隔离，以及单调排除原语 `exclude_path_globs` / `exclude_cwd_globs` / `exclude_command_regex`）
 - **证据链回溯（`scar explain` & `GET /api/explain`）**：只读 5 步核验依据、事件前缀秒查、409 多候选消歧与脱敏事件时间轴
@@ -131,7 +131,7 @@
 
 ## 别背任何命令——把安装交给你的 AI 助手
 
-可以把下面这句话发给 **Claude Code / Qoder CLI / Antigravity / Codex CLI**。
+可以把下面这句话发给 **Claude Code / ChatGPT 桌面端（Codex）/ Google Antigravity（Gemini）/ Qoder CLI**。
 
 > **“帮我从 `github.com/Dan-0316/scargate` 安装 `scargate`，先跑一遍 `scar doctor` 自检和只读的 `scar audit` 看看我历史里反复踩过哪些坑，再打开本地控制台给我看一眼；在我亲自确认前，不要开启硬拦截。”**
 

@@ -155,7 +155,12 @@
   }
 
   function clientDisplayName(c) {
-    const map = { codex: 'Codex', claude: 'Claude Code', qoder: 'Qoder', antigravity: 'Antigravity' };
+    const map = {
+      codex: 'ChatGPT / Codex',
+      claude: 'Claude Code',
+      qoder: 'Qoder CLI',
+      antigravity: 'Antigravity (Gemini)',
+    };
     return map[c] || String(c || '');
   }
 
@@ -401,10 +406,10 @@
     (clients || []).forEach(function (c) { byName[c.client] = c; });
 
     const slots = [
-      { id: 'codex', label: 'Codex', bx: 14, by: 16, tx: 106, ty: 37, ex: 132, ey: 37, hx: 150, hy: 82 },
-      { id: 'claude', label: 'Claude', bx: 254, by: 16, tx: 254, ty: 37, ex: 228, ey: 37, hx: 210, hy: 82 },
-      { id: 'qoder', label: 'Qoder', bx: 14, by: 140, tx: 106, ty: 161, ex: 132, ey: 161, hx: 150, hy: 116 },
-      { id: 'antigravity', label: 'AGY', bx: 254, by: 140, tx: 254, ty: 161, ex: 228, ey: 161, hx: 210, hy: 116 },
+      { id: 'codex', label: 'Codex', sub: 'ChatGPT', bx: 8, by: 14, tx: 110, ty: 37, ex: 134, ey: 37, hx: 150, hy: 82 },
+      { id: 'claude', label: 'Claude', sub: 'Anthropic', bx: 250, by: 14, tx: 250, ty: 37, ex: 226, ey: 37, hx: 210, hy: 82 },
+      { id: 'qoder', label: 'Qoder', sub: 'CLI', bx: 8, by: 138, tx: 110, ty: 161, ex: 134, ey: 161, hx: 150, hy: 116 },
+      { id: 'antigravity', label: 'Antigravity', sub: 'Gemini', bx: 250, by: 138, tx: 250, ty: 161, ex: 226, ey: 161, hx: 210, hy: 116 },
     ];
 
     const nodes = [
@@ -436,7 +441,7 @@
       }));
 
       nodes.push(svgEl('rect', {
-        x: sl.bx, y: sl.by, width: 92, height: 42, rx: 10,
+        x: sl.bx, y: sl.by, width: 102, height: 46, rx: 10,
         fill: 'var(--surface)',
         stroke: mounted ? 'var(--brand-blade)' : 'var(--border-control)',
         'stroke-width': mounted ? 1.5 : 1,
@@ -444,17 +449,25 @@
         opacity: installed ? '1' : '0.52',
       }));
       nodes.push(svgEl('circle', {
-        cx: sl.bx + 15, cy: sl.by + 21, r: 3.5,
+        cx: sl.bx + 13, cy: sl.by + 23, r: 3.3,
         fill: mounted ? 'var(--brand-blade)' : 'var(--ink-3)',
         opacity: mounted ? '1' : '0.35',
       }));
       nodes.push(svgEl('text', {
-        x: sl.bx + 26, y: sl.by + 25.5,
+        x: sl.bx + 23, y: sl.by + 21.5,
         fill: 'var(--ink-1)',
         opacity: installed ? '1' : '0.55',
-        'font-size': 13,
+        'font-size': 12,
         'font-weight': 600,
         text: sl.label,
+      }));
+      nodes.push(svgEl('text', {
+        x: sl.bx + 23, y: sl.by + 35.5,
+        fill: 'var(--ink-3)',
+        opacity: installed ? '0.88' : '0.48',
+        'font-size': 9.8,
+        'font-weight': 500,
+        text: sl.sub,
       }));
     });
 

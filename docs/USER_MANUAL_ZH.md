@@ -9,12 +9,12 @@
 
 | 客户端 | 支持状态 | 已验证能力 |
 |---|---|---|
-| Claude Code | ✅ 完整支持 | 实时拦截、轻提醒、历史导入 |
-| Qoder CLI | ✅ 完整支持 | 实时拦截、轻提醒、历史导入 |
-| Antigravity (AGY) | ✅ 完整支持 | 原生 Hook、会话提醒、历史导入。工具结束后缺失的标准输出按未知处理 |
-| Codex CLI | ✅ 完整支持 | 已实测 `0.180`，支持实时 Hook、多文件补丁及 `code_mode` 历史导入 |
+| **Claude Code**（Anthropic） | ✅ 完整支持 | 实时拦截、轻提醒、历史导入 |
+| **ChatGPT 桌面端 / Codex CLI**（OpenAI） | ✅ 完整支持 | 已实测 Codex `0.180`（与 ChatGPT 桌面端 Codex 共用 `.codex/hooks.json`），支持实时 Hook、多文件补丁及 `code_mode` 历史导入 |
+| **Google Antigravity**（Gemini） | ✅ 完整支持 | 原生 Hook、会话提醒、历史导入。工具结束后缺失的标准输出按未知处理 |
+| **Qoder CLI** | ✅ 完整支持 | 实时拦截、轻提醒、历史导入 |
 
-接入客户端与调用它翻译规则是两项独立功能。用 Codex CLI 或 AGY 翻译时，尚未验证工具调用已完全禁用。请先检查权限和输入内容。
+接入客户端与调用它翻译规则是两项独立功能。用 Codex CLI 或 Google Antigravity (Gemini) 翻译时，尚未验证工具调用已完全禁用。请先检查权限和输入内容。
 
 ---
 
@@ -37,7 +37,7 @@
 **解决什么痛点**：你隐约觉得“AI 老在某几件事上犯傻”，但说不清具体踩了多少次；或者仓库里躺着一大篇规范文档，根本不知道哪些真起作用了。
 
 **你能看到什么**：
-- 只读扫描你本机现有的 **Claude Code / Qoder / Antigravity / Codex** 对话记录（绝不改动原文件）；
+- 只读扫描你本机现有的 **Claude Code（Anthropic）/ ChatGPT 桌面端 Codex（OpenAI）/ Google Antigravity（Gemini）/ Qoder CLI** 对话记录（绝不改动原文件）；
 - 自动揪出三类高价值信号：**你反复出言纠正的瞬间**、**你亲手拒绝执行的操作**、**AI 连续报错 ≥3 次的死循环**；
 - 给你的 `AGENTS.md` 出一张 **红黄绿体检矩阵**：
   - **绿灯**：已经编译成可执行硬门禁，有真闸门兜底；
@@ -155,5 +155,5 @@ v1.2 已经把“读历史 → 0 元回测 → 毫秒拦截 → 证据链核验 
 `scar trust .` 只批准当前项目 `.scargate/gates/` 下的规则。它与 Codex 对项目目录及 Hook 定义的信任相互独立。
 
 **Q4：我想试一下，怎么装最省事？**
-可以把下面这句话发给 **Claude Code / Qoder CLI / Antigravity / Codex CLI**。
+可以把下面这句话发给 **Claude Code / ChatGPT 桌面端（Codex）/ Google Antigravity（Gemini）/ Qoder CLI**。
 > **“帮我从 `github.com/Dan-0316/scargate` 安装 `scargate`，先跑一遍 `scar doctor` 自检和只读的 `scar audit` 看看我历史里反复踩过哪些坑，再打开本地控制台给我看一眼；在我亲自确认前，不要开启硬拦截。”**
