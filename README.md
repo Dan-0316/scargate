@@ -1,153 +1,72 @@
-<div align="center">
+# Scargate
 
-# `scargate` — Turn Every AI Coding Correction into an Executable Gate
+**Turn repeated corrections into local checks for AI coding agents.**
 
-**Stop pasting 200 lines into `AGENTS.md` and hoping your coding agent remembers to read them.**
+[简体中文](README_ZH.md) · [User guide (ZH)](docs/USER_MANUAL_ZH.md) · [Evaluation](eval/README.md) · [Roadmap (ZH)](docs/ROADMAP_ZH.md) · [MIT](LICENSE)
 
-`scargate` turns repeated corrections into local rules across the **Big Three** coding ecosystems — **Claude Code (Anthropic)**, **ChatGPT Desktop / Codex CLI (OpenAI)**, and **Google Antigravity (Gemini)** — plus **DeepSeek Harness (DSH)**, **Qoder CLI**, and **Cursor**. Replay your history at `$0`, review candidates and retire noisy rules as your workflow changes.
+> “Leave `.env` alone. Put sample settings in `.env.example`.”
 
-[![Version](https://img.shields.io/badge/version-v1.2.1-0d6e6e?style=flat-square)](#)
-[![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_Codex_%7C_Antigravity_%7C_DeepSeek_Harness_(DSH)_%7C_Qoder_%7C_Cursor-0b0f14?style=flat-square)](#)
-[![Zero Bloat](https://img.shields.io/badge/runtime-0_Daemon_%C2%B7_0_VectorDB_%C2%B7_0_Token-334155?style=flat-square)](#)
-[![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](./LICENSE)
+A gate matching `.env*` would catch the mistake **and block the fix**. Scargate v1.3.0 replays examples of both operations before you enable a gate. You can inspect what it would block, run it in shadow mode, then review what happened after a real intervention.
 
-[**简体中文介绍 (README_ZH.md)**](./README_ZH.md) · [**📖 Illustrated User Manual v1.2.1 (ZH)**](./docs/USER_MANUAL_ZH.md) · [**📕 6-Page PDF Brochure v1.2.1 (ZH)**](./docs/scargate_v1.2_brochure_zh.pdf)
+## Start with a local audit
 
-<br/>
+From this checkout, use Python 3.10 or later. The hook runtime uses the standard library. Optional extras include `.[yaml]` for YAML rules and `.[dsh]` for compressed DSH transcripts.
 
-<img src="./docs/assets/hero_banner.svg" alt="scargate — Precision Hook Gate Architecture for AI Coding Agents" width="100%" />
+```sh
+python -m pip install .
+scar --version
+scar doctor
+scar audit --clients codex
+scar ui --clients codex
+```
 
-</div>
+These commands do not mount hooks or require a model. `doctor` runs synthetic adapter checks. `audit` reads local history. `ui` starts a loopback console until you stop the server with Ctrl+C. With no transcripts, there may be no evidence to replay.
 
----
+## Try one gate
 
-## Why Prose Guardrails Fail
+1. Put [protect-env.json](examples/protect-env.json) in `.scargate/gates/` inside a project. It starts in shadow mode. Personal gates live in `~/.scargate/gates/`.
+2. Inspect **all** project rules, then run `scar trust .` at the project root. Review and renew trust whenever those rules change.
+3. Run `scar backtest --project . --clients codex --json`. Inspect the examples, control counts and unknown sessions.
+4. Run `scar init --client codex --shadow` to install the client hook. This writes client configuration. Observe actual hits before enabling enforcement.
 
-Every heavy user of AI coding agents hits the same wall:
+Use `scar review --project .` to review project candidates and shadow gates. Both the gate and the client must be enabled for blocking. After re-approving any changed project rules, use `scar init --client codex --enforce` when ready. Return to observation with `--shadow` or remove this hook with `scar uninstall --client codex`. For a project-local hook, use the same `--project .` on installation and removal.
 
-- *"I told you last week never to run deploy before `pytest` passes—why did it happen again in this repo?"*
-- *"I explicitly wrote 'do not edit `.env`'—and you still slipped through via a shell redirect."*
-- *"You retried the exact same failing build 4 times in a row without checking the docs."*
-- *"My `AGENTS.md` is now 200 lines long, burns thousands of tokens on every turn, and still gets ignored the moment a session gets hectic."*
+### Optional rule generation
 
-**Rules written in Markdown are polite suggestions on a wall. `scargate` compiles your recurring scars into deterministic, zero-token gates right on the execution path.**
+`scar pin "Keep .env unchanged. Edit .env.example instead." --provider claude` translates a specific instruction. `scar mine --clients codex --provider claude` extracts candidate rules from corrections. By default the earlier 70% of sessions supply examples and the rest are held out. `--clients` selects history sources and `--provider` selects the translator.
 
----
+These commands can incur model charges. For an OpenAI-compatible provider, use `--provider byok` with `SCARGATE_BASE_URL`, `SCARGATE_MODEL` and `SCARGATE_API_KEY`. Check the provider, outgoing content and local CLI permissions before use.
 
-## The Self-Evolution Closed Loop (`v1.2` Live Today → `v2.0` Vision)
+## What's new in v1.3
 
-`scargate` is not a static regex pack you hand-maintain until it turns into noise. Today in **v1.2**, it runs a complete **6-step closed-loop lifecycle** that mines, backtests, enforces, explains, monotonically narrows, and auto-retires guardrails—under three strict safety principles (**backtest before locking**, **declarative config only—never self-mutating source code**, and **shadow-first lossless rollback**):
-
-<img src="./docs/assets/evolution_flywheel.svg" alt="scargate Self-Evolution Closed Loop and Evolution Roadmap" width="100%" />
-
-1. **Mine corrections.** `scar mine` groups sessions by client and session ID, sorts by UTC start time and reserves the most recent sessions for evaluation. Only the earlier sessions supply candidate examples and evidence.
-2. **Check recurrence.** `scar pin` and `scar review` show training and holdout hits separately. Ordinary mined rules need two distinct sessions, and hard actions need a holdout hit. Review asks for a second confirmation before overriding a poor verdict.
-3. **Run local hooks.** Start each client in shadow mode. Enforcement uses the same event matcher as replay and makes no model calls.
-4. **Verify & Explain recovery (`scar explain`).** A block counts only when the agent recovers before a clean Stop in the same turn, without a bypass or a false-positive label. Each gate can claim a recovery event once, and `scar explain <event_id>` replays the exact 5-check proof chain read-only.
-5. **Monotonically narrow noisy gates (`scar refine`).** When you mark confirmed false positives, `scar refine <gate_id>` synthesizes `$0` deterministic narrowing patches (`exclude_path_globs`, `path_globs`, `exclude_cwd_globs` / `workspace_types`, `program` / `exclude_command_regex`) that prove `new_hits_outside_original == 0`, backs up the exact source file into `gate_history/`, logs to `refinements.jsonl`, and supports instant `--rollback`.
-6. **Retire stale rules.** `scar review` and `scar reconcile` apply demotions using recent outcomes in ledger order. Global rules have first claim on the 15 active slots.
-
----
-
-## Stateful & Context-Aware (Not Dumb Keyword Matching)
-
-<img src="./docs/assets/stateful_and_context.svg" alt="Stateful Gate Mechanics and Cross-Workspace Context Isolation" width="100%" />
-
-- **Sequence Gates**: Enforce prerequisites (*edit `.py` → pass `pytest` → allow deploy*), while letting docs-only edits pass silently.
-- **Loop Breakers**: Stop consecutive identical failing commands (`>=3x`) before they burn your time and tokens; automatically resets on recovery.
-- **Dual Sensitive-File Shield**: Catches both direct editor writes (`Edit`/`Write`) *and* common shell workarounds (`>> .env`, `tee`, `sed -i`, `cp`, `mv`, `Out-File`) before execution, backed by an allowlisted end-of-turn probe.
-- **Pause locks (`forbid_until`)** release on the configured signal. By default a new user message that does not renew the hold also releases it, and each activation allows at most two blocks by that rule.
-- **Cross-Task Isolation (`applies_when`)**: The exact same global rule bank stays active in your Python backend repo and goes **100% silent** when you open a LaTeX paper or Markdown notes folder.
-
----
-
-## Three-Track Triage: Red Lines vs. Habits vs. Taste
-
-Not every *"don't do that"* belongs in a hard block:
-
-| Feedback Type | Concrete Example | How `scargate` Handles It |
+| Failure | Behavior | Regression |
 |---|---|---|
-| **Track A · Hard Red Line** | No direct `.env` edits, require `pytest` before deploy, break `>=3x` failure loops | Compiled into stateful `deny` / `ask` gates after `$0` historical backtesting |
-| **Track B · Engineering Habit** | *"Use `uv` instead of bare `pip` in this repo"* | Compiled into a zero-token `hint`: invisible normally, injects 1 quiet line only at the trigger moment (max 1x/session) |
-| **Track C · Soft Preference & Exceptions** | *"Explain more simply"* or *"skip tests just this once"* | Style tastes go into an honest **Soft Preferences** card (not enforced); one-off rush exceptions are filtered out so they never harden into permanent rules |
+| A gate also blocks the suggested fix | Replay checks `must_allow` inputs and reports `reject_counterexample` with example events | [Controls](tests/test_v13_counterexamples.py) |
+| An A100 check is followed by a T4 result | `require_latest` checks the latest matching result in the same workspace. T4 or a failed recheck invalidates the earlier success | [Freshness](tests/test_v13_latest.py) |
+| A gate changes after an intervention | New decisions include a snapshot of the executable fields. `scar explain` identifies its source and digest. Legacy rows are explicitly recomputed with the current rule | [Snapshots](tests/test_v13_gate_snapshots.py) |
 
----
+**Upgrading from 1.2** — Reinstall the package and repeat `scar init` with each mounted client's original project, profile and configuration options to refresh the runtime copy. Omitting the mode preserves a previously configured client mode. Existing `require_prior` rules still accept any qualifying prior check. To require the latest result, change the sequence mode and recompile as shown in the [GPU example](examples/latest-gpu.json). The example accepts only A100/H100. The evaluation fixture checks for a non-T4 result. Both rely on reported tool events.
 
-## Zero-Daemon Desktop Console (`scar ui`) & 3-Layer Drift Protection (`scar doctor`)
+## Reading the evidence
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/console_home_dark.png" />
-  <img src="./docs/assets/console_home_light.png" alt="Scargate v1.2 Desktop Software Console — Gate-Split Flow, Client Bus, Backtest Bars, and Enforce Budget Blades" width="100%" />
-</picture>
+- **Hit** means the rule would intervene. `must_allow` is a replay assertion only. It never grants an execution exception. Simple `match` gates can also use a concrete `resolved_by` input as a control. Compound commands, multi-target calls and output-dependent recoveries cannot establish such a single safe input.
+- **Control conflict** prevents direct enforcement. Fix the rule or save it in shadow mode and explicitly override the warning in `scar review`. A mined blocking file wildcard without holdout controls gets `insufficient_controls`. An `admit` verdict only covers the checks performed. Unlabelled behavior still needs review.
+- **Verified Save** counts one evidenced recovery within a turn. The overall task can still fail. Inspect `scar explain <event_id>`, mark mistakes with `scar feedback <gate_id> <event_id> false_positive`, then preview `scar refine <gate_id>`. Add `--apply` to apply a proposal or `--rollback` to restore the previous file.
+- **Compliant completion** requires a separate task checker. The [evaluation protocol](eval/README.md) separates violations, incomplete work, invalid attempts and recoveries. It pairs comparable trials by client, version, model, task and repeat. The 20 synthetic tasks use preset rules. They do not establish mining accuracy or superiority over prose instructions.
 
-<br/><br/>
+## Scope and limits
 
-<img src="./docs/assets/console_and_doctor.svg" alt="Zero-Daemon On-Demand Console and Three-Layer Version-Drift Protection" width="100%" />
+Adapters cover Claude Code, Codex, Antigravity, DeepSeek Harness, Qoder CLI and Cursor. There is also a [custom Python agent example](examples/python_agent_guard.py). Tool phases, available output and hint delivery vary by client. Test actual client behavior before relying on a rule.
 
-- **Desktop-Grade Local Console, 0 Background Processes, 0 Node Build**: No daemon runs while you code. Launch `scar ui` on demand (`127.0.0.1` ephemeral port, one-time launch token exchanged into an `HttpOnly; SameSite=Strict` cookie, strict CSP Nonce for both scripts and styles, zero `innerHTML`, zero external requests) or export a single-file offline HTML report (`scar report`):
-  - **Visual Home Showcase**: Data-driven mineral-blue Gate-Split flow diagram, dynamic pure-SVG client wheel (auto-detects installed tools; illuminates connections only when approved for enforcement), 45°-chamfered train/holdout backtest bars, and 15 machined enforce-budget blades.
-  - **Fast Software Workflows**: Collapsible left sidebar with nested sub-menus, global `Ctrl+K` command & event lookup palette, 540px slide-over **Evidence Timeline Drawer** (mark false positive → jump straight to `Refine`), single-candidate **Refine Code Review** with copyable rollback command, and a centered **Rule Composer** (`立规矩`) with stale-preview guard.
-- **BYOK or Local CLI Only**: Daily enforcement, backtesting, evidence explanation, monotonic refinement, and health checks cost **$0 and 0 tokens**. Offline mining/pinning plugs into your own OpenAI-compatible API (DeepSeek / Qwen / Ollama / etc.) or reuses your already-logged-in local CLI.
-- **Built for Fast-Moving AI Harnesses (`scar doctor`)**:
-  1. **Fail-Open Airbag (0 LLM in hot path)**: If a client update renames hook payload fields, `scargate` fails open so your editor never freezes, while silently logging only redacted key-name shapes to `drift.jsonl`.
-  2. **`$0` Synthetic Deny Self-Test & Capability Matrix**: Feeds synthetic violations through all supported adapters to prove live blocking works, and honestly declares per-client capability boundaries (no silent degradation).
-  3. **Offline LLM Declarative JSON Repair**: Generates a schema-validated JSON field-mapping override, verifies it against captured drift payloads, and applies it only after your confirmation—never editing program source code.
+Matching, replay and local accounting make no model calls. Hints, retries and rule generation can consume tokens. Treat session logs, snapshots, ledgers and exported reports as sensitive. Redaction covers known patterns only.
 
----
+The hook can fail open on missing evidence, unsupported events or runtime errors. Use OS isolation, permission controls and independent checks at the point of execution for critical operations.
 
-## Supported Harnesses (6 Coding Ecosystems)
+## Development
 
-| Harness | v1.2.1 Status | Native Capabilities |
-|---|---|---|
-| **Claude Code** *(Anthropic)* | ✅ Verified | Live hook blocking & hints · Transcript mining · Lossless tagged mount/unmount |
-| **ChatGPT Desktop / Codex CLI** *(OpenAI)* | ✅ Verified | Tested with Codex `0.180` (shares `.codex/hooks.json` with ChatGPT Desktop Codex) · Live hooks & hints · Multi-file `apply_patch` · `code_mode` transcript import |
-| **Google Antigravity** *(Gemini)* | ✅ Verified | Native `hooks.json` strict protojson adapter · Full transcript import · Honest capability matrix |
-| **DeepSeek Harness (DSH)** | ✅ Verified | Native Cordis ESM plugin (`desktop` / `headless` / `home` profiles, fail-open `!!js` mount) · Live E2E verified (`DS-V4.1Flash-1214`) · `pwsh` background/timeout guard · PTC nested sub-calls & v4 `.jsonl.zstd` import |
-| **Qoder CLI** | ✅ Verified | Live hook blocking & hints · Transcript mining · Lossless tagged mount/unmount |
-| **Cursor** *(IDE / Agent CLI)* | ✅ Supported | Native `~/.cursor/hooks.json` v1 flat adapter · Exit-0 JSON wire protocol · JSON-stringified `tool_output` & background Shell guard · `agent-transcripts` importer with honest `observed_capabilities` |
-| **Custom Python Agents** | ✅ Built-in Example | 50-line `@guard` decorator sharing the exact same engine |
+```sh
+python -m pip install -e ".[dev]"
+python -m pytest -q
+```
 
----
-
-## Roadmap & Coming Soon
-
-We draw a hard line between **what ships and passes tests today** and **where the self-evolution engine is heading next**:
-
-### ✅ `v1.2.1` — Live Now
-- Cross-client transcript mining across **Claude Code (Anthropic)**, **ChatGPT Desktop / Codex CLI (OpenAI)**, **Google Antigravity (Gemini)**, **DeepSeek Harness (DSH)**, **Qoder CLI**, and **Cursor**, plus `AGENTS.md` audit matrix
-- `$0` chronological train/holdout backtesting (`>=2` sessions recurrence gate) & 1-sentence `scar pin`
-- Stateful engine (`sequence`, `count`, `forbid_until`, shell-redirect guard, `applies_when` cross-task isolation, plus monotonic exclusions `exclude_path_globs` / `exclude_cwd_globs` / `exclude_command_regex`)
-- **Evidence Attribution (`scar explain` & `GET /api/explain`)**: Read-only 5-check proof chain, unique prefix lookup, 409 ambiguity resolution, and redacted event timelines
-- **Deterministic Monotonic Narrowing (`scar refine`)**: `$0` false-positive narrowing across 4 safe strategies (`new_hits_outside_original == 0`), exact `gate_history/` backups, `refinements.jsonl` audit log, and instant `--rollback`
-- **Desktop Software Console (`scar ui`) & Static HTML Report (`report.py`)**: Zero-daemon, zero-Node, strict CSP Nonce + cookie-only auth, bespoke `Scargate` vector emblem/wordmark, visual home showcase, `Ctrl+K` palette, and slide-over evidence drawer
-- Three-track triage + strict 5-condition `Verified Saves` + sliding-window auto-retirement + 3-layer `scar doctor` version-drift protection
-
-### 🔜 `v1.3 – v1.5` — Coming Soon
-- **Recovery Skill Synthesis**: Distill recurring *"blocked → how the agent fixed it"* recovery patterns into compact, on-demand micro-playbooks injected alongside a block so agents self-correct on the first retry.
-- **Cross-Client Configuration Sync**: Preview rule changes and differences in client capabilities before applying an update across all supported clients.
-
-### 🔮 `v2.0` — Exploring
-- **Signed Gate Packs Registry**: One-click install of content-hash-verified `.scargate` packs tailored to Python backends, ML/GPU hygiene, security baselines, or regulated workflows.
-- **Branch-Adaptive Strictness**: Strict `deny` protection on `main` / release branches, automatically relaxing to lightweight `hint` on exploratory scratch branches.
-- **Reproducible Multi-Model Benchmark Arena**: Standardized multi-persona replay suite to measure real-world guardrail lift and token savings across frontier and open-weight coding models.
-
----
-
-## Zero-Friction Setup — Just Ask Your Agent
-
-Paste this into **Claude Code**, **ChatGPT Desktop / Codex CLI**, **Google Antigravity (Gemini)**, **DeepSeek Harness (DSH)**, **Qoder CLI**, or **Cursor**.
-
-> *"Install `scargate` from `github.com/Dan-0316/scargate`, run `scar doctor` and a read-only `scar audit` on my recent coding sessions, and open the local console so I can inspect what recurring issues it found—do not enable blocking enforcement until I review and approve."*
-
----
-
-## Honest Scope & Security Boundaries
-
-- **Personal alignment guardrail, not an OS container**: `scargate` stops recurring agent habits and common shell redirection slips; run untrusted or adversarial code inside Docker, a VM, or OS-level sandboxes.
-- **Local-first & zero silent overrides**: API keys, emails, and home paths are redacted before any offline LLM call; repo-level `.scargate/` rules stay untrusted until you explicitly approve their content hash, and project rules can never weaken your global baseline.
-
----
-
-<div align="center">
-<sub>MIT License · 吃一堑，长一闸 · Built for developers who are tired of repeating the same corrections to AI.</sub>
-</div>
+The test suite uses temporary workspaces, synthetic events and simulated clients. Live experiments run real commands and can incur charges. Read the [evaluation guide](eval/README.md) first.

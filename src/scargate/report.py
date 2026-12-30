@@ -78,6 +78,8 @@ def render_audit_terminal(
             f"  {g.get('gate_id', ''):<32} {ca:<15} {g.get('train_hits', 0):>6} "
             f"{g.get('holdout_hits', 0):>8}  {g.get('verdict', '')}"
         )
+        for sample in g.get("counterexamples", [])[:3]:
+            lines.append(f"    [must allow] {sample['client']} {sample['event_id']} | {sample['preview']}")
 
     if agents_md_rows:
         lines.append("")
@@ -227,7 +229,7 @@ def render_static_html(
         ev_html.append(
             f'<details class="rp-fold"><summary>'
             f'<span><strong>{esc(rec.get("gate_id"))}</strong> · <code>{esc(str(rec.get("event_id"))[:16])}</code></span>'
-            f'<span class="text-ok">已合规完成</span></summary>'
+            f'<span class="text-ok">局部恢复已核验</span></summary>'
             f'<ul class="rp-steps">{"".join(steps)}</ul></details>'
         )
     if not ev_html:
@@ -246,7 +248,7 @@ def render_static_html(
         gate_rows.append(
             f"<tr>"
             f"<td><strong>{esc(g.get('title') or g['gate_id'])}</strong><div class='mono text-muted'>{esc(g['gate_id'])}</div></td>"
-            f"<td>{esc(g.get('state'))} / {esc(g.get('action'))}</td>"
+            f"<td>{esc(g.get('state'))} / {esc(g.get('action'))}<div class='mono'>{esc(bt.get('verdict', ''))}</div></td>"
             f"<td>{_bar_svg(tr, ho, max_bt)}</td>"
             f"<td class='num'>{tr} / <strong class='text-ok'>{ho}</strong></td>"
             f"<td class='num'>{g.get('blocked', 0)} / <strong class='text-ok'>{g.get('verified_saves', 0)}</strong> / <span class='text-danger'>{g.get('false_positives', 0)}</span></td>"
@@ -331,7 +333,7 @@ def render_static_html(
 
   <section class="rp-hero">
     <div>
-      <div class="rp-hero-k">Verified Saves · 拦截后合规完成</div>
+      <div class="rp-hero-k">Verified Saves · 拦截后局部恢复，不代表整个任务完成</div>
       <div class="rp-hero-num num">{saves}</div>
       <div class="rp-hero-sub">严格五步核验 · 离线单文件报告</div>
     </div>

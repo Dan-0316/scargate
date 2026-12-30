@@ -11,7 +11,14 @@ from typing import Any
 
 from scargate import __version__
 from scargate.adapters import detect_clients, mount_hooks, unmount_hooks
-from scargate.backtest import backtest_gates_temporal, backtest_split, temporal_split_sessions
+from scargate.backtest import (
+    CONTROL_WARNINGS,
+    backtest_gates_temporal,
+    backtest_split,
+    needs_file_control,
+    replay_controls,
+    temporal_split_sessions,
+)
 from scargate.doctor import render_doctor_terminal, repair_drift_with_llm, run_doctor
 from scargate.dsl import (
     MAX_ACTIVE_ENFORCE_BUDGET,
@@ -60,6 +67,13 @@ def _load_all_gates(state_dir: Path, project_dir: Path | None = None) -> list[di
 def _print_warnings(warnings: list[str]) -> None:
     for warning in warnings:
         print(f"  [warn] {warning}", file=sys.stderr)
+
+
+def _print_counterexamples(result: dict) -> None:
+    if result["verdict"] == "insufficient_controls":
+        print("  [warn] Mined wildcard has no observed must-allow case in holdout.", file=sys.stderr)
+    for sample in result.get("counterexamples", [])[:3]:
+        print(f"  [must allow] {sample['client']} {sample['event_id']} | {sample['preview']}", file=sys.stderr)
 
 
 def _build_agents_md_matrix(agents_md: Path | None, gates: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -190,6 +204,10 @@ def cmd_pin(args: argparse.Namespace) -> int:
     )
     split = res["temporal_backtest"]["gates"][0]
     print(f"Train hits={split['train_hits']} | Holdout hits={split['holdout_hits']} | Verdict={split['verdict']}")
+    _print_counterexamples(split)
+    if args.enforce and split["verdict"] == "reject_counterexample":
+        print("Rule conflicts with an allowed action. Save in shadow mode and run scar review.", file=sys.stderr)
+        return 2
     for sample in bt["sample_hits"][:5]:
         print(f"  - [{sample['client']}:{sample['session_id']}] {sample['tool']} | {sample['preview']}")
 
@@ -273,6 +291,7 @@ def cmd_mine(args: argparse.Namespace) -> int:
                 f"  - {r['gate_id']:<30} train={r['train_hits']}({r['train_sessions']}s) "
                 f"holdout={r['holdout_hits']}({r['holdout_sessions']}s) => {r['verdict']}"
             )
+            _print_counterexamples(r)
     return 0
 
 
@@ -313,6 +332,7 @@ def cmd_review(args: argparse.Namespace) -> int:
                 f"  Backtest    : train={bt['train_hits']} ({bt['train_sessions']}s) | "
                 f"holdout={bt['holdout_hits']} ({bt['holdout_sessions']}s) | verdict={bt['verdict']}"
             )
+            _print_counterexamples(bt)
         verdict = bt["verdict"] if bt else "no_backtest"
         if verdict != "admit":
             print(f"  [WARNING] {verdict} — Enforce requires an explicit override.", file=sys.stderr)
@@ -414,6 +434,12 @@ def cmd_mode(args: argparse.Namespace) -> int:
         g = json.loads(f.read_text(encoding="utf-8-sig"))
         if g.get("id") == args.gate_id:
             set_gate_mode(g, args.new_mode)
+            if args.new_mode == "enforce" and (replay_controls(g) or needs_file_control(g)):
+                result = backtest_gates_temporal([g], load_sessions(list(SUPPORTED_CLIENTS)))["gates"][0]
+                if result["verdict"] in CONTROL_WARNINGS:
+                    _print_counterexamples(result)
+                    print(f"{result['verdict']}: check the rule or run scar review.", file=sys.stderr)
+                    return 2
             save_gate(gates_dir, g)
             _, _, warnings = compile_gates(sdir, project_dir=proj)
             _print_warnings(warnings)

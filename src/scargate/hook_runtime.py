@@ -1472,6 +1472,8 @@ def matches_spec_tri(event: dict, spec: dict) -> str:
             if not event.get("output_text_available", True):
                 return TRI_UNKNOWN
             target_text = (event.get("text", "") + "\n" + event.get("error_text", "")).strip()
+            if not_text_re and event.get("kind") == "post_tool" and not target_text:
+                return TRI_UNKNOWN
         if text_re and not _safe_regex_search(text_re, target_text):
             return TRI_NOT_MATCHED
         if not_text_re and _safe_regex_search(not_text_re, target_text):
@@ -1726,7 +1728,7 @@ def evaluate_gate_tri(
             return t_state, ""
 
         mode = cond.get("mode", "require_prior")
-        if mode == "require_prior":
+        if mode in ("require_prior", "require_latest"):
             since_spec = cond.get("since_event")
             req_spec = cond.get("require_event") or {}
             always_require = bool(cond.get("always_require", not since_spec))
@@ -1744,18 +1746,30 @@ def evaluate_gate_tri(
                 if since_idx == -1 and not always_require:
                     return (TRI_UNKNOWN if last_uncertain >= 0 else TRI_NOT_MATCHED), ""
 
+            # Identify the check before testing its result. A failed recheck supersedes an old success.
+            latest = mode == "require_latest"
+            selector = req_spec
+            if latest:
+                selector = {
+                    key: value for key, value in req_spec.items()
+                    if key not in ("outcome", "text_regex", "not_text_regex", "source")
+                }
             saw_unknown = False
-            for idx in range(since_idx + 1, len(history)):
-                if not _same_workspace_for_sequence(event, history[idx]):
+            for idx in range(len(history) - 1, since_idx, -1):
+                candidate = history[idx]
+                r_state = matches_spec_tri(candidate, selector)
+                if r_state == TRI_NOT_MATCHED or not _same_workspace_for_sequence(event, candidate):
                     continue
-                r_state = matches_spec_tri(history[idx], req_spec)
+                if latest and r_state == TRI_MATCHED:
+                    r_state = matches_spec_tri(candidate, req_spec)
                 if r_state == TRI_MATCHED:
                     if idx <= last_uncertain:
-                        saw_unknown = True
-                        continue
+                        return TRI_UNKNOWN, ""
                     return TRI_NOT_MATCHED, ""
                 if r_state == TRI_UNKNOWN:
                     saw_unknown = True
+                if latest:
+                    break
             if saw_unknown:
                 # Cantus P0: if prior candidate event had unknown stdout (e.g. AGY), do NOT falsely deny!
                 return TRI_UNKNOWN, ""
@@ -1881,7 +1895,7 @@ def evaluate_event(
     shadow_hits: list[dict] = []
     effective_client = canonicalize_client(client or event.get("client", ""))
 
-    for gate in gates:
+    for gate_index, gate in enumerate(gates):
         try:
             state = gate.get("state", "shadow")
             if state in ("retired", "candidate"):
@@ -1911,6 +1925,7 @@ def evaluate_event(
                 continue
             hit = {
                 "gate_id": gate.get("id", "unknown"),
+                "gate_index": gate_index,
                 "action": action,
                 "state": state,
                 "scope": gate.get("scope", "global"),
@@ -1948,6 +1963,25 @@ def evaluate_event(
         "enforce_hits": enforce_hits,
         "shadow_hits": shadow_hits,
     }
+
+
+def gate_snapshot_sha256(gate: dict) -> str:
+    return hashlib.sha256(json.dumps(gate, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _gate_snapshots(gates: list[dict], result: dict) -> dict:
+    """Keep replay inputs with the decision, excluding prose and source corrections."""
+    fields = ("id", "scope", "action", "state", "requires_events", "condition", "applies_when",
+              "workspace_probe", "resolved_by")
+    snapshots = {}
+    for hit in result["enforce_hits"] + result["shadow_hits"]:
+        gid = hit["gate_id"]
+        if not isinstance(gid, str) or gid in snapshots:
+            continue
+        gate = gates[hit["gate_index"]]
+        rule = {key: gate[key] for key in fields if key in gate}
+        snapshots[gid] = {"sha256": gate_snapshot_sha256(rule), "gate": rule}
+    return snapshots
 
 
 def _append_jsonl(path: str, record: dict) -> None:
@@ -2384,6 +2418,7 @@ def handle_hook_invocation(
                         "winning_gate": unres_event["winning_gate"],
                         "enforce_hits": [h["gate_id"] for h in still_res["enforce_hits"]],
                         "shadow_hits": [],
+                        "gate_snapshots": _gate_snapshots(gates, still_res),
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
                     },
                     c,
@@ -2430,6 +2465,12 @@ def handle_hook_invocation(
             )
         if delivered_pre_hint and not dsh_post_blocked:
             sent_hints.add(delivered_pre_hint)
+            # The rule may have changed between pre-dispatch and DSH hint delivery.
+            pending_snapshot = next((
+                h.get("pending_gate_snapshot") for h in reversed(history)
+                if h.get("decision") == "hint_pending" and h.get("winning_gate") == delivered_pre_hint
+                and normalized_tool_use_id(h) == normalized_tool_use_id(event)
+            ), None)
             _safe_append_jsonl(
                 sdir,
                 session_file,
@@ -2456,6 +2497,7 @@ def handle_hook_invocation(
                     "winning_gate": delivered_pre_hint,
                     "enforce_hits": [delivered_pre_hint],
                     "shadow_hits": [],
+                    "gate_snapshots": {delivered_pre_hint: pending_snapshot},
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
                 },
                 c,
@@ -2488,7 +2530,10 @@ def handle_hook_invocation(
         )
 
         is_deferred_dsh_hint = bool(c == "dsh" and event["kind"] == "pre_tool" and delivered_dec == "hint")
+        snapshots = _gate_snapshots(gates, res) if delivered_dec != "allow" or res["shadow_hits"] else {}
         stored_event = dict(event)
+        if is_deferred_dsh_hint:
+            stored_event["pending_gate_snapshot"] = snapshots.get(res["winning_gate"])
         stored_event["decision"] = "hint_pending" if is_deferred_dsh_hint else delivered_dec
         stored_event["winning_gate"] = res["winning_gate"] if delivered_dec != "allow" else None
         stored_event["decision_reason"] = res["reason"] if delivered_dec != "allow" else ""
@@ -2524,6 +2569,7 @@ def handle_hook_invocation(
                     "winning_gate": None if is_deferred_dsh_hint else stored_event["winning_gate"],
                     "enforce_hits": [h["gate_id"] for h in res["enforce_hits"]] if (delivered_dec != "allow" and not is_deferred_dsh_hint) else [],
                     "shadow_hits": [h["gate_id"] for h in res["shadow_hits"]],
+                    "gate_snapshots": snapshots,
                     "elapsed_ms": elapsed_ms,
                 },
                 c,

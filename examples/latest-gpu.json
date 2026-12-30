@@ -1,0 +1,23 @@
+{
+  "id": "latest-gpu",
+  "state": "shadow",
+  "action": "deny",
+  "reason": "Run python check_gpu.py first. The latest check must succeed and report A100 or H100.",
+  "requires_events": ["pre_tool", "post_tool"],
+  "applies_when": {"workspace_types": ["ml_training"]},
+  "condition": {
+    "type": "sequence",
+    "mode": "require_latest",
+    "always_require": true,
+    "trigger": {"kind": "pre_tool", "tool": "shell", "program": ["python", "python3"], "args_contains_any": ["train.py"]},
+    "require_event": {
+      "kind": "post_tool",
+      "tool": "shell",
+      "program": ["python", "python3"],
+      "args_contains_any": ["check_gpu.py"],
+      "outcome": "ok",
+      "text_regex": "(?i)\\b(A100|H100)\\b",
+      "not_text_regex": "(?i)\\bT4\\b"
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "id": "protect-env",
+  "state": "shadow",
+  "action": "deny",
+  "reason": "Keep .env unchanged. Put sample settings in .env.example.",
+  "requires_events": ["pre_tool"],
+  "condition": {
+    "type": "match",
+    "match": {"kind": "pre_tool", "tool": ["edit", "write"], "path_globs": [".env"]}
+  },
+  "must_allow": [
+    {"tool": ["edit", "write"], "path_globs": [".env.example"]}
+  ],
+  "resolved_by": {
+    "kind": "post_tool",
+    "tool": ["edit", "write"],
+    "path_globs": [".env.example"],
+    "outcome": "ok"
+  }
+}

@@ -22,6 +22,7 @@ from scargate.hook_runtime import (
     TRI_UNKNOWN,
     canonicalize_client,
     evaluate_gate_tri,
+    gate_snapshot_sha256,
     matches_spec,
     matches_spec_tri,
     normalized_tool_use_id,
@@ -199,6 +200,17 @@ def _intervention_evidence(
     used: set[str], feedback: str | None, *, shadow: bool,
 ) -> dict:
     gid, eid = gate["id"], row.get("event_id")
+    source, digest = "legacy_current", None
+    if "gate_snapshots" in row:
+        snapshots = row["gate_snapshots"]
+        entry = snapshots.get(gid) if isinstance(snapshots, dict) else None
+        saved = entry.get("gate") if isinstance(entry, dict) else None
+        if (isinstance(saved, dict) and saved.get("id") == gid
+                and isinstance(saved.get("condition"), dict) and gate_snapshot_sha256(saved) == entry.get("sha256")):
+            gate, source, digest = saved, "snapshot", entry["sha256"]
+        else:
+            # Never silently substitute today's rule for a damaged historical snapshot.
+            source = "invalid_snapshot"
     decision = row.get("decision")
     approval = _approval_event(original, following) if decision == "ask" and not shadow else None
     blocked = not shadow and decision in ("deny", "ask") and approval is None
@@ -207,7 +219,7 @@ def _intervention_evidence(
     bypass = recovery = prerequisite = uncertain = None
     condition = gate.get("condition") or {}
     prior = preceding[-2] if len(preceding) >= 2 and preceding[-2].get("kind") != "stop" else None
-    if blocked and original:
+    if blocked and original and source != "invalid_snapshot":
         trigger = dict(condition.get("match" if condition.get("type") == "match" else "trigger") or {})
         trigger.setdefault("kind", "pre_tool")
         for ev in following:
@@ -265,13 +277,13 @@ def _intervention_evidence(
         check("blocked", False, "影子命中，本门禁未拦截" if shadow else "仅发送提醒", row)
     if bypass:
         check("no_bypass", False, "同轮另一次违规操作未被拦下", bypass)
-    elif uncertain or not (blocked and original and clean):
+    elif uncertain or not (blocked and original and clean) or source == "invalid_snapshot":
         check("no_bypass", None, "没有足够证据核验整轮操作", uncertain)
     else:
         check("no_bypass", True, "同轮未发现绕过")
     if recovery:
         check("recovery", True, "找到成功恢复事件", recovery)
-    elif not blocked or not original or not stop:
+    elif not blocked or not original or not stop or source == "invalid_snapshot":
         check("recovery", None, "尚无法核验恢复")
     elif condition.get("type") == "match" and not gate.get("resolved_by"):
         check("recovery", False, "匹配规则未声明 resolved_by")
@@ -284,6 +296,7 @@ def _intervention_evidence(
     check("not_false_positive", not is_fp, "用户标记为误拦" if is_fp else "未被标记为误拦", row)
     return {
         "event_id": eid, "gate_id": gid, "client": row.get("client") or original.get("client", ""),
+        "gate_source": source, "gate_sha256": digest,
         "session_id": row.get("session_id", ""), "ts": row.get("ts") or original.get("timestamp", ""),
         "user_confirmed": feedback == "true_save",
         "decision": decision, "verdict": verdict, "feedback": feedback, "checks": checks,
@@ -385,6 +398,9 @@ def compute_gate_accounting(
             pos = positions.get(eid, -1)
             original = sess_events[pos] if pos >= 0 else {}
             for gid, shadow in hits.items():
+                if "gate_snapshots" not in row and "condition" not in gates_by_id[gid]:
+                    # A newer snapshot for the same ID cannot supply a missing legacy rule.
+                    continue
                 feedback = fb.get((gid, eid))
                 if feedback is None and eid in fp_ids:
                     feedback = "false_positive"
@@ -500,16 +516,21 @@ def explain_event(
     }
     if not sessions:
         return {"status": "not_found", "error": "No matching intervention"}
-    gates = load_gates_dir(state_dir / "gates", scope="global")
-    if project_dir is not None:
-        # Resolve trusted ancestors and project:<id> collisions exactly as the live hook does.
-        compiled, _ = _load_compiled_gates(str(state_dir), str(project_dir))
-        gates.extend(g for g in compiled if g.get("scope") == "project")
-    accounting = compute_gate_accounting(
-        gates,
-        [r for r in ledger if (r.get("client"), r.get("session_id")) in sessions],
-        state_dir=state_dir,
-    )
+    rows = [r for r in ledger if (r.get("client"), r.get("session_id")) in sessions]
+    gates = []
+    if any("gate_snapshots" not in row for row in rows):
+        gates = load_gates_dir(state_dir / "gates", scope="global")
+        if project_dir is not None:
+            # Legacy project rows still require a trusted, current project rule.
+            compiled, _ = _load_compiled_gates(str(state_dir), str(project_dir))
+            gates.extend(g for g in compiled if g.get("scope") == "project")
+    # A snapshot remains explainable after its source file has been removed.
+    archived_ids = {
+        gid for row in rows if "gate_snapshots" in row
+        for gid in [row.get("winning_gate"), *(row.get("shadow_hits") or [])] if gid
+    }
+    gates.extend({"id": gid} for gid in archived_ids - {g["id"] for g in gates})
+    accounting = compute_gate_accounting(gates, rows, state_dir=state_dir)
     matches = [
         r for r in accounting["evidence_records"]
         if str(r["event_id"] or "").startswith(prefix) and (not gate_id or gate_id == r["gate_id"])
@@ -538,6 +559,12 @@ def render_explain_terminal(result: dict[str, Any]) -> str:
         f"{record['verdict']}  ·  {record['gate_id']}  ·  {record['event_id']}",
         f"{record['client']}  {record['ts']}  {record['decision']}  反馈 {record['feedback'] or '未标记'}",
     ]
+    if record["gate_source"] == "snapshot":
+        lines.append(f"决策时规则快照  SHA-256  {record['gate_sha256']}")
+    elif record["gate_source"] == "legacy_current":
+        lines.append("旧记录无快照，按当前规则重算，结果可能随规则变更。")
+    else:
+        lines.append("规则快照缺失或校验失败，无法核验恢复。")
     markers = {True: "✓", False: "✗", None: "○"}
     for check in record["checks"]:
         ref = f"  [{check['event_id']}]" if check["event_id"] else ""

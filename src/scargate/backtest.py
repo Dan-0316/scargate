@@ -12,12 +12,15 @@ from scargate.hook_runtime import (
     TRI_UNKNOWN,
     _walk_specs,
     canonicalize_client,
+    check_applies_when_tri,
     check_gate_client_compatibility,
     evaluate_gate_tri,
     matches_spec_tri,
     normalized_tool_use_id,
 )
 from scargate.redact import redact_text
+
+CONTROL_WARNINGS = {"reject_counterexample", "insufficient_controls"}
 
 
 def _utc_seconds(value: Any) -> float:
@@ -77,12 +80,48 @@ def _gate_observable_on_session(gate: dict[str, Any], sess: dict[str, Any]) -> b
             continue
         if req not in obs_set:
             return False
-    for sp in _walk_specs(gate):
+    # A missing post-tool record prevents proving recovery, not replaying the trigger.
+    for sp in _walk_specs({"condition": gate.get("condition")}):
         kind = sp.get("kind")
         kinds = {kind} if isinstance(kind, str) and kind else (set(kind) if isinstance(kind, list) else set())
         if "post_tool" in kinds and "post_tool" not in obs_set:
             return False
     return True
+
+
+def replay_controls(gate: dict) -> list[dict]:
+    """Input-only examples that should remain possible under this gate."""
+    controls = list(gate.get("must_allow") or [])
+    recovery = gate.get("resolved_by") or {}
+    # A successful retry can legitimately be blocked earlier by a stateful gate.
+    # Only project unambiguous alternatives from stateless rules onto their inputs.
+    if (
+        (gate.get("condition") or {}).get("type") == "match"
+        and recovery.get("kind", "post_tool") in ("post_tool", ["post_tool"])
+        and recovery.get("outcome", "ok") in ("ok", ["ok"])
+        and not {"text_regex", "not_text_regex", "source"}.intersection(recovery)
+        and {"program", "args_contains_all", "args_contains_any", "command_regex", "args_regex", "path_globs"}.intersection(recovery)
+    ):
+        controls.append({k: v for k, v in recovery.items() if k not in ("kind", "outcome")})
+    return controls
+
+
+def needs_file_control(gate: dict) -> bool:
+    """Recurrence alone cannot validate the breadth of a mined file pattern."""
+    if (gate.get("provenance") or {}).get("source") != "mined" or gate.get("action") not in ("deny", "ask"):
+        return False
+    match = (gate.get("condition") or {}).get("match") or {}
+    return any(char in pattern for pattern in match.get("path_globs", []) for char in "*?[")
+
+
+def _is_control(event: dict, controls: list[dict]) -> bool:
+    if event.get("kind") != "pre_tool" or not event.get("parse_ok", True):
+        return False
+    # One safe command or file cannot vouch for the rest of a compound invocation.
+    if len(event.get("command_segments") or []) > 1:
+        return False
+    paths = {p for p in [event.get("path"), *(event.get("write_targets") or [])] if p}
+    return len(paths) <= 1 and any(matches_spec_tri(event, spec) == TRI_MATCHED for spec in controls)
 
 
 def backtest_gate_on_sessions(
@@ -94,6 +133,9 @@ def backtest_gate_on_sessions(
 ) -> dict[str, Any]:
     """Single-pass replay of ONE gate at $0 LLM cost with runtime-matched block simulation."""
     samples: list[dict[str, Any]] = []
+    controls = replay_controls(gate)
+    control_count = conflicts = 0
+    counterexamples = []
     sessions = _unique_sessions(sessions)
     n_sess_hit = n_unknown = unsupported = 0
     total_hits = 0
@@ -132,10 +174,24 @@ def backtest_gate_on_sessions(
                 history.append(ev)
                 continue
             tri_state, detail = evaluate_gate_tri(gate, ev, history, run_probe=False)
+            control = (
+                bool(controls) and tri_state != TRI_UNKNOWN and _is_control(ev, controls)
+                and check_applies_when_tri(gate.get("applies_when") or {}, ev, history) == TRI_MATCHED
+            )
+            if control:
+                control_count += 1
             stored = ev
             if tri_state == TRI_UNKNOWN and matches_spec_tri(ev, trigger) != TRI_NOT_MATCHED:
                 sess_saw_unknown = True
             if tri_state == TRI_MATCHED:
+                if control:
+                    conflicts += 1
+                    if len(counterexamples) < max_samples:
+                        counterexamples.append({
+                            "client": client, "session_id": str(sess.get("session_id", ""))[:12],
+                            "event_id": ev.get("event_id", ""), "tool": ev.get("tool", ""),
+                            "preview": redact_text(ev.get("path") or ev.get("command") or "")[:160],
+                        })
                 total_hits += 1
                 hit = True
                 if hit_positions is not None:
@@ -170,7 +226,7 @@ def backtest_gate_on_sessions(
         gate_id=gate.get("id", "unknown"), total_hits=total_hits, sessions_hit=n_sess_hit,
         unknown_sessions=n_unknown, unsupported_sessions=unsupported, total_sessions=len(sessions),
         total_events=total_events, shell_events=shell_events, unparsed_shell_events=unparsed_shell_events,
-        sample_hits=samples,
+        sample_hits=samples, controls=control_count, conflicts=conflicts, counterexamples=counterexamples,
     )
 
 
@@ -250,6 +306,8 @@ def backtest_split(
             total_events=tr["total_events"] + ho["total_events"],
             shell_events=tr["shell_events"] + ho["shell_events"],
             unparsed_shell_events=tr["unparsed_shell_events"] + ho["unparsed_shell_events"],
+            controls=tr["controls"] + ho["controls"], conflicts=tr["conflicts"] + ho["conflicts"],
+            counterexamples=(tr["counterexamples"] + ho["counterexamples"])[:10],
         )
         action = gate.get("action", "hint")
         high_risk = bool(gate.get("high_risk", False))
@@ -259,7 +317,9 @@ def backtest_split(
             ho, max_avg_per_session=max_avg_hits_per_session, max_session_ratio=max_session_ratio
         )
 
-        if noisy:
+        if overall["conflicts"]:
+            verdict = "reject_counterexample"
+        elif noisy:
             verdict = "reject_noisy"
         elif tr_hits == 0 and ho_hits == 0:
             verdict = "insufficient_evidence" if tr["unknown_sessions"] + ho["unknown_sessions"] else "reject_zero_hit"
@@ -269,6 +329,8 @@ def backtest_split(
         elif action in ("deny", "ask") and ho_hits < 1:
             # P0-6: deny/ask rules with 0 holdout hits cannot jump straight to enforce -> shadow only
             verdict = "insufficient_holdout"
+        elif needs_file_control(gate) and not ho["controls"]:
+            verdict = "insufficient_controls"
         else:
             verdict = "admit"
 
@@ -278,6 +340,11 @@ def backtest_split(
                 "action": action,
                 "condition_type": (gate.get("condition") or {}).get("type", "match"),
                 "train_hits": tr_hits,
+                "train_controls": tr["controls"],
+                "train_conflicts": tr["conflicts"],
+                "holdout_controls": ho["controls"],
+                "holdout_conflicts": ho["conflicts"],
+                "counterexamples": overall["counterexamples"],
                 "train_sessions": tr["sessions_hit"],
                 "train_avg_per_session": tr["avg_hits_per_hit_session"],
                 "holdout_hits": ho_hits,

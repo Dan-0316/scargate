@@ -25,7 +25,7 @@ VALID_ACTIONS = {"deny", "ask", "hint"}
 VALID_STATES = {"candidate", "shadow", "enforce", "retired"}
 VALID_TRACKS = {"objective", "preference", "soft"}
 VALID_SCOPES = {"global", "project"}
-VALID_SEQUENCE_MODES = {"require_prior", "forbid_until"}
+VALID_SEQUENCE_MODES = {"require_prior", "require_latest", "forbid_until"}
 VALID_WORKSPACE_TYPES = set(WORKSPACE_PRESETS.keys())
 MAX_ACTIVE_ENFORCE_BUDGET = 15
 
@@ -167,8 +167,12 @@ def validate_gate(gate: dict[str, Any]) -> list[str]:
             mode = cond.get("mode", "require_prior")
             if not isinstance(mode, str) or mode not in VALID_SEQUENCE_MODES:
                 errors.append(f"sequence.mode must be one of {sorted(VALID_SEQUENCE_MODES)}")
-            elif mode == "require_prior" and not isinstance(cond.get("require_event"), dict):
-                errors.append("sequence(require_prior) requires 'require_event' object")
+            elif mode in ("require_prior", "require_latest"):
+                required = cond.get("require_event")
+                if not isinstance(required, dict):
+                    errors.append(f"sequence({mode}) requires 'require_event' object")
+                elif mode == "require_latest" and required.get("kind") not in ("post_tool", ["post_tool"]):
+                    errors.append("sequence(require_latest) requires require_event.kind to be 'post_tool'")
             elif mode == "forbid_until":
                 if not isinstance(cond.get("arm_event"), dict):
                     errors.append("sequence(forbid_until) requires 'arm_event' object")
@@ -194,6 +198,19 @@ def validate_gate(gate: dict[str, Any]) -> list[str]:
 
     if "resolved_by" in gate:
         _validate_spec(gate["resolved_by"], "resolved_by", errors)
+    if "must_allow" in gate:
+        controls = gate["must_allow"]
+        if not isinstance(controls, list) or not controls:
+            errors.append("must_allow must be a non-empty list of pre-tool specs")
+        else:
+            for i, spec in enumerate(controls):
+                _validate_spec(spec, f"must_allow[{i}]", errors)
+                if isinstance(spec, dict) and (
+                    spec.get("kind", "pre_tool") not in ("pre_tool", ["pre_tool"])
+                    or {"outcome", "text_regex", "not_text_regex", "source"}.intersection(spec)
+                    or not set(spec) - {"kind", "include_shell_writes"}
+                ):
+                    errors.append(f"must_allow[{i}] must describe a tool input without result fields")
     applies_when = gate.get("applies_when")
     if applies_when is not None:
         if not isinstance(applies_when, dict):

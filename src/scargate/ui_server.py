@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlparse
 
 from scargate import __version__
 from scargate.adapters import detect_clients
-from scargate.backtest import backtest_gates_temporal
+from scargate.backtest import CONTROL_WARNINGS, backtest_gates_temporal, needs_file_control, replay_controls
 from scargate.dsl import (
     MAX_ACTIVE_ENFORCE_BUDGET,
     compile_gates,
@@ -129,9 +129,9 @@ class UIContext:
                     st = ("green" if linked.get("state") == "enforce" else "yellow") if linked else "red"
                     agents_rows.append({**r, "status": st, "gate_id": linked["id"] if linked else ""})
 
-            bt_map = {g["gate_id"]: g for g in bt["gates"]}
             acc_map = {g["gate_id"]: g for g in accounting["gates"]}
-            gate_cards = [{**g, "backtest": bt_map.get(g["id"], {}), "accounting": acc_map.get(g["id"], {})} for g in gates]
+            gate_cards = [{**g, "backtest": result, "accounting": acc_map.get(g["id"], {})}
+                          for g, result in zip(gates, bt["gates"])]
 
             return {
                 "version": __version__,
@@ -174,6 +174,10 @@ class UIContext:
                     g = json.loads(f.read_text(encoding="utf-8-sig"))
                     if g.get("id") == gid:
                         set_gate_mode(g, new_mode)
+                        if new_mode == "enforce" and (replay_controls(g) or needs_file_control(g)):
+                            result = backtest_gates_temporal([g], self.get_sessions())["gates"][0]
+                            if result["verdict"] in CONTROL_WARNINGS:
+                                raise ValueError(f"{result['verdict']} · 放行检查未通过。请先修正规则或使用 scar review。")
                         save_gate(gdir, g)
                         _, _, warns = compile_gates(self.state_dir, project_dir=self.project_dir if scope == "project" else None)
                         return {"ok": True, "gate_id": gid, "state": g["state"], "action": g["action"], "warnings": warns}
@@ -243,7 +247,11 @@ class UIContext:
                 pid = str(body.get("preview_id") or "")
                 if pid not in self._preview_cache:
                     raise ValueError("Invalid or expired preview_id; run pin_preview first")
-                cached = self._preview_cache.pop(pid)
+                cached = self._preview_cache[pid]
+                if (cached.get("enforceable") and body.get("state") == "enforce"
+                        and cached["temporal_backtest"]["gates"][0]["verdict"] == "reject_counterexample"):
+                    raise ValueError("reject_counterexample · 规则会拦截应放行的操作。请先保存为观察模式。")
+                del self._preview_cache[pid]
                 if not cached.get("enforceable"):
                     archive_soft_preference(
                         self.state_dir,

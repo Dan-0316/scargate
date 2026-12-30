@@ -185,7 +185,7 @@
 
   function verdictInfo(v) {
     const map = {
-      verified_save: ['已合规完成', 'text-ok'],
+      verified_save: ['局部恢复已核验', 'text-ok'],
       false_positive: ['已标记误拦', 'text-danger'],
       bypass: ['检测到绕过', 'text-danger'],
       unresolved_stop: ['未正常收尾', 'text-danger'],
@@ -195,6 +195,20 @@
       hint_sent: ['已发送提醒', 'text-muted'],
     };
     return map[v] || [String(v || ''), 'text-muted'];
+  }
+
+  function controlNotice(bt) {
+    if (bt && bt.verdict === 'insufficient_controls') {
+      return h('div', { className: 'notice-box is-warn', text: '留出会话缺少应放行的样本。请核对通配符范围和 must_allow，再用 scar review 复核。' });
+    }
+    if (!bt || !bt.overall || !bt.overall.controls) return null;
+    const conflicts = bt.overall.conflicts;
+    const sample = (bt.counterexamples || [])[0];
+    return h('div', {
+      className: 'notice-box' + (conflicts ? ' is-danger' : ''),
+      text: '应放行样本 ' + bt.overall.controls + ' 次，冲突 ' + conflicts + ' 次。' +
+        (sample ? '例如 ' + (sample.preview || sample.event_id) + '。请先修正规则，或用 scar review 复核。' : ''),
+    });
   }
 
   function shortTs(ts) {
@@ -587,7 +601,7 @@
     if (shell) shell.classList.toggle('is-collapsed', STATE.sidebarCollapsed);
 
     const ver = document.getElementById('version-label');
-    if (ver) ver.textContent = 'v' + String(s.version || '1.2.1');
+    if (ver) ver.textContent = 'v' + String(s.version || '1.3.0');
 
     const gates = s.gates || [];
     const cntByState = { enforce: 0, shadow: 0, candidate: 0, retired: 0 };
@@ -684,7 +698,7 @@
     const blocked = Number(t.blocked || 0);
     const saves = Number(t.verified_saves || 0);
 
-    let heroLabel = '拦截后合规完成';
+    let heroLabel = '拦截后局部恢复';
     let heroVal = saves;
     let heroUnit = '次';
     let heroSub = blocked > 0 ? ((saves / blocked * 100).toFixed(1) + '% 合规恢复') : '等待拦截记录';
@@ -1022,7 +1036,7 @@
                   h('th', { text: '门禁' }),
                   h('th', { text: '状态' }),
                   h('th', { text: '作用域' }),
-                  h('th', { className: 'num', text: '合规完成' }),
+                  h('th', { className: 'num', text: '局部恢复' }),
                   h('th', { className: 'num', text: '误拦' }),
                   h('th', { className: 'num', text: '留出命中' }),
                 ])),
@@ -1038,7 +1052,7 @@
                     h('td', { text: g.scope === 'project' ? '项目' : '全局' }),
                     h('td', { className: 'num text-ok', text: String(ac.verified_saves || 0) }),
                     h('td', { className: 'num' + ((ac.false_positives || 0) > 0 ? ' text-danger' : ''), text: String(ac.false_positives || 0) }),
-                    h('td', { className: 'num', text: String(bt.holdout_hits || 0) }),
+                    h('td', { className: 'num' + (bt.verdict === 'reject_counterexample' ? ' text-danger' : ''), text: bt.verdict === 'reject_counterexample' ? '放行冲突' : String(bt.holdout_hits || 0) }),
                   ]);
                 })),
               ]),
@@ -1061,7 +1075,7 @@
       'aria-label': '修改门禁模式',
       dataset: { gateId: g.id, scope: g.scope || 'global', currentMode: curMode },
     }, [
-      h('option', { value: 'enforce', selected: curMode === 'enforce', text: g.action === 'ask' ? '启用（请求确认）' : '启用（阻止执行）' }),
+      h('option', { value: 'enforce', selected: curMode === 'enforce', disabled: ['reject_counterexample', 'insufficient_controls'].includes(bt.verdict), text: g.action === 'ask' ? '启用（请求确认）' : '启用（阻止执行）' }),
       h('option', { value: 'shadow', selected: curMode === 'shadow', text: '仅观察' }),
       h('option', { value: 'hint', selected: curMode === 'hint', text: '仅提醒' }),
       h('option', { value: 'retired', selected: curMode === 'retired', text: '退役' }),
@@ -1085,6 +1099,8 @@
     }
 
     const notices = [];
+    const control = controlNotice(bt);
+    if (control) notices.push(control);
     if (ac.demotion_reason) {
       notices.push(h('div', { className: 'notice-box is-warn', text: ac.demotion_reason }));
     }
@@ -1107,6 +1123,7 @@
     const dslJson = JSON.stringify({
       applies_when: g.applies_when || undefined,
       condition: g.condition || undefined,
+      must_allow: g.must_allow || undefined,
       resolved_by: g.resolved_by || undefined,
     }, null, 2);
 
@@ -1165,12 +1182,12 @@
         h('aside', { className: 'card-compact' }, [
           h('div', { className: 'detail-sec-label', text: '运行与回测' }),
           h('div', { className: 'compact-stats' }, [
-            ['合规完成', ac.verified_saves || 0, 'text-ok'],
+            ['局部恢复', ac.verified_saves || 0, 'text-ok'],
             ['误拦', ac.false_positives || 0, (ac.false_positives || 0) > 0 ? 'text-danger' : ''],
             ['硬拦截', ac.blocked || 0, ''],
             ['影子命中', ac.shadow_hits || 0, ''],
             ['训练命中', bt.train_hits || 0, ''],
-            ['留出命中', bt.holdout_hits || 0, 'text-ok'],
+            ['留出命中', bt.holdout_hits || 0, ''],
           ].map(function (st) {
             return h('div', null, [
               h('div', { className: 'stat-k', text: st[0] }),
@@ -1380,6 +1397,7 @@
             ]);
           })),
           totalHits === 0 ? h('div', { className: 'notice-box is-warn', text: '历史日志中零命中，建议先保存为观察模式验证。' }) : null,
+          controlNotice(split),
           h('details', { className: 'fold-details' }, [
             h('summary', { text: '命中样例 (' + samples.length + ')' }),
             samples.length
@@ -1395,7 +1413,7 @@
           h('div', { className: 'review-foot' }, [
             h('span', { className: 'text-muted', text: '翻译由所选提供方完成，回测在本地执行' }),
             h('div', { className: 'ws-actions' }, [
-              h('button', { type: 'button', className: 'btn', disabled: ps.stale, dataset: { uiCmd: 'request-pin-enforce' }, text: '直接启用' }),
+              h('button', { type: 'button', className: 'btn', disabled: ps.stale || (split && split.verdict === 'reject_counterexample'), dataset: { uiCmd: 'request-pin-enforce' }, text: '直接启用' }),
               h('button', { type: 'button', className: 'btn btn-primary', disabled: ps.stale, dataset: { uiCmd: 'pin-save', saveState: 'shadow' }, text: '保存为观察' }),
             ]),
           ]),
@@ -1717,6 +1735,9 @@
     const allPassed = passedCount === checks.length && checks.length > 0;
 
     setChildren(body, [
+      rec.gate_source === 'snapshot'
+        ? h('div', { className: 'text-muted', title: rec.gate_sha256, text: '决策时规则快照 · ' + rec.gate_sha256.slice(0, 12) })
+        : h('div', { className: 'notice-box is-warn', text: rec.gate_source === 'invalid_snapshot' ? '快照校验失败，无法核验恢复。' : '旧记录没有快照，按当前规则重算。' }),
       steps.length ? h('div', { className: 'ev-timeline' }, steps) : null,
       h('details', { className: 'fold-details', open: !allPassed }, [
         h('summary', { text: '核验依据 · ' + passedCount + '/' + checks.length + ' 项通过' }),
@@ -1860,9 +1881,9 @@
     if (!STATE.aboutOpen) return;
     const s = STATE.data || {};
     const sub = document.getElementById('about-sub');
-    if (sub) sub.textContent = 'v' + String(s.version || '1.2.1') + ' · 本地按需控制台 · 零常驻进程';
+    if (sub) sub.textContent = 'v' + String(s.version || '1.3.0') + ' · 本地按需控制台 · 零常驻进程';
     setChildren(document.getElementById('about-body'), [
-      h('p', { text: 'Scargate 将 AI 编程代理的历史纠偏编译为可离线回测、带状态、自动降级退役的本地确定性门禁。所有分析与拦截在本地 0 Token 执行。' }),
+      h('p', { text: 'Scargate 将纠错记录转为可回测的本地规则。匹配和回测不调用模型，规则生成、提醒及重试可能消耗 Token。' }),
       h('div', { className: 'shortcut-grid' }, [
         ['全局搜索 / 查事件', 'Ctrl K'],
         ['门禁详情切换', '↑ / ↓'],

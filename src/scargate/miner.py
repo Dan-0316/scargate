@@ -85,11 +85,14 @@ Schema:
 }
 Allowed condition structures:
 1) match: {"type": "match", "match": {"kind": "pre_tool", "tool": "shell|edit|write|cua|...", "program": "...", "args_contains_all": [...], "args_contains_any": [...], "command_regex": "...", "path_globs": [...], "args_regex": "..."}}
-2) sequence: {"type": "sequence", "mode": "require_prior" | "forbid_until", "trigger": {...}, "since_event": {...}, "require_event": {...}, "arm_event": {...}, "release_event": {...}}
+2) sequence: {"type": "sequence", "mode": "require_prior" | "require_latest" | "forbid_until", "trigger": {...}, "since_event": {...}, "require_event": {...}, "arm_event": {...}, "release_event": {...}}
+   Use require_latest for checks where newer results supersede older ones (GPU, tests). Set require_event.kind to "post_tool", identify the check by tool and arguments, and specify outcome "ok" plus any text_regex/not_text_regex on its result. Use require_prior if any earlier success suffices.
    NOTE: forbid_until MUST include both arm_event and release_event!
 3) count: {"type": "count", "trigger": {...}, "count_event": {...}, "reset_event": {...}, "same_signature": true, "threshold": 3}
 Rules:
 - NEVER invent arbitrary shell commands or Python code.
+- When a correction explicitly names safe alternatives, add gate.must_allow as a list of pre_tool input specs for replay. Never guess alternatives. Example: "edit .env.example instead" -> [{"tool":["edit","write"],"path_globs":[".env.example"]}]. Never include outcome or output fields here.
+- For a concrete substitute that resolves the issue, also set gate.resolved_by to its successful post_tool spec. Omit both fields if there is no alternative.
 - Include `applies_when` whenever the rule is task/domain specific (e.g. pytest -> workspace_types: ["python_project"]; GPU/T4 -> workspace_types: ["ml_training"]). Omit `applies_when` ONLY for truly universal rules.
 - If the feedback is vague/emotional ("too ugly", "wrong", "don't talk like that") or purely stylistic, set "enforceable": false.
 - If the feedback is clearly a one-off rush exception ("skip tests just this once"), set "is_temporary_exception": true and "enforceable": false.

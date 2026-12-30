@@ -1,3 +1,3 @@
-"""scargate: Turn every AI coding agent correction into a backtested, executable hook gate."""
+"""Replay, review and enforce local rules for AI coding agents."""
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
