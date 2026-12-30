@@ -73,6 +73,26 @@ CLIENT_CAPABILITIES: dict[str, set[str]] = {
         "error_text",
         "pre_inline_hint",
     },
+    "dsh": {
+        "pre_tool",
+        "post_tool",
+        "stop",
+        "user_prompt_submit",
+        "post_output_text",
+        "error_text",
+        # DSH injects tool hints onto the paired post-execute next-step context (not pre-dispatch).
+        "post_inline_hint",
+    },
+    "cursor": {
+        "pre_tool",
+        "post_tool",
+        "post_tool_failure",
+        "stop",
+        "user_prompt_submit",
+        "post_output_text",
+        "error_text",
+        "pre_inline_hint",
+    },
 }
 
 DEFAULT_COMMAND_KEYS = ("command", "cmd", "CommandLine", "command_line")
@@ -128,18 +148,114 @@ ERR_MARKERS = (
 )
 
 
-def extract_apply_patch_paths(patch_text: str) -> list[str]:
-    """Extract all target file paths from Codex `apply_patch` payloads (supports multi-file patches)."""
-    if not patch_text or "*** Begin Patch" not in patch_text:
-        return []
+def parse_apply_patch_paths(patch_text: str) -> tuple[list[str], bool]:
+    """Parse Codex/DSH `apply_patch` payloads line-by-line (strict parity with DSH `parsePatch()`).
+
+    - Splits strictly on `/\\r?\\n/` (never Python `.splitlines()` which splits U+2028/U+2029).
+    - Mirrors DSH `parse.ts`: inside an `update` op (except final line), only `rstrip()` is applied
+      so indented context lines like `' *** End Patch'` or `' *** Add File: ...'` remain context!
+    - Returns `(paths, parse_ok)` so malformed patches never silently report `parse_ok=True`.
+    """
+    if not patch_text or not isinstance(patch_text, str):
+        return [], False
+    trimmed = patch_text.strip()
+    if not trimmed:
+        return [], False
+    lines = re.split(r"\r?\n", trimmed)
+    if len(lines) >= 4 and lines[0] in ("<<EOF", "<<'EOF'", '<<"EOF"') and lines[-1].endswith("EOF"):
+        lines = lines[1:-1]
+    if len(lines) < 2 or lines[0].strip() != "*** Begin Patch" or lines[-1].strip() != "*** End Patch":
+        return [], False
+    # Exact mirror of DSH patchLines(): strip one extra trailing \r on every line except the last (\r\r\n).
+    lines = [ln[:-1] if (i < len(lines) - 1 and ln.endswith("\r")) else ln for i, ln in enumerate(lines)]
+
+    body = lines[1:]
     out: list[str] = []
     seen: set[str] = set()
-    for m in APPLY_PATCH_PATH_RE.finditer(patch_text):
-        p = normalize_path(m.group(1).strip().strip('"').strip("'"))
+    op_kind: str | None = None
+    update_has_hunk = False
+    update_has_move = False
+    update_after_eof = False
+    ended = False
+    found_any_op = False
+
+    def _add(raw_p: str) -> None:
+        p = normalize_path(raw_p.strip().strip('"').strip("'"))
         if p and p not in seen:
             seen.add(p)
             out.append(p)
-    return out
+
+    for idx, raw_ln in enumerate(body):
+        is_last = idx == len(body) - 1
+        # Exact mirror of DSH parsePatch(): trimEnd inside update (except final line), else trim
+        hdr = raw_ln.rstrip() if (op_kind == "update" and not is_last) else raw_ln.strip()
+        if ended and not is_last:
+            if raw_ln.strip():
+                return out, False
+            continue
+        if hdr == "*** End Patch":
+            ended = True
+            op_kind = None
+            continue
+        if hdr.startswith("*** Add File: "):
+            op_kind = "add"
+            update_after_eof = False
+            found_any_op = True
+            _add(hdr[len("*** Add File: ") :])
+            continue
+        if hdr.startswith("*** Delete File: "):
+            op_kind = "delete"
+            update_after_eof = False
+            found_any_op = True
+            _add(hdr[len("*** Delete File: ") :])
+            continue
+        if hdr.startswith("*** Update File: "):
+            op_kind = "update"
+            update_has_hunk = False
+            update_has_move = False
+            update_after_eof = False
+            found_any_op = True
+            _add(hdr[len("*** Update File: ") :])
+            continue
+        if op_kind == "update":
+            line_r = raw_ln.rstrip()
+            if update_after_eof:
+                if line_r == "":
+                    continue
+                if line_r == "@@" or line_r.startswith("@@ "):
+                    update_after_eof = False
+                    update_has_hunk = True
+                    continue
+                return out, False
+            if not update_has_move and line_r.startswith("*** Move to: "):
+                update_has_move = True
+                _add(line_r[len("*** Move to: ") :])
+                continue
+            if line_r == "@@" or line_r.startswith("@@ "):
+                update_has_hunk = True
+                continue
+            if line_r == "*** End of File":
+                update_has_hunk = True
+                update_after_eof = True
+                continue
+            if raw_ln == "" or raw_ln[0] in (" ", "+", "-"):
+                update_has_hunk = True
+                continue
+            return out, False
+        if op_kind == "add":
+            if raw_ln.startswith("+"):
+                continue
+            return out, False
+        if not raw_ln.strip():
+            continue
+        return out, False
+
+    return out, bool(ended and found_any_op and out)
+
+
+def extract_apply_patch_paths(patch_text: str) -> list[str]:
+    """Return extracted file paths from an `apply_patch` payload (backwards-compatible list API)."""
+    return parse_apply_patch_paths(patch_text)[0]
 
 
 def sanitize_session_id(session_id: str) -> str:
@@ -192,6 +308,10 @@ def canonicalize_client(client: str) -> str:
     c = (client or "").strip().lower()
     if c in ("agy", "antigravity"):
         return "antigravity"
+    if c in ("dsh", "deepseek", "deepseek-harness", "deepseek_harness"):
+        return "dsh"
+    if c in ("cursor", "cursor-agent", "cursor_agent"):
+        return "cursor"
     return c or "qoder"
 
 
@@ -227,19 +347,26 @@ BUILTIN_TOOL_NAMES = {
     "exec_command",
     "run_command",
     "powershell",
+    "pwsh",
     "terminal",
+    "writeshellstdin",
     "edit",
     "multiedit",
     "edit_file",
     "apply_patch",
     "replace_file_content",
     "multi_replace_file_content",
+    "strreplace",
+    "str_replace",
+    "delete",
+    "editnotebook",
     "write",
     "write_file",
     "write_to_file",
     "create_file",
     "read",
     "read_file",
+    "read_image",
     "view_file",
     "grep",
     "glob",
@@ -247,9 +374,13 @@ BUILTIN_TOOL_NAMES = {
     "grep_search",
     "find_by_name",
     "list_dir",
+    "ls",
+    "list",
     "js",
     "computer_use",
+    "computeruse",
     "cua",
+    "cua_run_code",
     "browser",
     "search",
 }
@@ -258,26 +389,37 @@ BUILTIN_TOOL_NAMES = {
 def canonicalize_tool(raw_tool: str, args_text: str = "", tool_aliases: dict | None = None) -> str:
     t = str(raw_tool or "").strip()
     low = t.lower()
-    if low in ("bash", "shell", "exec", "exec_command", "run_command", "powershell", "terminal"):
+    if low in ("bash", "shell", "exec", "exec_command", "run_command", "powershell", "pwsh", "terminal", "writeshellstdin"):
         if low == "exec":
             if any(k in args_text for k in ("cua.listWindows", "cua.getApp", "sky.launch", "pressKey(")):
                 return "cua"
             if "tools.apply_patch" in args_text or "*** Begin Patch" in args_text:
                 return "edit"
         return "shell"
-    if low in ("edit", "multiedit", "edit_file", "apply_patch", "replace_file_content", "multi_replace_file_content"):
+    if low in (
+        "edit",
+        "multiedit",
+        "edit_file",
+        "apply_patch",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "strreplace",
+        "str_replace",
+        "delete",
+        "editnotebook",
+    ):
         return "edit"
     if low in ("write", "write_file", "write_to_file", "create_file"):
         return "write"
-    if low in ("read", "read_file", "view_file"):
+    if low in ("read", "read_file", "read_image", "view_file"):
         return "read"
-    if low in ("grep", "glob", "searchworkspace", "grep_search", "find_by_name", "list_dir"):
+    if low in ("grep", "glob", "searchworkspace", "grep_search", "find_by_name", "list_dir", "ls", "list"):
         return "search"
-    if low in ("js", "computer_use", "cua"):
+    if low in ("js", "computer_use", "computeruse", "cua", "cua_run_code"):
         if "createBrowserTab" in args_text or ".goto(" in args_text or ".playwright." in args_text:
             if not any(k in args_text for k in ("listWindows", "getApp", "pressKey")):
                 return "browser"
-        if any(k in args_text for k in ("cua.", "sky.", "listWindows", "getApp", "pressKey")) or low in ("computer_use", "cua"):
+        if any(k in args_text for k in ("cua.", "sky.", "listWindows", "getApp", "pressKey")) or low in ("computer_use", "computeruse", "cua", "cua_run_code"):
             return "cua"
         return "js"
     # P0-5 security: check built-in tools FIRST; `tool_aliases` can only map unknown/new tool names!
@@ -602,9 +744,12 @@ def check_gate_client_compatibility(gate: dict, client: str) -> tuple[bool, list
     trig_kind = (trig or {}).get("kind", "pre_tool")
     trig_kinds = {trig_kind} if isinstance(trig_kind, str) and trig_kind else set(trig_kind or ["pre_tool"])
 
-    if gate.get("action") == "hint" and not trig_kinds.issubset({"user_msg"}):
-        if "pre_inline_hint" not in caps:
-            reasons.append(f"tool-level hint unsupported on '{c}' (no pre_inline_hint; only session user_msg hints supported)")
+    if gate.get("action") == "hint":
+        if "stop" in trig_kinds:
+            reasons.append("action 'hint' has no delivery path on stop events")
+        elif not trig_kinds.issubset({"user_msg"}):
+            if "pre_inline_hint" not in caps and "post_inline_hint" not in caps:
+                reasons.append(f"tool-level hint unsupported on '{c}' (no pre_inline_hint; only session user_msg hints supported)")
 
     for sp in _walk_specs(gate):
         has_text = bool(sp.get("text_regex") or sp.get("not_text_regex"))
@@ -656,28 +801,78 @@ def command_signature(event: dict) -> str:
 def extract_exit_code(text: str) -> int | None:
     if not text:
         return None
-    m = EXIT_CODE_RE.search(text)
-    if m:
+    matches = list(EXIT_CODE_RE.finditer(text))
+    if matches:
         try:
-            return int(m.group(1))
+            return int(matches[-1].group(1))
         except ValueError:
             return None
     return None
 
 
-def classify_tool_result(response: object, *, is_error: bool = False, agy: bool = False) -> dict:
+DSH_TRAILING_BG_RE = re.compile(
+    r"(?:^|\n)(?:started background job\s+\S+|\[still running after \d+ms; moved to background job [^\]]+\])\s*$",
+    re.IGNORECASE,
+)
+DSH_TRAILING_FAIL_RE = re.compile(
+    r"(?:^|\n)\[(?:timed out after \d+ms|killed by signal:[^\]]+|stopped:[^\]]+|sandbox denied[^\]]*)\]\s*$",
+    re.IGNORECASE,
+)
+DSH_TRAILING_EXIT_RE = re.compile(r"(?:^|\n)\[exit code:\s*(-?\d+)\]\s*$", re.IGNORECASE)
+
+
+CURSOR_JSON_OUTPUT_KEYS = frozenset(
+    {"exitCode", "exit_code", "shell_id", "pid", "output", "stdout", "stderr", "is_error", "error", "timed_out", "timedOut", "interrupted"}
+)
+
+
+def _normalize_cursor_tool_output(raw: object) -> object:
+    """Unpack Cursor's JSON-stringified `tool_output` (e.g. Shell `createSuccessOutput` & background handles)."""
+    obj = raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict) and (set(parsed.keys()) & CURSOR_JSON_OUTPUT_KEYS):
+                    obj = parsed
+            except json.JSONDecodeError:
+                pass
+    if isinstance(obj, dict):
+        has_exit = any(type(obj.get(k)) is int for k in ("exitCode", "exit_code"))
+        has_bg_handle = ("shell_id" in obj or "pid" in obj) and not has_exit and not obj.get("is_error")
+        if has_bg_handle:
+            out = dict(obj)
+            out["value_kind"] = "background"
+            return out
+    return obj
+
+
+def classify_tool_result(response: object, *, is_error: bool = False, agy: bool = False, dsh: bool = False) -> dict:
     """Normalize structured exits and textual fallbacks identically for live and imported results."""
     code = None
     stderr = ""
+    incomplete = False
+    forced_fail = False
     available = response is not None
     if isinstance(response, dict):
         for key in ("exitCode", "exit_code"):
             if type(response.get(key)) is int:
                 code = response[key]
                 break
+        if response.get("value_kind") in ("background", "promoted"):
+            incomplete = True
+        if (
+            response.get("timed_out")
+            or response.get("timedOut")
+            or response.get("signal")
+            or response.get("stopped")
+            or response.get("sandbox_denied")
+        ):
+            forced_fail = True
         available = any(response.get(k) is not None for k in ("stdout", "stderr", "output"))
         stdout = str(response.get("stdout") or response.get("output") or "")
-        stderr = str(response.get("stderr") or "")
+        stderr = str(response.get("stderr") or response.get("error") or "")
         text = (stdout + "\n" + stderr).strip()
         if response.get("interrupted"):
             is_error, stderr = True, "interrupted"
@@ -686,19 +881,42 @@ def classify_tool_result(response: object, *, is_error: bool = False, agy: bool 
         text = response
     else:
         text = "" if response is None else json.dumps(response, ensure_ascii=False)
+
+    if dsh and not incomplete and DSH_TRAILING_BG_RE.search(text):
+        incomplete = True
+    if incomplete:
+        return {
+            "outcome": "incomplete",
+            "exit_code": None,
+            "error_text": "",
+            "text": "" if agy else text,
+            "output_text_available": available and not agy,
+        }
+
+    if dsh and not forced_fail and DSH_TRAILING_FAIL_RE.search(text):
+        forced_fail = True
+
     if code is None:
-        code = extract_exit_code(text)
+        if dsh:
+            m_tail = DSH_TRAILING_EXIT_RE.search(text)
+            if m_tail:
+                try:
+                    code = int(m_tail.group(1))
+                except ValueError:
+                    code = None
+        else:
+            code = extract_exit_code(text)
     if code is None:
         low = text.lower()
-        failed = any(m in low for m in ERR_MARKERS) or bool(CODEX_TEXT_FAIL_RE.search(text))
+        failed = forced_fail or any(m in low for m in ERR_MARKERS) or bool(CODEX_TEXT_FAIL_RE.search(text))
         if agy and any(m in low[:240] for m in ("error:", "traceback", "failed to ", "exception")):
             failed = True
-        if response is not None or is_error:
+        if response is not None or is_error or forced_fail:
             code = int(is_error or failed)
-    outcome = "fail" if is_error or code else ("unknown" if code is None else "ok")
+    outcome = "fail" if (is_error or forced_fail or code) else ("unknown" if code is None else "ok")
     return {
         "outcome": outcome,
-        "exit_code": code,
+        "exit_code": code if not (forced_fail and code == 0) else 1,
         "error_text": (stderr or text) if outcome == "fail" else "",
         "text": "" if agy else text,
         "output_text_available": available and not agy,
@@ -756,10 +974,28 @@ def make_event(
     if tool == "shell" and command:
         segments, connectors, parse_ok = _parse_shell(command)
         write_targets = extract_shell_write_targets(segments) if parse_ok else []
-    elif tool == "edit" and ("*** Begin Patch" in command or "*** Begin Patch" in args_text):
-        segments, parse_ok = [], True
-        patch_src = command if "*** Begin Patch" in command else args_text
-        write_targets = extract_apply_patch_paths(patch_src)
+    elif tool == "edit" and (
+        raw_tool.lower() == "apply_patch"
+        or (
+            not path
+            and (
+                "*** Begin Patch" in command
+                or "*** Begin Patch" in args_text
+                or (isinstance(tool_input, dict) and isinstance(tool_input.get("input"), str) and "*** Begin Patch" in tool_input["input"])
+                or (isinstance(tool_input, str) and "*** Begin Patch" in tool_input)
+            )
+        )
+    ):
+        segments = []
+        if "*** Begin Patch" in command:
+            patch_src = command
+        elif isinstance(tool_input, dict) and isinstance(tool_input.get("input"), str) and "*** Begin Patch" in tool_input["input"]:
+            patch_src = tool_input["input"]
+        elif isinstance(tool_input, str) and "*** Begin Patch" in tool_input:
+            patch_src = tool_input
+        else:
+            patch_src = args_text
+        write_targets, parse_ok = parse_apply_patch_paths(patch_src)
         if not path and write_targets:
             path = write_targets[0]
     else:
@@ -911,6 +1147,87 @@ def normalize_hook_payload(client: str, phase: str, payload: dict, *, overrides:
             )
         return make_event(session_id=session_id, client="antigravity", kind=low_ev or "unknown", cwd=cwd, overrides=overrides)
 
+    if c == "cursor":
+        event_name = str(payload.get("hook_event_name") or phase or "").strip()
+        session_id = str(payload.get("conversation_id") or payload.get("session_id") or "default")
+        cwd = str(payload.get("cwd") or "")
+        if not cwd and isinstance(payload.get("workspace_roots"), list) and payload["workspace_roots"]:
+            cwd = str(payload["workspace_roots"][0])
+        raw_tool = str(payload.get("tool_name") or "")
+        tool_input = payload.get("tool_input")
+        tuid = str(payload.get("tool_use_id") or "")
+        low_ev = event_name.lower()
+
+        if low_ev == "pretooluse":
+            return make_event(
+                session_id=session_id,
+                client="cursor",
+                kind="pre_tool",
+                raw_tool=raw_tool,
+                tool_input=tool_input,
+                outcome="unknown",
+                cwd=cwd,
+                tool_use_id=f"pre:{tuid}" if tuid else "",
+                overrides=overrides,
+            )
+        if low_ev == "posttooluse":
+            raw_resp = payload.get("tool_output") if "tool_output" in payload else payload.get("tool_response")
+            resp = _normalize_cursor_tool_output(raw_resp)
+            return make_event(
+                session_id=session_id,
+                client="cursor",
+                kind="post_tool",
+                raw_tool=raw_tool,
+                tool_input=tool_input,
+                **classify_tool_result(resp),
+                cwd=cwd,
+                tool_use_id=f"post:{tuid}" if tuid else "",
+                overrides=overrides,
+            )
+        if low_ev == "posttoolusefailure":
+            err_msg = str(payload.get("error_message") or payload.get("error") or payload.get("failure_type") or "tool failure")
+            if payload.get("is_interrupt") and "interrupt" not in err_msg.lower():
+                err_msg = f"interrupted: {err_msg}"
+            ec = extract_exit_code(err_msg)
+            return make_event(
+                session_id=session_id,
+                client="cursor",
+                kind="post_tool",
+                raw_tool=raw_tool,
+                tool_input=tool_input,
+                text=err_msg,
+                outcome="fail",
+                exit_code=ec if ec is not None else 1,
+                error_text=err_msg,
+                cwd=cwd,
+                tool_use_id=f"fail:{tuid}" if tuid else "",
+                overrides=overrides,
+            )
+        if low_ev in ("beforesubmitprompt", "userpromptsubmit"):
+            prompt_text = str(payload.get("prompt") or payload.get("user_prompt") or "")
+            return make_event(
+                session_id=session_id,
+                client="cursor",
+                kind="user_msg",
+                text=prompt_text,
+                outcome="ok",
+                cwd=cwd,
+                overrides=overrides,
+            )
+        if low_ev == "stop":
+            status = str(payload.get("status") or "completed").strip().lower()
+            is_ok = status in ("completed", "success", "ok", "")
+            return make_event(
+                session_id=session_id,
+                client="cursor",
+                kind="stop",
+                text=status,
+                outcome="ok" if is_ok else "fail",
+                cwd=cwd,
+                overrides=overrides,
+            )
+        return make_event(session_id=session_id, client="cursor", kind=low_ev or "unknown", cwd=cwd, overrides=overrides)
+
     event_name = str(payload.get("hook_event_name") or phase or "").strip()
     session_id = str(payload.get("session_id") or payload.get("thread_id") or "default")
     cwd = str(payload.get("cwd") or "")
@@ -920,7 +1237,7 @@ def normalize_hook_payload(client: str, phase: str, payload: dict, *, overrides:
 
     low_ev = event_name.lower()
     if low_ev == "pretooluse":
-        return make_event(
+        ev = make_event(
             session_id=session_id,
             client=c,
             kind="pre_tool",
@@ -931,18 +1248,27 @@ def normalize_hook_payload(client: str, phase: str, payload: dict, *, overrides:
             tool_use_id=f"pre:{tuid}" if tuid else "",
             overrides=overrides,
         )
+        if payload.get("is_nested"):
+            ev["is_nested"] = True
+        return ev
     if low_ev == "posttooluse":
-        return make_event(
+        tresp = payload.get("tool_response")
+        ev = make_event(
             session_id=session_id,
             client=c,
             kind="post_tool",
             raw_tool=raw_tool,
             tool_input=tool_input,
-            **classify_tool_result(payload.get("tool_response")),
+            **classify_tool_result(tresp, dsh=(c == "dsh")),
             cwd=cwd,
             tool_use_id=f"post:{tuid}" if tuid else "",
             overrides=overrides,
         )
+        if payload.get("is_nested"):
+            ev["is_nested"] = True
+        if isinstance(tresp, dict) and tresp.get("approval_decision") == "approved":
+            ev["approval_decision"] = "approved"
+        return ev
     if low_ev == "posttoolusefailure":
         err = str(payload.get("error") or payload.get("tool_response") or "tool failure")
         ec = extract_exit_code(err)
@@ -1053,7 +1379,18 @@ def matches_spec_tri(event: dict, spec: dict) -> str:
                 return TRI_NOT_MATCHED
 
     if not event.get("parse_ok", True) and (path_globs or excluded_paths or excluded_command or event.get("input_unknown")):
-        return TRI_UNKNOWN
+        # Never discard already-identified protected path evidence on edit/write tools when no exclusion could clear it.
+        known_edit_paths = [p for p in ([event.get("path", "")] + list(event.get("write_targets") or [])) if p]
+        if not (
+            ev_tool in ("edit", "write")
+            and path_globs
+            and not excluded_paths
+            and not excluded_command
+            and not event.get("input_unknown")
+            and known_edit_paths
+            and _match_path_globs(known_edit_paths, path_globs, [])
+        ):
+            return TRI_UNKNOWN
     outcome_spec = spec.get("outcome")
     needs_shell = any(k in spec for k in ("program", "args_contains_all", "args_contains_any", "command_regex"))
     targets = event.get("write_targets") or []
@@ -1296,6 +1633,57 @@ def _own_block(event: dict, gate: dict, trigger: dict) -> bool:
     return matches_spec(event, trigger)
 
 
+def _workspace_identity(cwd: str) -> tuple[str, bool]:
+    """Return `(normalized_root, is_git_repo)` for accurate same-workspace sequence scoping."""
+    raw = str(cwd or "").strip()
+    if not raw:
+        return "", False
+    norm = normalize_path(raw)
+    if norm == "/" or (len(norm) >= 2 and all(ch == "/" for ch in norm)):
+        return "/", False
+    norm = norm.rstrip("/")
+    try:
+        if os.path.isdir(raw):
+            cur = os.path.normcase(os.path.abspath(raw))
+            probe = cur
+            for _ in range(12):
+                if os.path.exists(os.path.join(probe, ".git")):
+                    groot = normalize_path(probe).rstrip("/").lower() or "/"
+                    return groot, True
+                parent = os.path.dirname(probe)
+                if parent == probe:
+                    break
+                probe = parent
+            croot = normalize_path(cur).rstrip("/").lower() or "/"
+            return croot, False
+    except OSError:
+        pass
+    return norm.lower(), False
+
+
+def _path_depth(norm_path: str) -> int:
+    return len([p for p in norm_path.split("/") if p and not p.endswith(":")])
+
+
+def _same_workspace_for_sequence(event: dict, history_event: dict) -> bool:
+    ev_ws, ev_git = _workspace_identity(event.get("cwd", ""))
+    h_ws, h_git = _workspace_identity(history_event.get("cwd", ""))
+    if not ev_ws or not h_ws:
+        return True
+    if ev_ws == h_ws:
+        return True
+    # Two git repos with different roots (or one git repo and one outside) are strictly separate.
+    if ev_git or h_git:
+        return False
+    # Non-git directories: allow parent/subdirectory relationship (depth >= 1 excludes only `/` or `C:/`),
+    # while keeping sibling directories (e.g. C:/proj_a vs C:/proj_b) strictly isolated!
+    if _path_depth(ev_ws) >= 1 and h_ws.startswith(ev_ws + "/"):
+        return True
+    if _path_depth(h_ws) >= 1 and ev_ws.startswith(h_ws + "/"):
+        return True
+    return False
+
+
 def evaluate_gate_tri(
     gate: dict,
     event: dict,
@@ -1346,6 +1734,8 @@ def evaluate_gate_tri(
             since_idx = last_uncertain = -1
             if since_spec:
                 for idx, h in enumerate(history):
+                    if not _same_workspace_for_sequence(event, h):
+                        continue
                     since = matches_spec_tri(h, since_spec)
                     if since == TRI_MATCHED:
                         since_idx = idx
@@ -1356,6 +1746,8 @@ def evaluate_gate_tri(
 
             saw_unknown = False
             for idx in range(since_idx + 1, len(history)):
+                if not _same_workspace_for_sequence(event, history[idx]):
+                    continue
                 r_state = matches_spec_tri(history[idx], req_spec)
                 if r_state == TRI_MATCHED:
                     if idx <= last_uncertain:
@@ -1571,6 +1963,7 @@ def _append_jsonl(path: str, record: dict) -> None:
 def _load_session_history(session_file: str) -> tuple[list[dict], set[str], float, list[dict]]:
     events: list[dict] = []
     sent_hints: set[str] = set()
+    pending_hints: set[str] = set()
     carryovers: list[dict] = []
     start_epoch = time.time()
     if not os.path.exists(session_file):
@@ -1592,12 +1985,18 @@ def _load_session_history(session_file: str) -> tuple[list[dict], set[str], floa
                     start_epoch = float(rec["epoch"])
                 events.append(rec["event"])
             elif rtype == "hint_sent" and rec.get("gate_id"):
-                sent_hints.add(str(rec["gate_id"]))
+                gid = str(rec["gate_id"])
+                sent_hints.add(gid)
+                pending_hints.discard(gid)
+            elif rtype == "hint_pending" and rec.get("gate_id"):
+                pending_hints.add(str(rec["gate_id"]))
+            elif rtype == "hint_released" and rec.get("gate_id"):
+                pending_hints.discard(str(rec["gate_id"]))
             elif rtype == "unresolved_carryover" and rec.get("message"):
                 carryovers.append(rec)
             elif rtype == "carryover_flushed":
                 carryovers.clear()
-    return events, sent_hints, start_epoch, carryovers
+    return events, (sent_hints | pending_hints), start_epoch, carryovers
 
 
 def _load_compiled_gates(state_dir: str, cwd: str, client: str = "") -> tuple[list[dict], str]:
@@ -1696,6 +2095,68 @@ def _emit_agy_output(phase: str, decision: str, winning_gate: str | None, reason
     return 0, "{}\n", "", "allow", False
 
 
+def _emit_cursor_output(
+    phase: str,
+    decision: str,
+    winning_gate: str | None,
+    reason: str,
+    *,
+    carryover_msgs: list[str] | None = None,
+) -> tuple[int, str, str, str, bool]:
+    """Strict JSON emitter for Cursor hooks.json (ALWAYS exit 0, JSON stdout)."""
+    low_phase = (phase or "").strip().lower()
+    extra_lines: list[str] = list(carryover_msgs or [])
+
+    if low_phase == "pretooluse":
+        if decision == "deny":
+            msg = f"[scargate:{winning_gate}] {reason}"
+            out = {"permission": "deny", "agent_message": msg, "user_message": msg}
+            return 0, json.dumps(out, ensure_ascii=False) + "\n", "", "deny", False
+        if decision == "ask":
+            msg = f"[scargate:{winning_gate}] {reason}"
+            out = {"permission": "ask", "agent_message": msg, "user_message": msg}
+            return 0, json.dumps(out, ensure_ascii=False) + "\n", "", "ask", False
+        delivered_co = bool(extra_lines)
+        delivered_dec = "allow"
+        if decision == "hint" and winning_gate:
+            extra_lines.append(f"[scargate hint:{winning_gate}] {reason}")
+            delivered_dec = "hint"
+        out: dict[str, object] = {"permission": "allow"}
+        if extra_lines:
+            out["additional_context"] = "\n".join(extra_lines)
+        return 0, json.dumps(out, ensure_ascii=False) + "\n", "", delivered_dec, delivered_co
+
+    if low_phase in ("posttooluse", "posttoolusefailure"):
+        delivered_co = bool(extra_lines)
+        delivered_dec = "allow"
+        if decision == "hint" and winning_gate:
+            extra_lines.append(f"[scargate hint:{winning_gate}] {reason}")
+            delivered_dec = "hint"
+        if extra_lines:
+            out = {"additional_context": "\n".join(extra_lines)}
+            return 0, json.dumps(out, ensure_ascii=False) + "\n", "", delivered_dec, delivered_co
+        return 0, "{}\n", "", "allow", False
+
+    if low_phase in ("beforesubmitprompt", "userpromptsubmit"):
+        delivered_co = bool(extra_lines)
+        delivered_dec = "allow"
+        if decision == "hint" and winning_gate:
+            extra_lines.append(f"[scargate hint:{winning_gate}] {reason}")
+            delivered_dec = "hint"
+        out = {"continue": True}
+        if extra_lines:
+            out["additional_context"] = "\n".join(extra_lines)
+        return 0, json.dumps(out, ensure_ascii=False) + "\n", "", delivered_dec, delivered_co
+
+    if low_phase == "stop":
+        if decision == "deny" and winning_gate:
+            out = {"followup_message": f"[scargate:{winning_gate}] {reason}"}
+            return 0, json.dumps(out, ensure_ascii=False) + "\n", "", "deny", False
+        return 0, "{}\n", "", "allow", False
+
+    return 0, "{}\n", "", "allow", False
+
+
 def _emit_client_output(
     client: str,
     phase: str,
@@ -1707,8 +2168,11 @@ def _emit_client_output(
     *,
     carryover_msgs: list[str] | None = None,
 ) -> tuple[int, str, str, str, bool]:
-    if canonicalize_client(client) == "antigravity":
+    canon = canonicalize_client(client)
+    if canon == "antigravity":
         return _emit_agy_output(phase, decision, winning_gate, reason, carryover_msgs=carryover_msgs)
+    if canon == "cursor":
+        return _emit_cursor_output(phase, decision, winning_gate, reason, carryover_msgs=carryover_msgs)
 
     if decision == "deny" and ev_kind in ("pre_tool", "stop"):
         msg = f"[scargate:{winning_gate}] {reason}\n"
@@ -1731,12 +2195,13 @@ def _emit_client_output(
         extra_lines.append(f"[scargate hint:{winning_gate}] {reason}")
         delivered_dec = "hint"
     if extra_lines and ev_kind in ("pre_tool", "post_tool", "user_msg"):
-        out = {
-            "hookSpecificOutput": {
-                "hookEventName": hook_ev_name,
-                "additionalContext": "\n".join(extra_lines),
-            }
+        hso: dict[str, object] = {
+            "hookEventName": hook_ev_name,
+            "additionalContext": "\n".join(extra_lines),
         }
+        if canon == "dsh" and ev_kind == "pre_tool" and delivered_dec == "hint" and winning_gate:
+            hso["hintGateId"] = winning_gate
+        out = {"hookSpecificOutput": hso}
         return 0, json.dumps(out, ensure_ascii=False) + "\n", "", delivered_dec, delivered_co
 
     return 0, "", "", "allow", False
@@ -1770,7 +2235,7 @@ def handle_hook_invocation(
     try:
         c = canonicalize_client(client)
         if os.environ.get("SCARGATE_DISABLE") == "1":
-            return (0, "{}\n", "") if c == "antigravity" else (0, "", "")
+            return (0, "{}\n", "") if c in ("antigravity", "cursor") else (0, "", "")
 
         sdir = os.fspath(state_dir) if state_dir is not None else _default_state_dir()
         cleaned = (raw_stdin or "").lstrip("\ufeff").strip()
@@ -1831,13 +2296,53 @@ def handle_hook_invocation(
                     )
                     return rc_d, out_d, err_d
 
+        # P1-D: Lightweight release-only signal when DSH skips PostToolUse on pre-dispatch rejection/cancel
+        if c == "dsh" and event["kind"] == "post_tool" and payload.get("release_only"):
+            rel_gid = str(payload.get("pending_pre_hint_gate_id") or "").strip()
+            if rel_gid:
+                _safe_append_jsonl(
+                    sdir,
+                    session_file,
+                    {"rec_type": "hint_released", "epoch": time.time(), "gate_id": rel_gid},
+                    c,
+                    phase,
+                )
+            return 0, "", ""
+
+        # P1-K: Suppress Cursor policy/permission rejection PostToolUseFailure so denied calls don't become fake failures.
+        if c == "cursor" and (payload.get("hook_event_name") or phase or "").strip().lower() == "posttoolusefailure":
+            ftype = str(payload.get("failure_type") or "").strip().lower()
+            err_msg = str(payload.get("error_message") or "").lstrip()
+            cur_cid = normalized_tool_use_id(event)
+            paired_pre_blocked = bool(
+                cur_cid
+                and any(
+                    h.get("kind") == "pre_tool"
+                    and normalized_tool_use_id(h) == cur_cid
+                    and h.get("decision") in ("deny", "ask")
+                    for h in reversed(history[-20:])
+                )
+            )
+            if ftype in ("permission_denied", "policy_denied", "denied") and (
+                paired_pre_blocked or err_msg.startswith("[scargate:")
+            ):
+                return 0, "{}\n", ""
+
         # P0-1: Check for prior scargate stop deny since the most recent `user_msg` (unbounded by [-20:])!
         # If another non-scargate hook set `stop_hook_active`, `prev_stop_deny` is None -> fall through to normal eval!
-        is_stop_continuation = bool(payload.get("stop_hook_active") or payload.get("continuationActive"))
+        cursor_loop_count = 0
+        if c == "cursor":
+            try:
+                cursor_loop_count = int(payload.get("loop_count") or 0)
+            except (ValueError, TypeError):
+                cursor_loop_count = 0
+        is_stop_continuation = bool(
+            payload.get("stop_hook_active") or payload.get("continuationActive") or cursor_loop_count > 0
+        )
         if is_stop_continuation and event["kind"] == "stop":
             prev_stop_deny = None
             for h in reversed(history):
-                if h.get("kind") == "user_msg":
+                if h.get("kind") == "user_msg" and not (c == "cursor" and cursor_loop_count > 0):
                     break
                 if h.get("kind") == "stop" and h.get("decision") == "deny":
                     prev_stop_deny = h
@@ -1899,7 +2404,63 @@ def handle_hook_invocation(
                         c,
                         phase,
                     )
-                return (0, "{}\n", "") if c == "antigravity" else (0, "", "")
+                return (0, "{}\n", "") if c in ("antigravity", "cursor") else (0, "", "")
+
+        # P1-D: On DSH, confirm a deferred PreToolUse hint only when PostToolUse actually delivers it,
+        # release the pending budget if PostToolUse was blocked/cancelled, and suppress hints when post_blocked.
+        pending_pre_hint = (
+            str(payload.get("pending_pre_hint_gate_id") or "").strip()
+            if (c == "dsh" and event["kind"] == "post_tool")
+            else ""
+        )
+        delivered_pre_hint = (
+            str(payload.get("delivered_pre_hint_gate_id") or "").strip()
+            if (c == "dsh" and event["kind"] == "post_tool")
+            else ""
+        )
+        dsh_post_blocked = bool(c == "dsh" and event["kind"] == "post_tool" and payload.get("post_blocked"))
+        if pending_pre_hint and (not delivered_pre_hint or dsh_post_blocked):
+            sent_hints.discard(pending_pre_hint)
+            _safe_append_jsonl(
+                sdir,
+                session_file,
+                {"rec_type": "hint_released", "epoch": time.time(), "gate_id": pending_pre_hint},
+                c,
+                phase,
+            )
+        if delivered_pre_hint and not dsh_post_blocked:
+            sent_hints.add(delivered_pre_hint)
+            _safe_append_jsonl(
+                sdir,
+                session_file,
+                {"rec_type": "hint_sent", "epoch": time.time(), "gate_id": delivered_pre_hint},
+                c,
+                phase,
+            )
+            _safe_append_jsonl(
+                sdir,
+                ledger_file,
+                {
+                    "ts": event["timestamp"],
+                    "epoch": time.time(),
+                    "session_id": event["session_id"],
+                    "client": c,
+                    "cwd": event.get("cwd", ""),
+                    "event_id": event["event_id"],
+                    "kind": "post_tool",
+                    "tool": event["tool"],
+                    "signature": cur_sig,
+                    "outcome": event["outcome"],
+                    "parse_ok": event["parse_ok"],
+                    "decision": "hint",
+                    "winning_gate": delivered_pre_hint,
+                    "enforce_hits": [delivered_pre_hint],
+                    "shadow_hits": [],
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+                },
+                c,
+                phase,
+            )
 
         res = evaluate_event(
             event,
@@ -1910,6 +2471,8 @@ def handle_hook_invocation(
             run_probe=True,
             client=c,
         )
+        if (delivered_pre_hint or dsh_post_blocked) and res["decision"] == "hint":
+            res = dict(res, decision="allow", winning_gate=None, reason="", enforce_hits=[])
 
         # P1: Resolve actual phase-delivered output BEFORE recording blocked/hint_sent/carryover_flushed in ledger!
         carryover_msgs = [str(co.get("message") or "") for co in carryovers if co.get("message")] if event["kind"] == "user_msg" else []
@@ -1924,8 +2487,9 @@ def handle_hook_invocation(
             carryover_msgs=carryover_msgs,
         )
 
+        is_deferred_dsh_hint = bool(c == "dsh" and event["kind"] == "pre_tool" and delivered_dec == "hint")
         stored_event = dict(event)
-        stored_event["decision"] = delivered_dec
+        stored_event["decision"] = "hint_pending" if is_deferred_dsh_hint else delivered_dec
         stored_event["winning_gate"] = res["winning_gate"] if delivered_dec != "allow" else None
         stored_event["decision_reason"] = res["reason"] if delivered_dec != "allow" else ""
         if delivered_dec == "deny":
@@ -1933,13 +2497,14 @@ def handle_hook_invocation(
         _safe_append_jsonl(sdir, session_file, {"rec_type": "event", "epoch": time.time(), "event": stored_event}, c, phase)
 
         if delivered_dec == "hint" and res["winning_gate"]:
-            _safe_append_jsonl(sdir, session_file, {"rec_type": "hint_sent", "epoch": time.time(), "gate_id": res["winning_gate"]}, c, phase)
+            rec_kind = "hint_pending" if is_deferred_dsh_hint else "hint_sent"
+            _safe_append_jsonl(sdir, session_file, {"rec_type": rec_kind, "epoch": time.time(), "gate_id": res["winning_gate"]}, c, phase)
 
         if delivered_co:
             _safe_append_jsonl(sdir, session_file, {"rec_type": "carryover_flushed", "epoch": time.time()}, c, phase)
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
-        if delivered_dec != "allow" or res["shadow_hits"] or event["kind"] == "stop":
+        if (delivered_dec != "allow" and not is_deferred_dsh_hint) or res["shadow_hits"] or event["kind"] == "stop":
             _safe_append_jsonl(
                 sdir,
                 ledger_file,
@@ -1955,9 +2520,9 @@ def handle_hook_invocation(
                     "signature": cur_sig,
                     "outcome": stored_event["outcome"],
                     "parse_ok": event["parse_ok"],
-                    "decision": delivered_dec,
-                    "winning_gate": stored_event["winning_gate"],
-                    "enforce_hits": [h["gate_id"] for h in res["enforce_hits"]] if delivered_dec != "allow" else [],
+                    "decision": "allow" if is_deferred_dsh_hint else delivered_dec,
+                    "winning_gate": None if is_deferred_dsh_hint else stored_event["winning_gate"],
+                    "enforce_hits": [h["gate_id"] for h in res["enforce_hits"]] if (delivered_dec != "allow" and not is_deferred_dsh_hint) else [],
                     "shadow_hits": [h["gate_id"] for h in res["shadow_hits"]],
                     "elapsed_ms": elapsed_ms,
                 },
@@ -1980,7 +2545,7 @@ def handle_hook_invocation(
                 )
         except Exception:
             pass
-        return (0, "{}\n", "") if c == "antigravity" else (0, "", "")
+        return (0, "{}\n", "") if c in ("antigravity", "cursor") else (0, "", "")
 
 
 def main() -> None:

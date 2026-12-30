@@ -85,7 +85,7 @@
 
   <!-- Top left & right editorial index -->
   <text x="48" y="34" font-family="Georgia, 'Times New Roman', serif" font-size="18" letter-spacing="2.2" fill="#FFFFFF" fill-opacity="0.92">scargate</text>
-  <text x="1232" y="34" text-anchor="end" font-family="Inter, 'Segoe UI', sans-serif" font-size="10.5" letter-spacing="2" fill="#94A3B8">PRECISION HOOK GATE ARCHITECTURE  /  v1.2</text>
+  <text x="1232" y="34" text-anchor="end" font-family="Inter, 'Segoe UI', sans-serif" font-size="10.5" letter-spacing="2" fill="#94A3B8">PRECISION HOOK GATE ARCHITECTURE  /  v1.2.1</text>
 
   <!-- ================= PASSING CLEAN WORKFLOW STREAMS (BEHIND FRONT PILLAR) ================= -->
   <!-- Guide rails on isometric floor (slope = -0.57735) -->
@@ -195,6 +195,6 @@
     <text x="48" y="538">0 DAEMON</text>
     <text x="190" y="538">0 VECTOR DB</text>
     <text x="358" y="538">0 CONTEXT TOKENS</text>
-    <text x="1232" y="538" text-anchor="end" fill="#CBD5E1">CLAUDE CODE  ·  CHATGPT / CODEX  ·  ANTIGRAVITY (GEMINI)  ·  QODER</text>
+    <text x="1232" y="538" text-anchor="end" fill="#CBD5E1">CLAUDE CODE  ·  CODEX  ·  ANTIGRAVITY  ·  DEEPSEEK HARNESS (DSH)  ·  QODER  ·  CURSOR</text>
   </g>
 </svg>

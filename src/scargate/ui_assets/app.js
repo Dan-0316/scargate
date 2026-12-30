@@ -160,6 +160,8 @@
       claude: 'Claude Code',
       qoder: 'Qoder CLI',
       antigravity: 'Antigravity (Gemini)',
+      dsh: 'DeepSeek Harness (DSH)',
+      cursor: 'Cursor',
     };
     return map[c] || String(c || '');
   }
@@ -400,72 +402,127 @@
     return svgEl('svg', { viewBox: '0 0 460 300', fill: 'none', 'aria-hidden': 'true' }, layers);
   }
 
-  function buildClientBusSvg(clients) {
-    // 100% pure-SVG unified coordinate space (viewBox 0 0 360 198): mathematically impossible to misalign!
-    const byName = {};
-    (clients || []).forEach(function (c) { byName[c.client] = c; });
+  function buildClientBusSvg(clients, clientModes, defaultMode) {
+    // Dynamic pure-SVG bus: only detected/installed clients join the wheel;
+    // only clients approved for active enforcement (`mounted && mode === 'enforce'`) illuminate as connected.
+    const meta = {
+      codex: { label: 'Codex', sub: 'ChatGPT' },
+      claude: { label: 'Claude', sub: 'Anthropic' },
+      qoder: { label: 'Qoder', sub: 'CLI' },
+      antigravity: { label: 'Antigravity', sub: 'Gemini' },
+      dsh: { label: 'DeepSeek', sub: 'DSH' },
+      cursor: { label: 'Cursor', sub: 'IDE / CLI' },
+    };
+    const detected = (clients || []).filter(function (c) {
+      return Boolean(c && (c.installed || c.mounted));
+    });
 
-    const slots = [
-      { id: 'codex', label: 'Codex', sub: 'ChatGPT', bx: 8, by: 14, tx: 110, ty: 37, ex: 134, ey: 37, hx: 150, hy: 82 },
-      { id: 'claude', label: 'Claude', sub: 'Anthropic', bx: 250, by: 14, tx: 250, ty: 37, ex: 226, ey: 37, hx: 210, hy: 82 },
-      { id: 'qoder', label: 'Qoder', sub: 'CLI', bx: 8, by: 138, tx: 110, ty: 161, ex: 134, ey: 161, hx: 150, hy: 116 },
-      { id: 'antigravity', label: 'Antigravity', sub: 'Gemini', bx: 250, by: 138, tx: 250, ty: 161, ex: 226, ey: 161, hx: 210, hy: 116 },
-    ];
+    if (!detected.length) {
+      const cyEmpty = 76;
+      return svgEl('svg', { viewBox: '0 0 360 152', fill: 'none', 'aria-hidden': 'true' }, [
+        svgEl('circle', { cx: 180, cy: cyEmpty, r: 44, stroke: 'currentColor', 'stroke-opacity': '0.07', 'stroke-width': 1 }),
+        svgEl('circle', { cx: 180, cy: cyEmpty, r: 66, stroke: 'currentColor', 'stroke-opacity': '0.055', 'stroke-width': 1, 'stroke-dasharray': '3 5' }),
+        svgEl('rect', { x: 150, y: cyEmpty - 29, width: 60, height: 58, rx: 14, fill: 'var(--mineral-bg)' }),
+        svgEl('g', { transform: 'translate(164, ' + (cyEmpty - 16) + ')' }, [
+          svgEl('path', { d: 'M3 29V8.5A5.5 5.5 0 0 1 8.5 3H17.5L11.5 9H9V29H3Z', fill: '#F2F7F8' }),
+          svgEl('path', { d: 'M22.5 3H23.5A5.5 5.5 0 0 1 29 8.5V29H23V9H16.5L22.5 3Z', fill: '#F2F7F8' }),
+          svgEl('path', { d: 'M18.5 15.5H23V21.5H12.5L18.5 15.5Z', fill: '#8EDAC8' }),
+        ]),
+        svgEl('text', {
+          x: 180, y: 138, 'text-anchor': 'middle', fill: 'var(--ink-3)', 'font-size': 11,
+          text: '未检测到已安装的 AI 编程客户端',
+        }),
+      ]);
+    }
+
+    const leftItems = [];
+    const rightItems = [];
+    detected.forEach(function (info, idx) {
+      if (idx % 2 === 0) leftItems.push(info);
+      else rightItems.push(info);
+    });
+
+    const maxRows = Math.max(leftItems.length, rightItems.length);
+    const cardH = 44;
+    const rowStep = maxRows >= 3 ? 77 : 76;
+    const H = maxRows === 1 ? 136 : (maxRows === 2 ? 186 : 222);
+    const cy = H / 2;
+
+    const slots = [];
+    function placeCol(items, side) {
+      const n = items.length;
+      const span = (n - 1) * rowStep;
+      items.forEach(function (info, i) {
+        const ty = cy - span / 2 + i * rowStep;
+        const by = ty - cardH / 2;
+        const hy = n === 1 ? cy : (cy + (i - (n - 1) / 2) * (n >= 3 ? 18 : 19));
+        const m = meta[info.client] || { label: String(info.client || ''), sub: '' };
+        if (side === 'left') {
+          slots.push({ info: info, label: m.label, sub: m.sub, bx: 8, by: by, tx: 112, ty: ty, ex: 134, ey: ty, hx: 150, hy: hy });
+        } else {
+          slots.push({ info: info, label: m.label, sub: m.sub, bx: 248, by: by, tx: 248, ty: ty, ex: 226, ey: ty, hx: 210, hy: hy });
+        }
+      });
+    }
+    placeCol(leftItems, 'left');
+    placeCol(rightItems, 'right');
 
     const nodes = [
-      svgEl('circle', { cx: 180, cy: 99, r: 48, stroke: 'currentColor', 'stroke-opacity': '0.07', 'stroke-width': 1 }),
-      svgEl('circle', { cx: 180, cy: 99, r: 80, stroke: 'currentColor', 'stroke-opacity': '0.055', 'stroke-width': 1, 'stroke-dasharray': '3 5' }),
+      svgEl('circle', { cx: 180, cy: cy, r: 48, stroke: 'currentColor', 'stroke-opacity': '0.07', 'stroke-width': 1 }),
+      svgEl('circle', { cx: 180, cy: cy, r: maxRows === 1 ? 62 : 82, stroke: 'currentColor', 'stroke-opacity': '0.055', 'stroke-width': 1, 'stroke-dasharray': '3 5' }),
       svgEl('line', { x1: 180, y1: 10, x2: 180, y2: 18, stroke: 'currentColor', 'stroke-opacity': '0.16', 'stroke-width': 1 }),
-      svgEl('line', { x1: 180, y1: 180, x2: 180, y2: 188, stroke: 'currentColor', 'stroke-opacity': '0.16', 'stroke-width': 1 }),
+      svgEl('line', { x1: 180, y1: H - 18, x2: 180, y2: H - 10, stroke: 'currentColor', 'stroke-opacity': '0.16', 'stroke-width': 1 }),
     ];
 
     slots.forEach(function (sl) {
-      const info = byName[sl.id] || { installed: false, mounted: false };
-      const mounted = Boolean(info.mounted);
-      const installed = Boolean(info.installed);
+      const info = sl.info;
+      const effMode = (clientModes && clientModes[info.client]) || defaultMode || 'shadow';
+      const active = Boolean(info.mounted && effMode === 'enforce');
+      const pathD = Math.abs(sl.ty - sl.hy) < 1
+        ? ('M ' + sl.tx + ' ' + sl.ty + ' L ' + sl.hx + ' ' + sl.hy)
+        : ('M ' + sl.tx + ' ' + sl.ty + ' L ' + sl.ex + ' ' + sl.ey + ' L ' + sl.hx + ' ' + sl.hy);
       const traceAttrs = {
-        d: 'M ' + sl.tx + ' ' + sl.ty + ' L ' + sl.ex + ' ' + sl.ey + ' L ' + sl.hx + ' ' + sl.hy,
+        d: pathD,
         fill: 'none',
-        stroke: mounted ? 'var(--brand-blade)' : 'currentColor',
-        'stroke-opacity': mounted ? '0.95' : (installed ? '0.26' : '0.11'),
-        'stroke-width': mounted ? 1.8 : 1.4,
+        stroke: active ? 'var(--brand-blade)' : 'currentColor',
+        'stroke-opacity': active ? '0.95' : '0.22',
+        'stroke-width': active ? 1.8 : 1.35,
         'stroke-linecap': 'round',
         'stroke-linejoin': 'round',
       };
-      if (!mounted) traceAttrs['stroke-dasharray'] = '4 4';
+      if (!active) traceAttrs['stroke-dasharray'] = '4 4';
       nodes.push(svgEl('path', traceAttrs));
       nodes.push(svgEl('circle', {
         cx: sl.tx, cy: sl.ty, r: 2.5,
-        fill: mounted ? 'var(--brand-blade)' : 'currentColor',
-        'fill-opacity': mounted ? '1' : '0.25',
+        fill: active ? 'var(--brand-blade)' : 'currentColor',
+        'fill-opacity': active ? '1' : '0.25',
       }));
 
       nodes.push(svgEl('rect', {
-        x: sl.bx, y: sl.by, width: 102, height: 46, rx: 10,
+        x: sl.bx, y: sl.by, width: 104, height: cardH, rx: 10,
         fill: 'var(--surface)',
-        stroke: mounted ? 'var(--brand-blade)' : 'var(--border-control)',
-        'stroke-width': mounted ? 1.5 : 1,
-        'stroke-dasharray': installed ? null : '3 3',
-        opacity: installed ? '1' : '0.52',
+        stroke: active ? 'var(--brand-blade)' : 'var(--border-control)',
+        'stroke-width': active ? 1.5 : 1,
+        opacity: active ? '1' : '0.72',
       }));
       nodes.push(svgEl('circle', {
-        cx: sl.bx + 13, cy: sl.by + 23, r: 3.3,
-        fill: mounted ? 'var(--brand-blade)' : 'var(--ink-3)',
-        opacity: mounted ? '1' : '0.35',
+        cx: sl.bx + 12, cy: sl.by + 22, r: 3.2,
+        fill: active ? 'var(--brand-blade)' : 'var(--ink-3)',
+        opacity: active ? '1' : '0.32',
       }));
       nodes.push(svgEl('text', {
-        x: sl.bx + 23, y: sl.by + 21.5,
-        fill: 'var(--ink-1)',
-        opacity: installed ? '1' : '0.55',
-        'font-size': 12,
+        x: sl.bx + 21, y: sl.by + 20.5,
+        fill: active ? 'var(--ink-1)' : 'var(--ink-2)',
+        opacity: active ? '1' : '0.75',
+        'font-size': 11.6,
         'font-weight': 600,
         text: sl.label,
       }));
       nodes.push(svgEl('text', {
-        x: sl.bx + 23, y: sl.by + 35.5,
+        x: sl.bx + 21, y: sl.by + 34,
         fill: 'var(--ink-3)',
-        opacity: installed ? '0.88' : '0.48',
-        'font-size': 9.8,
+        opacity: active ? '0.88' : '0.62',
+        'font-size': 9.6,
         'font-weight': 500,
         text: sl.sub,
       }));
@@ -473,15 +530,15 @@
 
     // Central Scargate Hub inside the exact same SVG coordinate space
     nodes.push(
-      svgEl('rect', { x: 150, y: 70, width: 60, height: 58, rx: 14, fill: 'var(--mineral-bg)' }),
-      svgEl('g', { transform: 'translate(164, 83)' }, [
+      svgEl('rect', { x: 150, y: cy - 29, width: 60, height: 58, rx: 14, fill: 'var(--mineral-bg)' }),
+      svgEl('g', { transform: 'translate(164, ' + (cy - 16) + ')' }, [
         svgEl('path', { d: 'M3 29V8.5A5.5 5.5 0 0 1 8.5 3H17.5L11.5 9H9V29H3Z', fill: '#F2F7F8' }),
         svgEl('path', { d: 'M22.5 3H23.5A5.5 5.5 0 0 1 29 8.5V29H23V9H16.5L22.5 3Z', fill: '#F2F7F8' }),
         svgEl('path', { d: 'M18.5 15.5H23V21.5H12.5L18.5 15.5Z', fill: '#8EDAC8' }),
       ])
     );
 
-    return svgEl('svg', { viewBox: '0 0 360 198', fill: 'none', 'aria-hidden': 'true' }, nodes);
+    return svgEl('svg', { viewBox: '0 0 360 ' + H, fill: 'none', 'aria-hidden': 'true' }, nodes);
   }
 
   function buildBacktestBarSvg(trainHits, holdoutHits, maxVal) {
@@ -530,7 +587,7 @@
     if (shell) shell.classList.toggle('is-collapsed', STATE.sidebarCollapsed);
 
     const ver = document.getElementById('version-label');
-    if (ver) ver.textContent = 'v' + String(s.version || '1.2.0');
+    if (ver) ver.textContent = 'v' + String(s.version || '1.2.1');
 
     const gates = s.gates || [];
     const cntByState = { enforce: 0, shadow: 0, candidate: 0, retired: 0 };
@@ -617,7 +674,11 @@
     const gates = s.gates || [];
     const clients = s.clients || [];
     const clientModes = s.client_modes || {};
-    const mountedCnt = clients.filter(function (c) { return c.mounted; }).length;
+    const detectedClients = clients.filter(function (c) { return Boolean(c && (c.installed || c.mounted)); });
+    const enforcedClientsCnt = detectedClients.filter(function (c) {
+      const eff = clientModes[c.client] || s.mode || 'shadow';
+      return Boolean(c.mounted && eff === 'enforce');
+    }).length;
     const enforceCnt = gates.filter(function (g) { return g.state === 'enforce'; }).length;
     const budget = Number(s.max_enforce_budget || 15);
     const blocked = Number(t.blocked || 0);
@@ -738,18 +799,19 @@
         ]),
 
         h('div', { className: 'bento-col-right' }, [
-          // Card B: Pure-SVG Zero-Misalignment 4-Port Bus + Interactive Client Strip
+          // Card B: Dynamic Pure-SVG Detected Client Bus + Interactive Client Strip
           h('section', { className: 'showcase-card card-clients-bento' }, [
             h('div', { className: 'card-head' }, [
               h('h2', { className: 'card-title', text: '客户端连接' }),
               h('button', { type: 'button', className: 'card-link-btn', dataset: { uiCmd: 'go', view: 'clients' } }, [
-                h('span', { text: mountedCnt + ' / ' + clients.length + ' 已挂载' }),
+                h('span', { text: enforcedClientsCnt + ' / ' + detectedClients.length + ' 已生效' }),
                 iconSvg('chevRight'),
               ]),
             ]),
-            h('div', { className: 'bus-svg-wrap' }, buildClientBusSvg(clients)),
-            h('div', { className: 'bus-client-list' }, clients.map(function (c) {
+            h('div', { className: 'bus-svg-wrap' }, buildClientBusSvg(clients, clientModes, s.mode)),
+            h('div', { className: 'bus-client-list' }, (detectedClients.length ? detectedClients : clients).map(function (c) {
               const eff = clientModes[c.client] || s.mode || 'shadow';
+              const active = Boolean(c.mounted && eff === 'enforce');
               const statusTxt = c.mounted ? clientModeZh(eff) : (c.installed ? '未挂载' : '未发现');
               return h('button', {
                 type: 'button',
@@ -757,10 +819,10 @@
                 dataset: { uiCmd: 'open-client', client: c.client },
               }, [
                 h('span', { className: 'bus-client-l' }, [
-                  h('span', { className: 'status-dot' + (c.mounted ? ' is-mounted' : '') }),
+                  h('span', { className: 'status-dot' + (active ? ' is-mounted' : '') }),
                   h('span', { text: clientDisplayName(c.client) }),
                 ]),
-                h('span', { className: 'bus-client-r' + (c.mounted ? ' is-mounted' : ''), text: statusTxt }),
+                h('span', { className: 'bus-client-r' + (active ? ' is-mounted' : ''), text: statusTxt }),
               ]);
             })),
           ]),
@@ -1498,7 +1560,7 @@
             ]),
             h('div', { className: 'kv-line' }, [
               h('span', { className: 'kv-k', text: '支持级别' }),
-              h('span', { text: c.support_level === 'verified' ? '已实测验证' : String(c.support_level || '') }),
+              h('span', { text: c.support_level === 'verified' ? '已实测验证' : (c.support_level === 'experimental' ? '实验支持' : String(c.support_level || '')) }),
             ]),
             h('div', { className: 'kv-line' }, [
               h('span', { className: 'kv-k', text: '配置文件' }),
@@ -1798,7 +1860,7 @@
     if (!STATE.aboutOpen) return;
     const s = STATE.data || {};
     const sub = document.getElementById('about-sub');
-    if (sub) sub.textContent = 'v' + String(s.version || '1.2.0') + ' · 本地按需控制台 · 零常驻进程';
+    if (sub) sub.textContent = 'v' + String(s.version || '1.2.1') + ' · 本地按需控制台 · 零常驻进程';
     setChildren(document.getElementById('about-body'), [
       h('p', { text: 'Scargate 将 AI 编程代理的历史纠偏编译为可离线回测、带状态、自动降级退役的本地确定性门禁。所有分析与拦截在本地 0 Token 执行。' }),
       h('div', { className: 'shortcut-grid' }, [

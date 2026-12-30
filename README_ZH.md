@@ -4,14 +4,14 @@
 
 **别再往 `AGENTS.md` 里堆 200 行规矩，祈祷你的 AI 编程助手次次记得读了。**
 
-把你反复纠正 AI 的真实教训，编译成 **0 常驻后台、平时 0 Token、越线毫秒级拦下、习惯变化后自动退场** 的个人安全闸——原生覆盖 AI 编程**“御三家”**（**Claude Code** · **ChatGPT 桌面端 / Codex** · **Google Antigravity (Gemini)**）及 **Qoder CLI**。
+把你反复纠正 AI 的真实教训，编译成 **0 常驻后台、平时 0 Token、越线毫秒级拦下、习惯变化后自动退场** 的个人安全闸——原生覆盖 AI 编程**“御三家”**（**Claude Code** · **ChatGPT 桌面端 / Codex** · **Google Antigravity (Gemini)**）、**DeepSeek Harness (DSH)**、**Qoder CLI** 及 **Cursor**。
 
-[![Version](https://img.shields.io/badge/version-v1.2.0-0d6e6e?style=flat-square)](#)
-[![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_ChatGPT_Codex_%7C_Antigravity_(Gemini)_%7C_Qoder-0b0f14?style=flat-square)](#)
+[![Version](https://img.shields.io/badge/version-v1.2.1-0d6e6e?style=flat-square)](#)
+[![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_Codex_%7C_Antigravity_%7C_DeepSeek_Harness_(DSH)_%7C_Qoder_%7C_Cursor-0b0f14?style=flat-square)](#)
 [![Zero Bloat](https://img.shields.io/badge/runtime-0_Daemon_%C2%B7_0_VectorDB_%C2%B7_0_Token-334155?style=flat-square)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](./LICENSE)
 
-[English](./README.md) · [**📖 在线图文用户手册 (v1.2)**](./docs/USER_MANUAL_ZH.md) · [**📕 6 页编辑风 PDF 产品画册 (v1.2)**](./docs/scargate_v1.2_brochure_zh.pdf)
+[English](./README.md) · [**📖 在线图文用户手册 (v1.2.1)**](./docs/USER_MANUAL_ZH.md) · [**📕 6 页编辑风 PDF 产品画册 (v1.2.1)**](./docs/scargate_v1.2_brochure_zh.pdf)
 
 <br/>
 
@@ -83,7 +83,7 @@
 <img src="./docs/assets/console_and_doctor.svg" alt="按需本地控制台与三层防版本漂移" width="100%" />
 
 - **桌面软件质感、0 常驻进程、0 Node 构建、0 向量库**：平时写代码后台零残留；按需呼出纯本地控制台（仅监听 `127.0.0.1` 随机端口 + 一次性启动令牌换取 `HttpOnly; SameSite=Strict` Cookie + 严格脚本/样式 CSP Nonce + 零 `innerHTML`），也支持一键导出同款视觉的单文件离线 HTML 战报：
-  - **总览艺术看板**：深矿蓝数据驱动矢量穿闸图、单坐标系纯 SVG 四端客户端总线图、45° 斜切训练/留出回测双色条形图、15 片精密金属闸片预算刻度；
+  - **总览艺术看板**：深矿蓝数据驱动矢量穿闸图、动态检测纯 SVG 客户端轮盘（仅纳入本机已安装客户端，且仅用户批准强制生效后点亮连接，其余保持灰色）、45° 斜切训练/留出回测双色条形图、15 片精密金属闸片预算刻度；
   - **高效软件工作流**：可折叠 224px 主/子菜单侧栏、全局 `Ctrl+K` 命令与事件 ID 秒查面板、540px 侧滑 **证据时间轴抽屉**（标记误拦后直达缩窄方案）、单方案 **缩窄代码审查**（带备份与回滚命令一键复制）、以及居中式 **立规矩编辑器**（改动输入自动标过期防误存）。
 - **算力 100% 归你自己**：日常拦截、回测、证据核验、缩窄与体检全程 **0 Token、纯本地免费运行**；只有离线挖规矩或翻译新规矩时，自由接入你自己的 OpenAI 兼容 API（DeepSeek / 通义 / Ollama 等）或复用本机已登录 CLI，外发前自动打码密钥、邮箱与本机路径。
 - **专治 AI 客户端频繁更新改字段（`scar doctor`）**：
@@ -93,14 +93,16 @@
 
 ---
 
-## 支持哪些 AI 编程工具？（原生覆盖“御三家” + Qoder）
+## 支持哪些 AI 编程工具？（原生覆盖六大生态）
 
-| 客户端 | v1.2 状态 | 你能直接获得的原生能力 |
+| 客户端 | v1.2.1 状态 | 你能直接获得的原生能力 |
 |---|---|---|
 | **Claude Code**（Anthropic） | ✅ 完整支持 | 实时 Hook 拦截与轻提醒 · 历史会话挖掘 · 无损按标签挂载卸载 |
 | **ChatGPT 桌面端 / Codex CLI**（OpenAI） | ✅ 完整支持 | 已实测 Codex `0.180`（与 ChatGPT 桌面端 Codex 共用 `.codex/hooks.json`）· 实时 Hook 拦截与提醒 · 多文件 `apply_patch` · `code_mode` 历史导入 |
 | **Google Antigravity**（Gemini） | ✅ 完整支持 | 原生 `hooks.json` 严格协议适配 · 历史全量解析 · 能力矩阵诚实声明 |
+| **DeepSeek Harness (DSH)** | ✅ 完整支持 | 原生 Cordis ESM 插件（支持 `desktop`/`headless`/`home` 多 profile 与无损 YAML 挂载）· 已实机通过 `DS-V4.1Flash-1214` E2E · 后台/超时 `pwsh` 严格防假成功 · PTC 嵌套调用与 v4 `.jsonl.zstd` 导入 |
 | **Qoder CLI** | ✅ 完整支持 | 实时 Hook 拦截与轻提醒 · 历史会话挖掘 · 无损按标签挂载卸载 |
+| **Cursor**（IDE / Agent CLI） | ✅ 原生接入 | 原生 `~/.cursor/hooks.json` v1 扁平挂载 · exit-0 JSON 协议 · JSON 字符串 `tool_output` / 后台 Shell 防护 · `agent-transcripts` 历史导入器 |
 | **自定义 Python Agent** | ✅ 内置示例 | 50 行 `@guard` 装饰器直接复用同一套门禁引擎 |
 
 ---
@@ -109,18 +111,18 @@
 
 我们把 **今天已经测通可用的能力** 和 **下一阶段的自进化路线** 划分得清清楚楚，不画空饼、不混淆现状：
 
-### ✅ `v1.2.0` · 已上线（Live Now）
-- 跨端历史会话挖掘（覆盖御三家 **Claude Code / ChatGPT 桌面端 Codex / Google Antigravity (Gemini)** 及 **Qoder CLI**）与 `AGENTS.md` 关联体检
+### ✅ `v1.2.1` · 已上线（Live Now）
+- 跨端历史会话挖掘（覆盖御三家 **Claude Code / ChatGPT 桌面端 Codex / Google Antigravity (Gemini)**、**DeepSeek Harness (DSH)**、**Qoder CLI** 与 **Cursor**）与 `AGENTS.md` 关联体检
 - 0 元时间切分历史回测（`≥2` 会话复发门槛）与一句话立规矩（`scar pin`）
 - 带状态门禁引擎（顺序闸、死循环熔断、暂停锁定、命令行重定向双防、`applies_when` 场景隔离，以及单调排除原语 `exclude_path_globs` / `exclude_cwd_globs` / `exclude_command_regex`）
 - **证据链回溯（`scar explain` & `GET /api/explain`）**：只读 5 步核验依据、事件前缀秒查、409 多候选消歧与脱敏事件时间轴
 - **0 元单调安全缩窄与回滚（`scar refine`）**：基于已确认误拦生成 4 类确定性缩窄方案（严格保证原外新增命中为 0），自动备份至 `gate_history/`、`refinements.jsonl` 留档并支持一键 `--rollback`
-- **桌面级本地控制台（`scar ui`）与静态 HTML 战报（`report.py`）**：专属 `Scargate` 矢量图标与艺术字、主/子菜单侧栏、数据驱动穿闸图与四端总线图、`Ctrl+K` 命令面板、证据时间轴抽屉、严格 CSP Nonce + 纯 Cookie 鉴权
+- **桌面级本地控制台（`scar ui`）与静态 HTML 战报（`report.py`）**：专属 `Scargate` 矢量图标与艺术字、主/子菜单侧栏、数据驱动穿闸图与动态客户端轮盘、`Ctrl+K` 命令面板、证据时间轴抽屉、严格 CSP Nonce + 纯 Cookie 鉴权
 - 三轨抗噪分流 + 严格 5 条件 `Verified Saves` + 滑动窗口自动退役 + `scar doctor` 三层防版本漂移
 
 ### 🔜 `v1.3 – v1.5` · 即将推出（Coming Soon）
 - **Skill 恢复技能沉淀**：把“被拦下后 AI 反复用同一套有效步骤修好”的排障路径，提炼成极简按需微指南，下次拦截时直接附带递给 AI，减少来回摸索轮数。
-- **跨端配置同步**：在四个客户端间同步前，预览规则变更和各端的能力差异。
+- **跨端配置同步**：在六个客户端间同步前，预览规则变更和各端的能力差异。
 
 ### 🔮 `v2.0` · 探索中（Exploring）
 - **团队签名门禁包市场**：按后端工程、ML/GPU 训练卫生、安全合规等场景，一键安装带内容哈希签名的 `.scargate` 规则包。
@@ -131,11 +133,11 @@
 
 ## 别背任何命令——把安装交给你的 AI 助手
 
-可以把下面这句话发给 **Claude Code / ChatGPT 桌面端（Codex）/ Google Antigravity（Gemini）/ Qoder CLI**。
+可以把下面这句话发给 **Claude Code / ChatGPT 桌面端（Codex）/ Google Antigravity（Gemini）/ DeepSeek Harness (DSH) / Qoder CLI / Cursor**。
 
 > **“帮我从 `github.com/Dan-0316/scargate` 安装 `scargate`，先跑一遍 `scar doctor` 自检和只读的 `scar audit` 看看我历史里反复踩过哪些坑，再打开本地控制台给我看一眼；在我亲自确认前，不要开启硬拦截。”**
 
-想看更详细的图文功能图鉴？请直接打开 👉 [**《scargate v1.2 完整用户手册》**](./docs/USER_MANUAL_ZH.md) 或 [**📕 6 页编辑风 PDF 产品画册（v1.2）**](./docs/scargate_v1.2_brochure_zh.pdf)。
+想看更详细的图文功能图鉴？请直接打开 👉 [**《scargate v1.2.1 完整用户手册》**](./docs/USER_MANUAL_ZH.md) 或 [**📕 6 页编辑风 PDF 产品画册（v1.2.1）**](./docs/scargate_v1.2_brochure_zh.pdf)。
 
 ---
 

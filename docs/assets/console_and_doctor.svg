@@ -99,7 +99,7 @@
       <line x1="0" y1="0" x2="414" y2="0" stroke="#0D1116" stroke-width="1.4"/>
       <text x="0" y="29" font-family="Georgia, serif" font-size="19" fill="#0D1116">02</text>
       <text x="34" y="28" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="16" font-weight="600" fill="#0D1116">0 元合成拦截自检与能力矩阵</text>
-      <text x="34" y="52" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">向全部 4 个客户端喂入合成违规输入验证真拦下；</text>
+      <text x="34" y="52" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">向全部 6 个客户端喂入合成违规输入验证真拦下；</text>
       <text x="34" y="73" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#64748B">诚实标明支持与不支持边界，绝不静默失效。</text>
     </g>
 

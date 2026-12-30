@@ -425,20 +425,44 @@ def cmd_mode(args: argparse.Namespace) -> int:
 
 def cmd_init(args: argparse.Namespace) -> int:
     sdir = default_state_dir()
-    mode = "enforce" if args.enforce else "shadow"
     proj = Path(args.project) if args.project else None
-    compiled_path, merged, warns = compile_gates(
-        sdir, project_dir=proj, client_modes={canonicalize_client(args.client): mode}
-    )
+    client_canon = canonicalize_client(args.client)
+
+    # P1-G: Validate and mount target config FIRST so a failed mount NEVER mutates existing client_modes!
     res = mount_hooks(
         args.client,
         state_dir=sdir,
         project_dir=proj,
         config_path=Path(args.config_path) if args.config_path else None,
+        profile=getattr(args, "profile", None) or None,
+    )
+
+    compiled_file = sdir / "compiled_gates.json"
+    existing_modes: dict[str, str] = {}
+    if compiled_file.exists():
+        try:
+            existing_modes = dict((json.loads(compiled_file.read_text(encoding="utf-8-sig")).get("client_modes") or {}))
+        except (OSError, ValueError):
+            existing_modes = {}
+
+    if args.enforce:
+        mode = "enforce"
+    elif args.shadow:
+        mode = "shadow"
+    elif client_canon in existing_modes:
+        mode = existing_modes[client_canon]
+    else:
+        mode = "shadow"
+
+    prev_mode = existing_modes.get(client_canon)
+    compiled_path, merged, warns = compile_gates(
+        sdir, project_dir=proj, client_modes={client_canon: mode}
     )
     print(f"Mounted scargate ({mode} mode) to {res['client']} -> {res['config_path']}")
+    if prev_mode and prev_mode != mode:
+        print(f"  [notice] Updated shared mode for '{client_canon}': {prev_mode} -> {mode}")
     print(f"Compiled {len(merged)} gates to {compiled_path}")
-    _print_warnings(warns)
+    _print_warnings(list(warns) + list(res.get("warnings") or []))
     return 0
 
 
@@ -448,6 +472,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         args.client,
         project_dir=proj,
         config_path=Path(args.config_path) if args.config_path else None,
+        profile=getattr(args, "profile", None) or None,
     )
     print(f"Unmounted {res['removed']} scargate hook entries from {res['config_path']} (user settings preserved).")
     return 0
@@ -493,9 +518,14 @@ def cmd_status(args: argparse.Namespace) -> int:
     )
     print("Detected clients:")
     for c in detect_clients():
+        cfg_display = c["config_path"]
+        if c["client"] == "dsh" and isinstance(c.get("profiles"), dict):
+            mounted_profs = [k for k, v in c["profiles"].items() if v.get("mounted")]
+            if mounted_profs:
+                cfg_display = ", ".join(f"{k}:{c['profiles'][k]['config_path']}" for k in mounted_profs)
         print(
             f"  - {c['client']:<11} [{c['support_level']:<12}] installed={c['installed']} "
-            f"mounted={c['mounted']} mode={data.get('client_modes', {}).get(c['client'], mode)} config={c['config_path']}"
+            f"mounted={c['mounted']} mode={data.get('client_modes', {}).get(c['client'], mode)} config={cfg_display}"
         )
     return 0
 
@@ -618,17 +648,27 @@ def build_parser() -> argparse.ArgumentParser:
     pmd.set_defaults(func=cmd_mode)
 
     pi = sub.add_parser("init", help="Idempotently mount scargate hooks (defaults to --shadow)")
-    pi.add_argument("--client", choices=("qoder", "claude", "antigravity", "agy", "codex"), default="qoder")
+    pi.add_argument(
+        "--client",
+        choices=("qoder", "claude", "antigravity", "agy", "codex", "dsh", "deepseek", "deepseek-harness", "deepseek_harness", "cursor", "cursor-agent"),
+        default="qoder",
+    )
     pi.add_argument("--shadow", action="store_true")
     pi.add_argument("--enforce", action="store_true")
     pi.add_argument("--project", default="")
     pi.add_argument("--config-path", default="")
+    pi.add_argument("--profile", choices=("desktop", "headless", "home"), default="")
     pi.set_defaults(func=cmd_init)
 
     pu = sub.add_parser("uninstall", help="Losslessly remove only scargate-managed hook entries")
-    pu.add_argument("--client", choices=("qoder", "claude", "antigravity", "agy", "codex"), default="qoder")
+    pu.add_argument(
+        "--client",
+        choices=("qoder", "claude", "antigravity", "agy", "codex", "dsh", "deepseek", "deepseek-harness", "deepseek_harness", "cursor", "cursor-agent"),
+        default="qoder",
+    )
     pu.add_argument("--project", default="")
     pu.add_argument("--config-path", default="")
+    pu.add_argument("--profile", choices=("desktop", "headless", "home"), default="")
     pu.set_defaults(func=cmd_uninstall)
 
     pt = sub.add_parser("trust", help="Trust project `.scargate/gates/` by content hash")

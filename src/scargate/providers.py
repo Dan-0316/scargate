@@ -79,14 +79,53 @@ class OpenAICompatibleProvider(LLMProvider):
         return str((choices[0].get("message") or {}).get("content") or "")
 
 
-def discover_local_cli_binary(cli_kind: str) -> str | None:
-    """Locate local installed CLI binary cleanly without probing undocumented services."""
-    kind = cli_kind.lower().strip()
-    in_path = shutil.which(kind)
-    if in_path:
-        return in_path
+def safe_which(binary_name: str) -> str | None:
+    """Resolve executable on PATH while strictly excluding CWD and relative PATH entries.
 
+    Note: Python's `shutil.which` unconditionally prepends `os.curdir` on Windows, so we
+    probe sanitized absolute PATH directories directly instead of delegating to `shutil.which`.
+    """
+    name = (binary_name or "").strip()
+    if not name or os.path.dirname(name):
+        return None
+    raw_path = os.environ.get("PATH") or ""
+    cwd_norm = os.path.normcase(os.path.abspath(os.getcwd()))
+    safe_dirs: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned or not os.path.isabs(cleaned):
+            continue
+        if os.path.normcase(os.path.abspath(cleaned)) == cwd_norm:
+            continue
+        safe_dirs.append(cleaned)
+    if not safe_dirs:
+        return None
+
+    if os.name == "nt":
+        pathext_raw = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+        exts = [e.strip() for e in pathext_raw.split(os.pathsep) if e.strip()]
+        has_ext = any(name.lower().endswith(e.lower()) for e in exts)
+        names = [name] if has_ext else [name + e for e in exts]
+        for d in safe_dirs:
+            for cand_name in names:
+                cand = os.path.join(d, cand_name)
+                if os.path.isfile(cand):
+                    return cand
+        return None
+
+    for d in safe_dirs:
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def discover_local_cli_binary(cli_kind: str) -> str | None:
+    """Locate local installed CLI binary cleanly without probing CWD or undocumented services."""
+    kind = cli_kind.lower().strip()
     home = Path.home()
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+
     codex_cands: list[Path] = []
     winapps = Path(r"C:\Program Files\WindowsApps")
     if winapps.exists():
@@ -99,16 +138,30 @@ def discover_local_cli_binary(cli_kind: str) -> str | None:
             pass
     codex_cands.append(home / ".codex" / ".sandbox-bin" / "codex.exe")
 
+    dsh_cands = [
+        local_app / "Programs" / "DeepSeek Harness" / "resources" / "runtime" / "cli" / "bin" / "dsh.cmd",
+        local_app / "Programs" / "DeepSeek Harness" / "resources" / "runtime" / "cli" / "bin" / "dsh",
+        Path("/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"),
+    ]
+    cursor_cands = [
+        local_app / "cursor-agent" / "cursor-agent.cmd",
+        local_app / "Programs" / "cursor" / "resources" / "app" / "bin" / "cursor.cmd",
+        Path("/Applications/Cursor.app/Contents/Resources/app/bin/cursor"),
+    ]
+
     candidates: dict[str, list[Path]] = {
         "qodercli": [home / ".qoder" / "bin" / "qodercli" / "qodercli.exe"],
         "claude": [home / ".local" / "bin" / "claude.exe", home / "AppData" / "Roaming" / "npm" / "claude.cmd"],
         "codex": codex_cands,
         "agy": [home / ".local" / "bin" / "agy.exe"],
+        "dsh": dsh_cands,
+        "cursor-agent": cursor_cands,
     }
+    # Prefer known absolute install locations first (prevents CWD/PATH shadowing)
     for cand in candidates.get(kind, []):
         if cand.exists():
             return str(cand)
-    return None
+    return safe_which(kind)
 
 
 class LocalCLIProvider(LLMProvider):

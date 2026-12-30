@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scargate"
-version = "1.2.0"
+version = "1.2.1"
 description = "Turn every AI coding agent correction into a backtested, executable, auto-retiring hook gate."
 readme = "README.md"
 license = {text = "MIT"}
@@ -13,7 +13,8 @@ dependencies = []
 
 [project.optional-dependencies]
 yaml = ["PyYAML>=6.0"]
-dev = ["pytest>=7.4", "PyYAML>=6.0"]
+dsh = ["zstandard>=0.22"]
+dev = ["pytest>=7.4", "PyYAML>=6.0", "zstandard>=0.22"]
 
 [project.scripts]
 scar = "scargate.cli:main"

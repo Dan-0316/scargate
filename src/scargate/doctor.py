@@ -19,7 +19,12 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from scargate.adapters import _atomic_write_text, detect_clients
+from scargate.adapters import (
+    _atomic_write_text,
+    _prepare_dsh_host_yaml,
+    _strip_dsh_scargate_blocks,
+    detect_clients,
+)
 from scargate.dsl import compile_gates, load_gates_dir, save_gate, summarize_client_compatibility
 from scargate.hook_runtime import (
     BUILTIN_TOOL_NAMES,
@@ -31,6 +36,7 @@ from scargate.hook_runtime import (
     load_client_overrides,
     normalize_hook_payload,
 )
+from scargate.importers.dsh import scan_dsh_sessions_diagnostics
 from scargate.lifecycle import _read_jsonl
 from scargate.providers import LLMProvider
 
@@ -44,7 +50,7 @@ Never output Python code, shell commands, or prose. Output ONLY one JSON object 
   "reason": "short explanation",
   "patch": {
     "clients": {
-      "<qoder|claude|antigravity|codex>": {
+      "<qoder|claude|antigravity|codex|dsh|cursor>": {
         "command_keys": ["optional new arg key names holding shell commands"],
         "path_keys": ["optional new arg key names holding file paths"],
         "tool_aliases": {"RawToolName": "shell|edit|write|read|search|browser|cua|js"}
@@ -110,11 +116,39 @@ def run_synthetic_client_selftest(client: str) -> dict[str, Any]:
             )
             return {"client": c, "ok": ok, "detail": detail}
 
+        if c == "cursor":
+            payload = {
+                "conversation_id": "doctor-test",
+                "cwd": td,
+                "workspace_roots": [td],
+                "hook_event_name": "preToolUse",
+                "tool_name": "Write",
+                "tool_use_id": "tu_cur_1",
+                "tool_input": {"file_path": ".env"},
+            }
+            rc, out, err = handle_hook_invocation(c, "preToolUse", json.dumps(payload), state_dir=sdir)
+            try:
+                parsed = json.loads(out)
+            except Exception as exc:
+                return {"client": c, "ok": False, "detail": f"Invalid Cursor JSON stdout: {exc}"}
+            ok = (
+                rc == 0
+                and parsed.get("permission") == "deny"
+                and "doctor-selftest-env-deny" in str(parsed.get("agent_message") or "")
+                and not err
+            )
+            detail = (
+                "PASS (exit=0, permission=deny JSON stdout)"
+                if ok
+                else f"FAIL (rc={rc}, out={out[:100]}, err={err[:80]})"
+            )
+            return {"client": c, "ok": ok, "detail": detail}
+
         payload = {
             "session_id": "doctor-test",
             "cwd": td,
             "hook_event_name": "PreToolUse",
-            "tool_name": "Edit",
+            "tool_name": "edit" if c == "dsh" else "Edit",
             "tool_use_id": "tu_doc_1",
             "tool_input": {"file_path": ".env"},
         }
@@ -235,7 +269,14 @@ def _verify_patch_against_drift(overrides: dict[str, Any], drift_rows: list[dict
 def _preserves_builtin_fields(overrides: dict[str, Any]) -> bool:
     for client, cfg in overrides["clients"].items():
         args = {key: "unrelated" for key in cfg["command_keys"] + cfg["path_keys"]}
-        shell, edit = ("run_command", "edit_file") if client == "antigravity" else ("Bash", "Edit")
+        if client == "antigravity":
+            shell, edit = "run_command", "edit_file"
+        elif client == "dsh":
+            shell, edit = "pwsh", "edit"
+        elif client == "cursor":
+            shell, edit = "Shell", "StrReplace"
+        else:
+            shell, edit = "Bash", "Edit"
         for key in DEFAULT_COMMAND_KEYS:
             ev = _synthetic_event(client, "PreToolUse", shell, {**args, key: "pytest -q"}, overrides)
             if ev["tool"] != "shell" or ev["command"] != "pytest -q":
@@ -315,9 +356,30 @@ def repair_drift_with_llm(state_dir: Path, provider: LLMProvider, *, apply: bool
 def run_doctor(state_dir: Path, *, project_dir: Path | None = None) -> dict[str, Any]:
     """Run full 0-LLM health check: clients, versions, synthetic deny self-tests, capabilities, drift."""
     clients_info = detect_clients()
+    dsh_plugin_path = state_dir / "bin" / "scargate-dsh-plugin.mjs"
+    dsh_diag = scan_dsh_sessions_diagnostics()
     for ci in clients_info:
         ci["version"] = _probe_binary_version(ci.get("binary"))
         ci["selftest"] = run_synthetic_client_selftest(ci["client"])
+        if ci["client"] == "dsh":
+            ci["plugin_path"] = str(dsh_plugin_path)
+            ci["plugin_exists"] = dsh_plugin_path.is_file()
+            ci["zstd"] = dsh_diag
+            yaml_checks: dict[str, str] = {}
+            for pname, pinfo in (ci.get("profiles") or {}).items():
+                pfile = Path(pinfo["config_path"])
+                if not pfile.exists():
+                    yaml_checks[pname] = "absent"
+                    continue
+                try:
+                    raw = pfile.read_text(encoding="utf-8-sig")
+                    eol = "\r\n" if "\r\n" in raw else "\n"
+                    cleaned, _ = _strip_dsh_scargate_blocks(raw)
+                    _prepare_dsh_host_yaml(cleaned, eol)
+                    yaml_checks[pname] = "ok"
+                except (OSError, ValueError) as exc:
+                    yaml_checks[pname] = f"invalid:{exc}"
+            ci["yaml_checks"] = yaml_checks
 
     gates = load_gates_dir(state_dir / "gates", scope="global")
     if project_dir is not None:
@@ -351,6 +413,22 @@ def render_doctor_terminal(report: dict[str, Any]) -> str:
             f"mounted={str(c['mounted']):<5} selftest={'OK' if st['ok'] else 'FAIL'}{ver}"
         )
         lines.append(f"      {st['detail']}")
+        if c["client"] == "dsh":
+            profs = c.get("profiles") or {}
+            ychk = c.get("yaml_checks") or {}
+            prof_summary = ", ".join(
+                f"{k}={v.get('mount_state', 'none')}(yaml:{ychk.get(k, 'n/a')})" for k, v in profs.items()
+            )
+            z = c.get("zstd") or {}
+            dec = z.get("decoder") or {}
+            lines.append(
+                f"      profiles: {prof_summary} | plugin_file={c.get('plugin_exists')} | "
+                f"zstd={dec.get('backend', 'none')} (v4={z.get('v4_files', 0)}, failed={z.get('failed_files', 0)})"
+            )
+            if c.get("manual_entry_detected"):
+                lines.append("      [warn] unmanaged manual scargate-hooks entry detected; cannot auto-uninstall safely")
+            if c.get("malformed_markers_detected"):
+                lines.append("      [warn] malformed scargate-managed markers detected in a DSH cordis.patch.yml")
 
     lines.append("")
     lines.append(f"  [Runtime Health] hook_errors={report['error_count']} | schema_drift={report['drift_count']} | overrides={report['has_overrides']}")

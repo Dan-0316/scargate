@@ -85,9 +85,9 @@
 
     <!-- Stage 1: v1.2 Live -->
     <circle cx="9" cy="52" r="6.5" fill="#0D6E6E"/>
-    <text x="28" y="48" font-family="Inter, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1" fill="#0D6E6E">v1.2 · LIVE NOW</text>
+    <text x="28" y="48" font-family="Inter, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1" fill="#0D6E6E">v1.2.1 · LIVE NOW</text>
     <text x="28" y="70" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="16" font-weight="600" fill="#0D1116">个人闭环护栏 · 证据回溯 · 安全缩窄</text>
-    <text x="28" y="92" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.2" fill="#475569">覆盖御三家：Claude / ChatGPT Codex / Antigravity (Gemini) + Qoder</text>
+    <text x="28" y="92" font-family="Inter, 'PingFang SC', sans-serif" font-size="11.8" fill="#475569">Claude / Codex / Antigravity / DeepSeek (DSH) / Qoder / Cursor</text>
     <text x="28" y="112" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#64748B">已上线桌面级控制台、scar explain 与 scar refine</text>
 
     <!-- Stage 2: v1.3-v1.5 Coming Soon -->
@@ -95,7 +95,7 @@
     <text x="28" y="176" font-family="Inter, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1" fill="#0D1116">v1.3 – v1.5 · COMING SOON</text>
     <text x="28" y="198" font-family="'Noto Serif SC', 'PingFang SC', serif" font-size="16" font-weight="600" fill="#0D1116">Skill 恢复技能沉淀与跨端配置同步</text>
     <text x="28" y="220" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">· 高频修错步骤提炼为按需恢复微指南</text>
-    <text x="28" y="240" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">· 四端能力差异预览与跨端配置同步</text>
+    <text x="28" y="240" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#475569">· 六端能力差异预览与跨端配置同步</text>
     <text x="28" y="260" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.8" fill="#64748B">· 拦截附带定向排障建议减少试错轮数</text>
 
     <!-- Stage 3: v2.0 Vision -->

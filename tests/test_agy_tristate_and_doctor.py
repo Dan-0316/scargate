@@ -499,7 +499,7 @@ def test_drift_capture_doctor_selftests_and_validated_llm_override_repair(tmp_pa
 
     # 6. Full doctor report runs cleanly
     doc = run_doctor(sdir)
-    assert len(doc["clients"]) == 4
+    assert {"qoder", "claude", "antigravity", "codex", "dsh"}.issubset({c["client"] for c in doc["clients"]})
     assert doc["has_overrides"] is True
 
 

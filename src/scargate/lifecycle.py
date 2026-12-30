@@ -126,6 +126,8 @@ def _approval_event(original: dict, following: list[dict]) -> dict | None:
             if event.get("kind") == "pre_tool":
                 return None  # Reused ID, no unambiguous result for the original request.
             if event.get("kind") == "post_tool":
+                if event.get("approval_decision") == "approved":
+                    return event
                 return event if _successful_post(event) else None
     # Legacy clients without IDs can only prove an adjacent, identical operation.
     if not following or (call_id and normalized_tool_use_id(following[0])):
@@ -253,7 +255,10 @@ def _intervention_evidence(
         checks.append({"key": key, "passed": passed, "detail": detail, "event_id": ev.get("event_id") if ev else None})
 
     if approval:
-        check("blocked", False, "确认后工具已成功执行", approval)
+        if approval.get("outcome") == "ok":
+            check("blocked", False, "确认后工具已成功执行", approval)
+        else:
+            check("blocked", False, "用户已批准放行（工具后续执行未成功）", approval)
     elif blocked:
         check("blocked", True, "门禁拒绝执行" if decision == "deny" else "请求确认后未见批准执行", row)
     else:

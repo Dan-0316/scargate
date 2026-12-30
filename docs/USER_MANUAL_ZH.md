@@ -1,18 +1,20 @@
-# `scargate v1.2` 人类用户手册（图文功能图鉴）
+# `scargate v1.2.1` 人类用户手册（图文功能图鉴）
 
 > **想翻阅纸质排版画册？** 👉 [**打开 6 页编辑风 PDF 产品画册 (`scargate_v1.2_brochure_zh.pdf`)**](./scargate_v1.2_brochure_zh.pdf)
 
-<img src="./assets/hero_banner.svg" alt="scargate v1.2 架构封面图" width="100%" />
+<img src="./assets/hero_banner.svg" alt="scargate v1.2.1 架构封面图" width="100%" />
 
 > **这份手册只写给“人”看，不堆命令行参数。**
-> 这份手册介绍从影子观察到启用门禁的流程。四个客户端可以分别选择执行模式。
+> 这份手册介绍从影子观察到启用门禁的流程。六个客户端可以分别选择执行模式，控制台轮盘仅自动展示本机已安装的客户端，且仅在用户同意开启强制生效后点亮连接。
 
-| 客户端 | 支持状态 | 已验证能力 |
+| 客户端 | 支持状态 | 原生能力 |
 |---|---|---|
 | **Claude Code**（Anthropic） | ✅ 完整支持 | 实时拦截、轻提醒、历史导入 |
 | **ChatGPT 桌面端 / Codex CLI**（OpenAI） | ✅ 完整支持 | 已实测 Codex `0.180`（与 ChatGPT 桌面端 Codex 共用 `.codex/hooks.json`），支持实时 Hook、多文件补丁及 `code_mode` 历史导入 |
 | **Google Antigravity**（Gemini） | ✅ 完整支持 | 原生 Hook、会话提醒、历史导入。工具结束后缺失的标准输出按未知处理 |
+| **DeepSeek Harness (DSH)** | ✅ 完整支持 | 原生 Cordis ESM 插件（`desktop`/`headless`/`home` 多 profile 与无损 YAML 挂载）、已实机通过 `DS-V4.1Flash-1214` E2E、后台/超时 `pwsh` 防假成功、PTC 嵌套调用与 v4 `.jsonl.zstd` 历史导入 |
 | **Qoder CLI** | ✅ 完整支持 | 实时拦截、轻提醒、历史导入 |
+| **Cursor**（IDE / Agent CLI） | ✅ 原生接入 | 原生 `hooks.json` v1 扁平挂载、exit-0 JSON 协议、JSON 字符串 `tool_output` / 后台 Shell 判定与 `agent-transcripts` 历史导入器 |
 
 接入客户端与调用它翻译规则是两项独立功能。用 Codex CLI 或 Google Antigravity (Gemini) 翻译时，尚未验证工具调用已完全禁用。请先检查权限和输入内容。
 
@@ -37,7 +39,7 @@
 **解决什么痛点**：你隐约觉得“AI 老在某几件事上犯傻”，但说不清具体踩了多少次；或者仓库里躺着一大篇规范文档，根本不知道哪些真起作用了。
 
 **你能看到什么**：
-- 只读扫描你本机现有的 **Claude Code（Anthropic）/ ChatGPT 桌面端 Codex（OpenAI）/ Google Antigravity（Gemini）/ Qoder CLI** 对话记录（绝不改动原文件）；
+- 只读扫描你本机现有的 **Claude Code / ChatGPT 桌面端 Codex / Google Antigravity / DeepSeek Harness (DSH) / Qoder CLI / Cursor** 对话记录（绝不改动原文件）；
 - 自动揪出三类高价值信号：**你反复出言纠正的瞬间**、**你亲手拒绝执行的操作**、**AI 连续报错 ≥3 次的死循环**；
 - 给你的 `AGENTS.md` 出一张 **红黄绿体检矩阵**：
   - **绿灯**：已经编译成可执行硬门禁，有真闸门兜底；
@@ -114,10 +116,10 @@
 <img src="./assets/console_and_doctor.svg" alt="按需本地控制台与三层防版本漂移" width="100%" />
 
 - **零常驻桌面软件质感控制台**：平时写代码后台零进程；按需呼出纯本地控制台（仅监听 `127.0.0.1` 随机端口 + 一次性启动令牌换取 `HttpOnly; SameSite=Strict` Cookie + 严格脚本/样式 CSP Nonce，零 `innerHTML` 与零外部请求），关掉即零残留，也支持一键导出同款设计的单文件离线 HTML 战报：
-  1. **总览艺术看板**：深矿蓝数据驱动矢量穿闸图（直观展示真实合规恢复比例）、单坐标系纯 SVG 四端客户端总线图、45° 斜切训练/留出回测双色条形图、15 片精密金属闸片预算刻度，子菜单可查看完整核验样例与历史纠偏；
+  1. **总览艺术看板**：深矿蓝数据驱动矢量穿闸图（直观展示真实合规恢复比例）、动态检测纯 SVG 客户端轮盘（仅展示本机已安装的客户端，用户同意强制生效后才点亮连接，其余保持灰色）、45° 斜切训练/留出回测双色条形图、15 片精密金属闸片预算刻度，子菜单可查看完整核验样例与历史纠偏；
   2. **门禁管理与缩窄**：左侧子菜单直接按 `已启用 / 观察中 / 待确认 / 已退役` 筛选（支持 `↑/↓` 键盘切换），详情页集成模式切换、降级建议与单方案缩窄审查；
   3. **居中「立规矩」编辑器**：敲一句大白话（`Ctrl+Enter`）→ 1 秒回放本机历史命中现场 → 确认保存；修改输入会自动标过期防止误存，子菜单直达 `AGENTS.md` 关联体检与个人偏好；
-  4. **客户端与运行诊断**：4 行可展开列表一键复制路径与挂载/卸载命令，并支持全局 **`Ctrl+K` 命令与事件 ID 秒查面板** 与 **540px 侧滑证据时间轴抽屉**。
+  4. **客户端与运行诊断**：6 行可展开列表一键复制路径与挂载/卸载命令，并支持全局 **`Ctrl+K` 命令与事件 ID 秒查面板** 与 **540px 侧滑证据时间轴抽屉**。
 - **客户端频繁更新也不怕断链（三层防漂移）**：
   1. **行车安全气囊（热路径 0 LLM）**：客户端新版改字段名时自动安全放行，绝不卡死编辑器，仅记录脱敏键名结构到 `drift.jsonl`；
   2. **0 元合成自检与能力矩阵**：向所有客户端喂入合成违规输入验证真能拦住，并诚实声明能力边界；
@@ -155,5 +157,5 @@ v1.2 已经把“读历史 → 0 元回测 → 毫秒拦截 → 证据链核验 
 `scar trust .` 只批准当前项目 `.scargate/gates/` 下的规则。它与 Codex 对项目目录及 Hook 定义的信任相互独立。
 
 **Q4：我想试一下，怎么装最省事？**
-可以把下面这句话发给 **Claude Code / ChatGPT 桌面端（Codex）/ Google Antigravity（Gemini）/ Qoder CLI**。
+可以把下面这句话发给 **Claude Code / ChatGPT 桌面端（Codex）/ Google Antigravity（Gemini）/ DeepSeek Harness (DSH) / Qoder CLI / Cursor**。
 > **“帮我从 `github.com/Dan-0316/scargate` 安装 `scargate`，先跑一遍 `scar doctor` 自检和只读的 `scar audit` 看看我历史里反复踩过哪些坑，再打开本地控制台给我看一眼；在我亲自确认前，不要开启硬拦截。”**

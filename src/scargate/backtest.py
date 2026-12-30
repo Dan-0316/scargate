@@ -10,6 +10,7 @@ from scargate.hook_runtime import (
     TRI_MATCHED,
     TRI_NOT_MATCHED,
     TRI_UNKNOWN,
+    _walk_specs,
     canonicalize_client,
     check_gate_client_compatibility,
     evaluate_gate_tri,
@@ -65,6 +66,25 @@ def temporal_split_sessions(
     return train, holdout, cutoff
 
 
+def _gate_observable_on_session(gate: dict[str, Any], sess: dict[str, Any]) -> bool:
+    """Check whether a session's offline transcript actually recorded the event phases `gate` needs (P1-M)."""
+    obs = sess.get("observed_capabilities")
+    if obs is None:
+        return True
+    obs_set = set(obs)
+    for req in gate.get("requires_events") or []:
+        if req == "post_tool_failure" and ("post_tool_failure" in obs_set or "post_tool" in obs_set):
+            continue
+        if req not in obs_set:
+            return False
+    for sp in _walk_specs(gate):
+        kind = sp.get("kind")
+        kinds = {kind} if isinstance(kind, str) and kind else (set(kind) if isinstance(kind, list) else set())
+        if "post_tool" in kinds and "post_tool" not in obs_set:
+            return False
+    return True
+
+
 def backtest_gate_on_sessions(
     gate: dict[str, Any],
     sessions: list[dict[str, Any]],
@@ -88,7 +108,7 @@ def backtest_gate_on_sessions(
     for sess in sessions:
         evs = sess.get("events") or []
         client = sess.get("client") or (evs[0].get("client") if evs else "")
-        if not check_gate_client_compatibility(gate, client)[0]:
+        if not check_gate_client_compatibility(gate, client)[0] or not _gate_observable_on_session(gate, sess):
             unsupported += 1
             n_unknown += 1
             continue

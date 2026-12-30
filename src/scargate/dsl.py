@@ -108,7 +108,7 @@ def _validate_spec(spec: Any, path: str, errors: list[str]) -> None:
                 errors.append(f"{field} must contain non-empty strings in the expected list or scalar format")
             elif key == "kind" and not set(values) <= {"pre_tool", "post_tool", "user_msg", "stop"}:
                 errors.append(f"{field} contains an unsupported event kind")
-            elif key == "outcome" and not set(values) <= {"ok", "fail", "blocked", "unknown", "unresolved_stop"}:
+            elif key == "outcome" and not set(values) <= {"ok", "fail", "blocked", "unknown", "incomplete", "unresolved_stop"}:
                 errors.append(f"{field} contains an unsupported outcome")
         elif key in ("args_regex", "command_regex", "exclude_command_regex", "text_regex", "not_text_regex"):
             if not isinstance(value, str) or not value.strip():
@@ -189,6 +189,8 @@ def validate_gate(gate: dict[str, Any]) -> list[str]:
             errors.append("action 'ask' is only supported on pre_tool events")
         if action == "deny" and not kinds.issubset({"pre_tool", "stop"}):
             errors.append("action 'deny' is only supported on pre_tool or stop events")
+        if action == "hint" and not kinds.issubset({"pre_tool", "post_tool", "user_msg"}):
+            errors.append("action 'hint' is only supported on pre_tool, post_tool, or user_msg events")
 
     if "resolved_by" in gate:
         _validate_spec(gate["resolved_by"], "resolved_by", errors)
@@ -415,26 +417,36 @@ def compile_gates(
 
 def summarize_client_compatibility(
     gates: list[dict[str, Any]],
-    clients: tuple[str, ...] = ("qoder", "claude", "antigravity", "codex"),
+    clients: tuple[str, ...] = ("qoder", "claude", "antigravity", "codex", "dsh", "cursor"),
 ) -> dict[str, list[dict[str, Any]]]:
     """Build per-client supported/unsupported gate matrix (honest reporting, never silent degradation)."""
     matrix: dict[str, list[dict[str, Any]]] = {}
     for client in clients:
         if client not in CLIENT_CAPABILITIES:
             continue
+        caps = CLIENT_CAPABILITIES[client]
         rows: list[dict[str, Any]] = []
         for g in gates:
             if g.get("state") == "retired":
                 continue
             ok, reasons = check_gate_client_compatibility(g, client)
-            rows.append(
-                {
-                    "gate_id": g.get("id", "unknown"),
-                    "state": g.get("state", "shadow"),
-                    "action": g.get("action", "hint"),
-                    "supported": ok,
-                    "reasons": reasons,
-                }
-            )
+            notes: list[str] = []
+            if ok and g.get("action") == "hint" and "pre_inline_hint" not in caps and "post_inline_hint" in caps:
+                cond = g.get("condition") or {}
+                trig = cond.get("match") if cond.get("type") == "match" else cond.get("trigger")
+                tk = (trig or {}).get("kind", "pre_tool")
+                tks = {tk} if isinstance(tk, str) else set(tk or ["pre_tool"])
+                if "pre_tool" in tks:
+                    notes.append("deferred to post-tool next-step context (post_inline_hint)")
+            row: dict[str, Any] = {
+                "gate_id": g.get("id", "unknown"),
+                "state": g.get("state", "shadow"),
+                "action": g.get("action", "hint"),
+                "supported": ok,
+                "reasons": reasons,
+            }
+            if notes:
+                row["notes"] = notes
+            rows.append(row)
         matrix[client] = rows
     return matrix
