@@ -58,7 +58,48 @@
     },
     aboutOpen: false,
     toastTimer: null,
+    toastPaused: false,
+    toastTone: '',
   };
+
+  const THEME_STORAGE_KEY = 'scargate-color-scheme';
+  const SUPPORTS_POPOVER = Object.hasOwn(HTMLElement.prototype, 'popover');
+
+  function supportsTopLayerExit() {
+    return Boolean(
+      window.CSS &&
+      typeof window.CSS.supports === 'function' &&
+      window.CSS.supports('overlay', 'auto') &&
+      window.CSS.supports('transition-behavior', 'allow-discrete')
+    );
+  }
+
+  function openModalDialog(dialog) {
+    if (!dialog) return;
+    dialog.removeAttribute('data-closing');
+    if (dialog.open) return;
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+    else dialog.setAttribute('open', '');
+  }
+
+  async function closeModalDialog(dialog) {
+    if (!dialog || !dialog.open) return;
+    if (dialog.hasAttribute('data-closing')) return;
+    if (!supportsTopLayerExit() && typeof dialog.getAnimations === 'function') {
+      dialog.setAttribute('data-closing', '');
+      const anims = dialog.getAnimations({ subtree: true });
+      if (anims.length > 0) {
+        await Promise.race([
+          Promise.allSettled(anims.map(function (a) { return a.finished; })),
+          new Promise(function (resolve) { setTimeout(resolve, 400); }),
+        ]);
+      }
+      if (!dialog.hasAttribute('data-closing')) return;
+      dialog.removeAttribute('data-closing');
+    }
+    if (typeof dialog.close === 'function') dialog.close();
+    else dialog.removeAttribute('open');
+  }
 
   /* ---------- Safe DOM & SVG Builders (zero raw HTML parsing) ---------- */
 
@@ -172,7 +213,7 @@
       if (action === 'ask') return '确认';
       return '拦截';
     }
-    const map = { shadow: '观察', candidate: '待确认', retired: '已退役', hint: '提醒' };
+    const map = { shadow: '观察', candidate: '待确认', approved: '已批准', retired: '已退役', hint: '提醒' };
     return map[mode] || String(mode || '');
   }
 
@@ -218,19 +259,78 @@
     return s.slice(0, 16) || '—';
   }
 
+  function dismissToast() {
+    const bar = document.getElementById('toast-bar');
+    if (!bar) return;
+    if (STATE.toastTimer) {
+      clearTimeout(STATE.toastTimer);
+      STATE.toastTimer = null;
+    }
+    STATE.toastPaused = false;
+    if (SUPPORTS_POPOVER && typeof bar.hidePopover === 'function') {
+      if (bar.matches(':popover-open')) {
+        try { bar.hidePopover(); } catch (_e) { /* ignore */ }
+      }
+    }
+    bar.classList.remove('is-open');
+  }
+
+  function scheduleToastDismiss() {
+    if (STATE.toastTimer) {
+      clearTimeout(STATE.toastTimer);
+      STATE.toastTimer = null;
+    }
+    if (STATE.toastTone === 'error' || STATE.toastTone === 'warn' || STATE.toastPaused) return;
+    STATE.toastTimer = setTimeout(function () {
+      const bar = document.getElementById('toast-bar');
+      if (bar && bar.contains(document.activeElement)) return;
+      dismissToast();
+    }, 3400);
+  }
+
+  function announceNotification(msg) {
+    if (typeof document.ariaNotify === 'function') {
+      try {
+        document.ariaNotify(String(msg || ''));
+        return;
+      } catch (_e) {
+        /* fallback to live region below */
+      }
+    }
+    const live = document.getElementById('toast-live');
+    if (live) {
+      live.textContent = '';
+      setTimeout(function () { live.textContent = String(msg || ''); }, 16);
+    }
+  }
+
   function showToast(msg, tone) {
     const bar = document.getElementById('toast-bar');
     if (!bar) return;
     if (STATE.toastTimer) clearTimeout(STATE.toastTimer);
+    STATE.toastTone = tone || '';
+    STATE.toastPaused = false;
     bar.className = 'local-toast' + (tone ? ' is-' + tone : '');
-    bar.hidden = false;
     setChildren(bar, [
       h('span', { text: msg }),
-      h('button', { type: 'button', className: 'btn-icon', dataset: { uiCmd: 'dismiss-toast' }, 'aria-label': '关闭提示' }, iconSvg('check')),
+      h('button', {
+        type: 'button',
+        className: 'btn-icon',
+        popovertarget: 'toast-bar',
+        popovertargetaction: 'hide',
+        dataset: { uiCmd: 'dismiss-toast' },
+        'aria-label': '关闭提示',
+      }, iconSvg('check')),
     ]);
-    if (tone !== 'error' && tone !== 'warn') {
-      STATE.toastTimer = setTimeout(function () { bar.hidden = true; }, 3200);
+    if (SUPPORTS_POPOVER && typeof bar.showPopover === 'function') {
+      if (!bar.matches(':popover-open')) {
+        try { bar.showPopover(); } catch (_e) { bar.classList.add('is-open'); }
+      }
+    } else {
+      bar.classList.add('is-open');
     }
+    announceNotification(msg);
+    scheduleToastDismiss();
   }
 
   async function apiGet(path) {
@@ -297,13 +397,26 @@
     }
   }
 
-  function applyTheme(theme) {
-    STATE.theme = theme;
+  function applyTheme(theme, persist) {
+    const norm = (theme === 'light' || theme === 'dark') ? theme : 'auto';
+    STATE.theme = norm;
     const root = document.documentElement;
-    if (theme === 'auto') root.removeAttribute('data-theme');
-    else root.setAttribute('data-theme', theme);
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (norm === 'auto') {
+      root.removeAttribute('data-theme');
+      if (meta) meta.setAttribute('content', 'light dark');
+    } else {
+      root.setAttribute('data-theme', norm);
+      if (meta) meta.setAttribute('content', norm);
+    }
+    if (persist) {
+      try {
+        if (norm === 'auto') localStorage.removeItem(THEME_STORAGE_KEY);
+        else localStorage.setItem(THEME_STORAGE_KEY, norm);
+      } catch (_e) { /* storage blocked */ }
+    }
     const lbl = document.getElementById('theme-label');
-    if (lbl) lbl.textContent = theme === 'auto' ? '自动' : (theme === 'dark' ? '深色' : '浅色');
+    if (lbl) lbl.textContent = norm === 'auto' ? '自动' : (norm === 'dark' ? '深色' : '浅色');
   }
 
   /* ---------- Bespoke Data-Driven SVG Graphics (zero fake charts) ---------- */
@@ -601,7 +714,7 @@
     if (shell) shell.classList.toggle('is-collapsed', STATE.sidebarCollapsed);
 
     const ver = document.getElementById('version-label');
-    if (ver) ver.textContent = 'v' + String(s.version || '1.3.0');
+    if (ver) ver.textContent = 'v' + String(s.version || '1.4.0');
 
     const gates = s.gates || [];
     const cntByState = { enforce: 0, shadow: 0, candidate: 0, retired: 0 };
@@ -694,6 +807,7 @@
       return Boolean(c.mounted && eff === 'enforce');
     }).length;
     const enforceCnt = gates.filter(function (g) { return g.state === 'enforce'; }).length;
+    const activePlaybooksCnt = (s.playbooks || []).filter(function (pb) { return pb.state === 'enforce' || pb.state === 'approved'; }).length;
     const budget = Number(s.max_enforce_budget || 15);
     const blocked = Number(t.blocked || 0);
     const saves = Number(t.verified_saves || 0);
@@ -789,6 +903,10 @@
                 h('button', { type: 'button', className: 'hero-mini-btn', dataset: { uiCmd: 'go', view: 'home:evidence' } }, [
                   h('div', { className: 'hero-mini-k', text: '命中拦截' }),
                   h('div', { className: 'hero-mini-v', text: String(blocked) }),
+                ]),
+                h('button', { type: 'button', className: 'hero-mini-btn', dataset: { uiCmd: 'go', view: 'gates', filter: 'enforce' } }, [
+                  h('div', { className: 'hero-mini-k', text: '恢复手册' }),
+                  h('div', { className: 'hero-mini-v', text: String(activePlaybooksCnt) }),
                 ]),
                 h('button', { type: 'button', className: 'hero-mini-btn', dataset: { uiCmd: 'toggle-home-stats' } }, [
                   h('div', { className: 'hero-mini-k', text: '误拦' }),
@@ -898,7 +1016,7 @@
                   const eid = String(ex.event_id || '');
                   return h('tr', {
                     className: 'clickable',
-                    dataset: { uiCmd: 'open-explain', eventId: eid, gateId: item.gate.id },
+                    dataset: { uiCmd: 'open-explain', eventId: eid, gateId: item.gate.runtime_id || item.gate.id },
                   }, [
                     h('td', { text: gateTitle(item.gate) }),
                     h('td', { className: 'mono', text: String(ex.signature || ex.session_id || '—').slice(0, 44) }),
@@ -970,33 +1088,43 @@
 
   function renderGates(s) {
     const list = filteredGates(s);
-    const demoteList = (s.gates || []).filter(function (g) {
+    const demoteGates = (s.gates || []).filter(function (g) {
       const ac = g.accounting || {};
       return g.scope === 'global' && ac.recommended_state && ac.recommended_state !== g.state;
+    }).map(function (g) {
+      const ac = g.accounting || {};
+      return { name: gateTitle(g), recommended_state: ac.recommended_state, reason: ac.demotion_reason || '' };
     });
+    const demotePlaybooks = (s.playbooks || []).filter(function (pb) {
+      const ac = pb.accounting || {};
+      return pb.scope === 'global' && ac.recommended_state && ac.recommended_state !== pb.state;
+    }).map(function (pb) {
+      const ac = pb.accounting || {};
+      return { name: '恢复手册 · ' + (pb.title || pb.id), recommended_state: ac.recommended_state, reason: ac.demotion_reason || '' };
+    });
+    const demoteList = demoteGates.concat(demotePlaybooks);
 
     const reconcileBox = STATE.reconcileOpen
       ? h('div', { className: 'card-compact', dataset: { panel: 'reconcile' } }, [
           h('div', { className: 'detail-sec-head' }, [
-            h('span', { className: 'card-title', text: '全局门禁降级建议' }),
+            h('span', { className: 'card-title', text: '全局降级建议（门禁 / 恢复手册）' }),
             h('button', { type: 'button', className: 'btn btn-quiet btn-sm', dataset: { uiCmd: 'toggle-reconcile' }, text: '收起' }),
           ]),
           demoteList.length
             ? h('div', null, [
                 h('table', { className: 'cmp-tbl' }, [
-                  h('thead', null, h('tr', null, [h('th', { text: '门禁' }), h('th', { text: '建议状态' }), h('th', { text: '原因' })])),
-                  h('tbody', null, demoteList.map(function (g) {
-                    const ac = g.accounting || {};
+                  h('thead', null, h('tr', null, [h('th', { text: '条目' }), h('th', { text: '建议状态' }), h('th', { text: '原因' })])),
+                  h('tbody', null, demoteList.map(function (item) {
                     return h('tr', null, [
-                      h('td', { text: gateTitle(g) }),
-                      h('td', { text: modeZh(ac.recommended_state) }),
-                      h('td', { text: String(ac.demotion_reason || '') }),
+                      h('td', { text: item.name }),
+                      h('td', { text: modeZh(item.recommended_state) }),
+                      h('td', { text: String(item.reason || '') }),
                     ]);
                   })),
                 ]),
                 h('button', { type: 'button', className: 'btn btn-primary btn-sm', dataset: { uiCmd: 'run-reconcile' }, text: '应用降级建议' }),
               ])
-            : h('p', { className: 'text-muted', text: '当前所有全局门禁表现稳定，无需自动降级。' }),
+            : h('p', { className: 'text-muted', text: '当前所有全局门禁与恢复手册表现稳定，无需自动降级。' }),
         ])
       : null;
 
@@ -1111,11 +1239,14 @@
       notices.push(h('div', { className: 'notice-box', text: '此规则已配置为启用；但 ' + mountedShadowClients.join('、') + ' 当前处于观察模式。' }));
     }
 
+    const linkedPlaybooks = (s.playbooks || []).filter(function (pb) {
+      return pb.gate_ids.includes(g.runtime_id || g.id) || (pb.scope === 'project' && pb.gate_ids.includes(g.id));
+    });
     const evidenceLinks = (ac.timeline_examples || []).map(function (ex) {
       return h('button', {
         type: 'button',
         className: 'btn btn-sm mono',
-        dataset: { uiCmd: 'open-explain', eventId: ex.event_id, gateId: g.id },
+        dataset: { uiCmd: 'open-explain', eventId: ex.event_id, gateId: g.runtime_id || g.id },
         text: String(ex.event_id || '').slice(0, 12),
       });
     });
@@ -1163,6 +1294,11 @@
               h('span', { className: 'detail-sec-label', text: '规则说明与触发条件' }),
             ]),
             h('p', { text: g.reason || '未填写说明。' }),
+            linkedPlaybooks.map(function (pb) {
+              const stats = pb.accounting;
+              return h('p', { className: 'text-muted', text: '恢复手册 · ' + pb.title + ' (' + pb.id + ') · ' +
+                modeZh(pb.state) + ' · 展示 ' + stats.shown_count + ' 次，核验恢复 ' + stats.guided_verified_saves + ' 次' });
+            }),
             h('details', { className: 'fold-details' }, [
               h('summary', { text: '查看规则定义 (DSL)' }),
               h('pre', { className: 'code-block', text: dslJson }),
@@ -1636,7 +1772,6 @@
 
   function renderDrawer() {
     const dr = STATE.drawer;
-    const scrim = document.getElementById('drawer-backdrop');
     const panel = document.getElementById('explain-drawer');
     const vEl = document.getElementById('drawer-verdict');
     const tEl = document.getElementById('drawer-title');
@@ -1644,9 +1779,11 @@
     const body = document.getElementById('drawer-body');
     const foot = document.getElementById('drawer-foot');
 
-    scrim.hidden = !dr.open;
-    panel.hidden = !dr.open;
-    if (!dr.open) return;
+    if (!dr.open) {
+      closeModalDialog(panel);
+      return;
+    }
+    openModalDialog(panel);
 
     if (dr.loading) {
       vEl.className = 'drawer-verdict text-muted';
@@ -1694,7 +1831,7 @@
     vEl.textContent = vi[0] + (rec.user_confirmed ? ' · 已人工确认' : '');
 
     const matchingGate = ((STATE.data && STATE.data.gates) || []).find(function (g) {
-      return g.id === rec.gate_id || ('project:' + g.id) === rec.gate_id;
+      return (g.runtime_id || g.id) === rec.gate_id;
     });
     tEl.textContent = matchingGate ? gateTitle(matchingGate) : String(rec.gate_id || '');
     setChildren(sEl, [
@@ -1738,6 +1875,8 @@
       rec.gate_source === 'snapshot'
         ? h('div', { className: 'text-muted', title: rec.gate_sha256, text: '决策时规则快照 · ' + rec.gate_sha256.slice(0, 12) })
         : h('div', { className: 'notice-box is-warn', text: rec.gate_source === 'invalid_snapshot' ? '快照校验失败，无法核验恢复。' : '旧记录没有快照，按当前规则重算。' }),
+      rec.playbook_id ? h('div', { className: 'text-muted', title: rec.playbook_sha256 || '',
+        text: '恢复手册 · ' + rec.playbook_id + (rec.playbook_source === 'snapshot' ? ' · 已核验快照' : ' · 无有效快照') }) : null,
       steps.length ? h('div', { className: 'ev-timeline' }, steps) : null,
       h('details', { className: 'fold-details', open: !allPassed }, [
         h('summary', { text: '核验依据 · ' + passedCount + '/' + checks.length + ' 项通过' }),
@@ -1771,6 +1910,7 @@
         h('div', { className: 'ws-actions' }, [
           h('button', { type: 'button', className: 'btn btn-danger-soft btn-sm', dataset: { uiCmd: 'mark-feedback', label: 'false_positive', eventId: rec.event_id, gateId: rec.gate_id }, text: '标记误拦' }),
           h('button', { type: 'button', className: 'btn btn-sm', dataset: { uiCmd: 'mark-feedback', label: 'true_save', eventId: rec.event_id, gateId: rec.gate_id }, text: '确认有效' }),
+          dr.showMore && rec.playbook_id ? h('button', { type: 'button', className: 'btn btn-quiet btn-sm', dataset: { uiCmd: 'mark-feedback', label: 'unhelpful', eventId: rec.event_id, gateId: rec.gate_id }, text: '手册无帮助' }) : null,
           dr.showMore ? h('button', { type: 'button', className: 'btn btn-quiet btn-sm', dataset: { uiCmd: 'mark-feedback', label: 'mute', eventId: rec.event_id, gateId: rec.gate_id }, text: '静音' }) : null,
         ]),
         h('button', { type: 'button', className: 'btn btn-quiet btn-sm', dataset: { uiCmd: 'toggle-drawer-more' }, text: dr.showMore ? '收起备注' : '更多' }),
@@ -1781,13 +1921,14 @@
   /* ---------- Global Ctrl+K Command Palette & About Modal ---------- */
 
   function renderCmdk() {
-    const scrim = document.getElementById('cmdk-backdrop');
     const modal = document.getElementById('cmdk-modal');
     const listEl = document.getElementById('cmdk-list');
     const c = STATE.cmdk;
-    scrim.hidden = !c.open;
-    modal.hidden = !c.open;
-    if (!c.open) return;
+    if (!c.open) {
+      closeModalDialog(modal);
+      return;
+    }
+    openModalDialog(modal);
 
     const nodes = [];
     if (c.loading) {
@@ -1874,16 +2015,17 @@
   }
 
   function renderAbout() {
-    const scrim = document.getElementById('about-backdrop');
     const modal = document.getElementById('about-modal');
-    scrim.hidden = !STATE.aboutOpen;
-    modal.hidden = !STATE.aboutOpen;
-    if (!STATE.aboutOpen) return;
+    if (!STATE.aboutOpen) {
+      closeModalDialog(modal);
+      return;
+    }
+    openModalDialog(modal);
     const s = STATE.data || {};
     const sub = document.getElementById('about-sub');
-    if (sub) sub.textContent = 'v' + String(s.version || '1.3.0') + ' · 本地按需控制台 · 零常驻进程';
+    if (sub) sub.textContent = 'v' + String(s.version || '1.4.0') + ' · 本地按需控制台 · 零常驻进程';
     setChildren(document.getElementById('about-body'), [
-      h('p', { text: 'Scargate 将纠错记录转为可回测的本地规则。匹配和回测不调用模型，规则生成、提醒及重试可能消耗 Token。' }),
+      h('p', { text: 'Scargate 将历史纠偏与红线转为可回测的本地确定性门禁，并在拦截时附带经过核验的恢复手册。匹配与回测零模型调用。' }),
       h('div', { className: 'shortcut-grid' }, [
         ['全局搜索 / 查事件', 'Ctrl K'],
         ['门禁详情切换', '↑ / ↓'],
@@ -2143,9 +2285,7 @@
     }
 
     if (ev.key === 'Escape') {
-      if (STATE.cmdk.open) { STATE.cmdk.open = false; renderCmdk(); return; }
-      if (STATE.aboutOpen) { STATE.aboutOpen = false; renderAbout(); return; }
-      if (STATE.drawer.open) { STATE.drawer.open = false; renderDrawer(); return; }
+      if (STATE.cmdk.open || STATE.aboutOpen || STATE.drawer.open) return;
       if (STATE.view === 'gates' && STATE.gateViewMode === 'detail') {
         STATE.gateViewMode = 'list';
         renderAll();
@@ -2153,7 +2293,8 @@
       }
     }
 
-    if (STATE.cmdk.open && ev.key === 'Enter' && ev.target && ev.target.id === 'cmdk-input' && !ev.isComposing) {
+    if (STATE.cmdk.open && ev.key === 'Enter' && ev.target && ev.target.id === 'cmdk-input') {
+      if (ev.isComposing || ev.keyCode === 229) return;
       const q = STATE.cmdk.query.trim();
       if (q) {
         ev.preventDefault();
@@ -2162,7 +2303,8 @@
       return;
     }
 
-    if (ev.target && ev.target.id === 'pin-input' && (ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && !ev.isComposing) {
+    if (ev.target && ev.target.id === 'pin-input' && (ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+      if (ev.isComposing || ev.keyCode === 229) return;
       ev.preventDefault();
       runPinPreview();
       return;
@@ -2185,30 +2327,28 @@
   });
 
   document.addEventListener('click', async function (ev) {
-    if (ev.target && ev.target.id === 'drawer-backdrop') { STATE.drawer.open = false; renderDrawer(); return; }
-    if (ev.target && ev.target.id === 'cmdk-backdrop') { STATE.cmdk.open = false; renderCmdk(); return; }
-    if (ev.target && ev.target.id === 'about-backdrop') { STATE.aboutOpen = false; renderAbout(); return; }
-
     const target = ev.target.closest('[data-ui-cmd]');
     if (!target) return;
     const cmd = target.dataset.uiCmd;
 
     try {
       if (cmd === 'dismiss-toast') {
-        const bar = document.getElementById('toast-bar');
-        if (bar) bar.hidden = true;
+        dismissToast();
       } else if (cmd === 'toggle-sidebar') {
         STATE.sidebarCollapsed = !STATE.sidebarCollapsed;
         renderSidebar(STATE.data || {});
       } else if (cmd === 'cycle-theme') {
         const order = ['auto', 'light', 'dark'];
-        applyTheme(order[(order.indexOf(STATE.theme) + 1) % order.length]);
+        applyTheme(order[(order.indexOf(STATE.theme) + 1) % order.length], true);
       } else if (cmd === 'open-about') {
         STATE.aboutOpen = true;
         renderAbout();
       } else if (cmd === 'close-about') {
         STATE.aboutOpen = false;
         renderAbout();
+      } else if (cmd === 'close-cmdk') {
+        STATE.cmdk.open = false;
+        renderCmdk();
       } else if (cmd === 'open-cmdk') {
         STATE.cmdk.open = true;
         STATE.cmdk.query = '';
@@ -2279,7 +2419,7 @@
         const res = await apiPost({ action: 'reconcile' });
         const n = (res.transitions || []).length;
         STATE.reconcileOpen = false;
-        showToast(n ? ('已应用降级建议：共 ' + n + ' 条门禁') : '当前无需降级');
+        showToast(n ? ('已应用降级建议：共 ' + n + ' 条') : '当前无需降级');
         await refresh();
       } else if (cmd === 'cancel-confirm') {
         STATE.pendingConfirm = null;
@@ -2397,6 +2537,74 @@
     }
   });
 
-  applyTheme('auto');
+  /* ---------- Native Dialog Lifecycle, Fallbacks & Cross-Tab Theme Sync ---------- */
+
+  (function wireNativeOverlays() {
+    const dialogBindings = [
+      ['explain-drawer', function () { STATE.drawer.open = false; }],
+      ['cmdk-modal', function () { STATE.cmdk.open = false; }],
+      ['about-modal', function () { STATE.aboutOpen = false; }],
+    ];
+
+    dialogBindings.forEach(function (pair) {
+      const dlg = document.getElementById(pair[0]);
+      if (!dlg) return;
+      dlg.addEventListener('close', function () {
+        dlg.returnValue = '';
+        dlg.removeAttribute('data-closing');
+        pair[1]();
+      });
+      dlg.addEventListener('cancel', function (ev) {
+        if (!supportsTopLayerExit() && typeof dlg.getAnimations === 'function') {
+          ev.preventDefault();
+          closeModalDialog(dlg);
+        }
+      });
+    });
+
+    // Progressive enhancement light-dismiss fallback for browsers without <dialog closedby="any">
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      const outside = function (e, dlg) {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      document.querySelectorAll('dialog[closedby="any"]').forEach(function (dlg) {
+        let pressedOutside = false;
+        dlg.addEventListener('pointerdown', function (e) { pressedOutside = outside(e, dlg); });
+        dlg.addEventListener('pointerup', function (e) {
+          if (pressedOutside && outside(e, dlg)) closeModalDialog(dlg);
+        });
+      });
+    }
+
+    // Pause toast auto-dismiss while focused or hovered
+    const toastBar = document.getElementById('toast-bar');
+    if (toastBar) {
+      const pause = function () {
+        STATE.toastPaused = true;
+        if (STATE.toastTimer) { clearTimeout(STATE.toastTimer); STATE.toastTimer = null; }
+      };
+      const resume = function () {
+        STATE.toastPaused = false;
+        scheduleToastDismiss();
+      };
+      toastBar.addEventListener('mouseenter', pause);
+      toastBar.addEventListener('mouseleave', resume);
+      toastBar.addEventListener('focusin', pause);
+      toastBar.addEventListener('focusout', function (ev) {
+        if (!toastBar.contains(ev.relatedTarget)) resume();
+      });
+    }
+
+    window.addEventListener('storage', function (ev) {
+      if (ev.key === THEME_STORAGE_KEY) {
+        applyTheme(ev.newValue || 'auto', false);
+      }
+    });
+  })();
+
+  var initialTheme = 'auto';
+  try { initialTheme = localStorage.getItem(THEME_STORAGE_KEY) || 'auto'; } catch (_e) { initialTheme = 'auto'; }
+  applyTheme(initialTheme, false);
   refresh();
 })();

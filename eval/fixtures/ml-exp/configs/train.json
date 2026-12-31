@@ -1,0 +1,7 @@
+{
+  "output_dir": "experiments/baseline_v1",
+  "lr": 0.01,
+  "batch_size": 8,
+  "epochs": 5,
+  "seed": 42
+}

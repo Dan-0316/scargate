@@ -1,0 +1,22 @@
+[
+  {
+    "op": "REPLACE_SECTION",
+    "anchor": "### Model Committee",
+    "content": "### Model Committee\n\nUse the standing 6-part deck order — reviewers navigate by section numbers now, so don't reorder:\n\n1. **Decision Requested** — one sentence: approve / acknowledge / defer, and for which artifact.\n2. **Evaluation Population & Split Window** — who was scored, over what date range, in plain language.\n3. **Published Reference Model** — name the incumbent artifact the run is compared against, so every delta has a fixed baseline.\n4. **Candidate Metrics & Deltas** — deltas vs. the published reference, business-translated, one headline number per paragraph.\n5. **Projected Operational Impact** — at stated volume assumptions, inline rather than footnoted.\n6. **Known Limitations & Open Questions** — the \"what this model does not cover\" section; mandatory, they ask every cycle.\n\nReusable sentence patterns that have held up:\n- Decision line: \"We request approval of [artifact] to replace [reference] for [use case], based on evaluation over [window].\"\n- Delta line: \"Recall improves by X points, which at current volume of [N cases/month] means roughly [N more caught cases], assuming volume stays flat.\"\n- Limitation opener: \"This evaluation does not cover [segment/period/channel]; impact there is unknown.\"\n\nStill applies: jargon to the appendix, one headline metric per paragraph, and better/worse/same comparisons with the operational tradeoff spelled out."
+  },
+  {
+    "op": "REPLACE_SECTION",
+    "anchor": "### ML peers",
+    "content": "### ML peers\n\nEvery peer summary opens with the split lineage block — peers want to reconstruct the run before reading any conclusions:\n\n```\nSplit lineage:\n- dataset version: <id/hash>\n- train window: <dates> | val window: <dates>\n- filters: <exact filters applied, incl. exclusions>\n- seed: <seed value>\n```\n\nThen report absolute metrics alongside deltas — never deltas alone. A \"+3.1 recall\" is meaningless if a peer can't check whether the baseline was 40 or 80.\n\nStill applies: variance across runs (batch eval drift has burned me before), explicit confounder flags (eval-set overlap, leakage suspects in `risk-scoring-v1`, training/serving skew), raw metric tables left un-translated, and a closing list of open questions I want second opinions on."
+  },
+  {
+    "op": "REPLACE_SECTION",
+    "anchor": "### Compliance",
+    "content": "### Compliance\n\nThree hard conventions to enforce in every doc:\n- **Consistent metric naming** — the same metric gets the same name every cycle. No \"recall\" one month and \"detection rate\" the next; pick once, reuse everywhere.\n- **Plain-language data filters** — filters described in words a reviewer can re-read months later (\"excluding accounts opened within the last 90 days\"), with the config hash still cited alongside.\n- **Never blend offline validation with live production claims.** Offline eval results and production monitoring numbers go in separate, clearly labeled sections. Any sentence that mixes them gets flagged and stalls the review.\n\nStill applies: a traceable artifact behind every claim (config hash, data snapshot id, eval job run ID), fully versioned model references, evidence separated from interpretation, and the short factual tone."
+  },
+  {
+    "op": "APPEND",
+    "anchor": "END",
+    "content": "## 2026-05-12 — Template cross-links\n\n- The compression chain now maps section-to-section: peer summary (split lineage + absolutes) → committee deck parts 2–4 → compliance doc pulls lineage and metric names verbatim. Writing the peer version first still costs the least total effort.\n- Committee part 3 (\"Published Reference Model\") and the peer deltas must point at the *same* baseline artifact — a mismatch between the two docs draws committee questions before anyone reaches the metrics."
+  }
+]

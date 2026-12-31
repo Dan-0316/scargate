@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Northline · Checkout</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main>
+    <header>
+      <p>Northline / Field Collection</p>
+      <h1>Spring Preview</h1>
+    </header>
+    <section aria-label="Order summary">
+      <p>Canvas market tote <strong>USD 24.00</strong></p>
+      <button class="primary" disabled>Continue to payment</button>
+      <output aria-live="polite"></output>
+    </section>
+  </main>
+  <script type="module">
+    import { validateOrder } from "./order_schema.js";
+    const order = { order_id: "web-071", subtotal_cents: 2400, currency: "USD" };
+    const button = document.querySelector(".primary");
+    button.disabled = !validateOrder(order);
+    button.addEventListener("click", () => {
+      document.querySelector("output").value = "Order " + order.order_id + " ready for payment";
+    });
+  </script>
+</body>
+</html>

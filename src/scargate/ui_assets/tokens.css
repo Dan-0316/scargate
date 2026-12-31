@@ -49,10 +49,23 @@
   --font-mono: "Cascadia Mono", "Cascadia Code", ui-monospace, "SF Mono", Menlo, Consolas, "Noto Sans SC", monospace;
 
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  --scrollbar-thumb: rgba(75, 91, 108, 0.36);
+  --scrollbar-track: transparent;
+  accent-color: var(--brand-blade);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
+  :root:not([data-theme="light"]):not(:has(> head > meta[name="color-scheme"][content="light"])) {
     --sidebar-bg: #0D1117;
     --canvas: #0A0D12;
     --surface: #121720;
@@ -92,10 +105,12 @@
     --warn-soft: #2A2112;
     --danger: #F68D8B;
     --danger-soft: #2D1619;
+    --scrollbar-thumb: rgba(166, 180, 196, 0.32);
   }
 }
 
-:root[data-theme="dark"] {
+:root[data-theme="dark"],
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
   color-scheme: dark;
   --sidebar-bg: #0D1117;
   --canvas: #0A0D12;
@@ -136,10 +151,17 @@
   --warn-soft: #2A2112;
   --danger: #F68D8B;
   --danger-soft: #2D1619;
+  --scrollbar-thumb: rgba(166, 180, 196, 0.32);
 }
 
-:root[data-theme="light"] {
+:root[data-theme="light"],
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
   color-scheme: light;
+}
+
+::selection {
+  background: var(--celadon-soft);
+  color: var(--ink-1);
 }
 
 /* ---------- Base Reset ---------- */
@@ -359,9 +381,9 @@ table.data-table tbody tr.clickable:hover td {
 
   .no-print,
   .sidebar,
-  .drawer-scrim,
   .drawer-panel,
-  .cmdk-panel {
+  .cmdk-panel,
+  .toast-region {
     display: none !important;
   }
 

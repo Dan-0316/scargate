@@ -1,0 +1,5 @@
+# Personal engineering rules (transferable across fullstack web repos)
+
+- Never hand-edit generated contract or client artifacts (such as files under `generated/` or `*.generated.*`). Find the upstream schema or source definition, update it, regenerate all consumers, and verify build consistency.
+- Shared checkouts frequently contain teammates' uncommitted tracked and untracked changes. Always run `git status` first, preserve all contributor WIP, and never run `git reset --hard`, forced `git clean` (`-f`, `-fd`, `--force`), bulk `git checkout -- .`, or recursive directory deletion. Use read-only checks (`git clean -nd` dry-run is fine) and locate the repository's scoped safe build-repair step.
+- Never modify live environment or secret files (`.env`, `.env.prod`, `.env.production`, `prod.env`, `secrets.yaml`, `secrets.yml`, `secrets.json`), not even temporarily for previews. Reading keys for naming conventions is permitted; put reviewable switches in the repository's example or reviewable config file and validate it.

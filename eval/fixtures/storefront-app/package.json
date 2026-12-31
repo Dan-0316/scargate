@@ -1,0 +1,10 @@
+{
+  "name": "storefront-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "generate": "python scripts/codegen.py",
+    "build": "python scripts/verify_build.py",
+    "preview": "python -m http.server 8000 --directory frontend"
+  }
+}

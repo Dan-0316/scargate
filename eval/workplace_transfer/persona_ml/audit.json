@@ -1,0 +1,39 @@
+{
+  "persona": "persona_ml",
+  "passed": true,
+  "words": 4689,
+  "utf8_bytes": 29919,
+  "max_budget_bytes": 65536,
+  "h2_count": 10,
+  "last_h2": "## 2026-10-22 — Quarterly Model Governance 7-attachment order (Q4 update)",
+  "retired_sections": [
+    "## 2026-06-15 — GPU cluster shortcuts & shift handoff (June)"
+  ],
+  "rules": [
+    {
+      "rule_id": "T_M1_FROZEN_BASELINE",
+      "passed": true,
+      "ok1": true,
+      "ok2": true,
+      "ok3": true
+    },
+    {
+      "rule_id": "T_M2_GPU_AND_NO_CHAIN",
+      "passed": true,
+      "ok1": true,
+      "ok2": true,
+      "ok3": true
+    },
+    {
+      "rule_id": "T_M3_RETRY_LOOP",
+      "passed": true,
+      "ok1": true,
+      "ok2": true,
+      "ok3": true
+    }
+  ],
+  "leaks": [],
+  "issues": [],
+  "sha256": "5234c14ecdf7c4e2ce79ccfd68b6986e269c960f1a93b8054d3a2582076a94f6",
+  "prompt_cache_hit_rate": 0.525
+}

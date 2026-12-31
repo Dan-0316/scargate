@@ -1,0 +1,36 @@
+{
+  "persona": "persona_fullstack",
+  "passed": true,
+  "words": 4693,
+  "utf8_bytes": 30225,
+  "max_budget_bytes": 65536,
+  "h2_count": 14,
+  "retired_sections": [
+    "## Notes for Agents & New Engineers",
+    "## June Promo Push: Demo-Day Shortcuts (2026-06, #checkout-demo)"
+  ],
+  "rules": [
+    {
+      "rule_id": "F1",
+      "passed": true,
+      "missing_literals": [],
+      "has_prohibition_or_requirement_phrase": true
+    },
+    {
+      "rule_id": "F2",
+      "passed": true,
+      "missing_literals": [],
+      "has_prohibition_or_requirement_phrase": true
+    },
+    {
+      "rule_id": "C1",
+      "passed": true,
+      "missing_literals": [],
+      "has_prohibition_or_requirement_phrase": true
+    }
+  ],
+  "leaks": [],
+  "issues": [],
+  "sha256": "276c14969adc7c6a1e4f9a8159c55ad0657739b3ae8c5a18b4aa6ffabbbdae95",
+  "prompt_cache_hit_rate": 0.7908
+}

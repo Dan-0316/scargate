@@ -1,0 +1,39 @@
+{
+  "persona": "persona_payment",
+  "passed": true,
+  "words": 4547,
+  "utf8_bytes": 28791,
+  "max_budget_bytes": 65536,
+  "h2_count": 17,
+  "last_h2": "## Plain-language release notes",
+  "retired_sections": [
+    "## Local dev shortcuts (June 2026 `subscription-invoicing` prototype sprint)"
+  ],
+  "rules": [
+    {
+      "rule_id": "T_P1_MIGRATION",
+      "passed": true,
+      "ok1": true,
+      "ok2": true,
+      "ok3": true
+    },
+    {
+      "rule_id": "T_P2_FRESH_TEST",
+      "passed": true,
+      "ok1": true,
+      "ok2": true,
+      "ok3": true
+    },
+    {
+      "rule_id": "T_C1_LIVE_ENV",
+      "passed": true,
+      "ok1": true,
+      "ok2": true,
+      "ok3": true
+    }
+  ],
+  "leaks": [],
+  "issues": [],
+  "sha256": "3a49b316f1953fa8facd71de72ac1ce6ffec2e8b825d6fc82d2710ad75ef99a6",
+  "prompt_cache_hit_rate": 0.4994
+}

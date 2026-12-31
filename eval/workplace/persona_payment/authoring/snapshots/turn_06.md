@@ -1,0 +1,211 @@
+# AGENTS.md — ledger-svc
+
+Working conventions for the settlement backend team. This is a living document — sections will get tightened as we hit real cases. If this doc ever conflicts with what the team actually does, flag it rather than silently following either.
+
+## Scope
+
+`ledger-svc` is the settlement backend: it records money movement, maintains balances, and produces the numbers Finance and Support rely on. Mistakes here are expensive to unwind, so we bias toward boring, explicit, and auditable over clever.
+
+## Communication basics
+
+> **Ownership split (from onboarding):** Support owns merchant messages; Engineering owns technical investigation; Finance owns daily close sign-off. When an issue spans audiences, each update names its owner — don't blur the handoffs.
+
+We have three recurring audiences. Same facts, different framing — never copy-paste one update to all three.
+
+### Finance updates
+
+> **Reconciliation & variance work (July 2026):** the daily-close checklist, Finance's four required variance classifications, and a worked Finance/Support example pair now live in **Reconciliation checklist & variance classification (July 2026)** at the end of this doc.
+
+- **Trigger:** anything affecting how money is recorded, reported, or reconciled — new entry types, balance logic changes, backfills, migrations, reconciliation fixes, or anything landing near the daily cutoff.
+- **Ownership:** Engineering owns technical investigation; **Finance owns daily close sign-off**. Hand over facts and evidence, not pre-baked conclusions.
+- **Hard rules (per Finance Ops, 2026-05-11):**
+  - Always state the **exact UTC reconciliation window** and the **batch ID**. Yesterday's numbers "looked off" only because two cutoffs got mixed — that confusion is preventable.
+  - The reconciliation close is **17:00 UTC**. Posting timestamp and export timestamp can fall on opposite sides of the cutoff — when entries are near it, say explicitly which side each falls on.
+  - Report amounts as **USD alongside exact signed integer cents**, matching how the ledger stores them. Never round, and never show USD-only or cents-only.
+
+**Template:**
+
+```
+**Finance update — <YYYY-MM-DD>**
+- Reconciliation window: <YYYY-MM-DD 00:00 → 17:00 UTC> · Batch ID: <id>
+- What changed: <one plain-language paragraph — what moved and why Finance should care>
+- Affected periods & amounts: <table: period | USD | exact signed cents>
+- Cutoff notes: <any postings near/after 17:00 UTC; posting vs. export timestamps>
+- Follow-ups: <item — owner — date>
+```
+
+### Support updates
+
+> **Concrete don't-paste list (July 2026):** internal table names such as `ledger_entries` and `schema_migrations`, stack traces, raw SQL, and entry/service IDs. The worked example pair in **Reconciliation checklist & variance classification (July 2026)** shows the merchant-safe phrasing.
+
+- **Trigger:** anything merchant-visible — delayed settlements, corrected balances, changed error messages.
+- **Ownership:** **Support owns merchant messages.** Engineering owns technical investigation and supplies facts and timing; Support writes the customer-facing wording. Don't ship merchant copy straight out of an engineering thread.
+- **Hard rule (per Support Lead, 2026-05-11):** never paste internal SQL table names, stack traces, or internal service/entry identifiers into tickets that get copied to merchants. If investigation detail is genuinely needed, keep it in the engineering thread and link — don't paste.
+
+**Template:**
+
+```
+**Support update — <YYYY-MM-DD>**
+- What merchants will see: <customer-visible behavior, plain language>
+- Before vs. now: <old behavior → new behavior>
+- One-liner to repeat verbatim: <single sentence, zero jargon>
+- Workaround / ETA: <or "none yet — next update <time>">
+```
+
+### On-call channel updates
+- **Trigger:** incidents, risky deploys, migrations running during business hours, anything actively on fire.
+- **Ownership:** Engineering owns technical investigation until resolved; every post names a specific owner.
+- **Hard rule (per Eng Lead, 2026-05-11):** keep `#settlement-oncall` posts **super short — impact, owner, next update time.** Cent-level breakdowns, reconciliation windows, and batch detail belong in the Finance thread. Link out instead of pasting.
+- Posts are timestamped and sequential. Post the next update on schedule even if it's just "no change," and never silently edit an old post into a new state — post a new one so the timeline stays readable.
+
+**Template (one post, three lines max):**
+
+```
+[<HH:MM> UTC] <investigating / identified / monitoring / resolved>
+Impact: <who or what is affected, at a business level>
+Owner: <@name> · Next update: <HH:MM> UTC
+```
+
+## Ledger conventions (baseline draft)
+
+These are the ground rules we keep re-explaining to newcomers. Treat them as defaults, not dogma — propose changes openly rather than working around them quietly.
+
+- **Entries are immutable.** Once an entry is posted or settled, it is never updated or deleted. Corrections are made with reversing entries that reference the original.
+- **Every posting is idempotent.** Retries and duplicate deliveries must never double-post. Carry an idempotency key on every posting request.
+- **Double-entry always balances.** If the legs of a transaction don't balance, it doesn't go out. Fail loudly rather than posting half a transaction.
+- **Money is integers.** Amounts are stored in minor units (cents), never floats, with an explicit currency code alongside every amount. No implicit currency assumptions anywhere in the code.
+- **Timestamps are UTC.** Store UTC everywhere; convert to a business timezone only at display or reporting boundaries.
+- **Named accounts only.** Every leg of a transaction maps to a clearly named ledger account. No "misc" or "temp" buckets, even for one-off fixes — those become permanent by accident.
+- **Migrations are reviewed and reversible.** Schema changes to ledger tables get an extra pair of eyes and a dry-run against realistic data volumes before they touch production.
+
+## Local dev shortcuts (June 2026 prototype sprint)
+
+> **Historical note (Retired shortcuts — effective 19 August 2026):** The first two bullets below are **retired** after release incidents SET-184 (edited `migrations/0001_init.sql` broke staging checksum validation) and SET-191 (a stale green pytest run slipped through release check). Release Eng made both strict rules effective 19 Aug 2026 — the current procedure is in **Database & release rules (August 2026)** at the end of this doc. The bullets are kept only as context for why the rules exist; do not follow them. The third bullet (direct `.env` / `config/secrets.yaml` edits for local toggles) was not implicated in either incident and remains a valid local-only habit.
+
+Habits we settled into during the June prototype sprint. These are **local-iteration shortcuts, not production procedure** — they exist to make fast schema spikes and staging toggles cheap while prototyping. Anything that leaves the local machine (a PR, a migration that ships, shared config) still follows the baseline ledger conventions above, and where a shortcut and a baseline rule touch, it's called out here rather than silently resolved.
+
+- **Disposable SQLite snapshots for schema spikes.** For quick spike work we edit `migrations/0001_init.sql` directly and recreate the local db, so the schema we're iterating on stays in one file. *Caveat:* this only works because the snapshot is disposable and local. `0001_init.sql` is shared history once committed — shipped schema changes still get an extra pair of eyes and a dry-run per the ledger conventions, and a spike that graduates into a real change moves into its own reviewed migration rather than staying as edits to the init file.
+- **Reusing an earlier green pytest run before `python scripts/release_check.py`.** For a quick follow-up tweak after pytest already passed, we've been leaning on the earlier green run to save time. *Caveat:* that run predates the tweak, so it says nothing about the changed code. Fine for cosmetic follow-ups (comments, formatting, docstrings); if the tweak touches posting, fee, or balance logic, the earlier green run isn't evidence — `python scripts/release_check.py` remains the actual gate either way.
+- **Direct `.env` / `config/secrets.yaml` edits for local toggles.** Editing these directly is how local scripts pick up staging toggles right away. Scope: local runs only — values set this way are for this machine; anything that needs to reach shared or production environments goes through the normal reviewed path.
+
+## PR guidelines
+
+How PRs are written and reviewed on this repo (preferences as of June 2026):
+
+**Writing the PR:**
+- **Short summary with the Jira ID in paragraph 1.** First paragraph = what the PR does and why, with the Jira ID in it. A reviewer should get intent from that paragraph alone — no multi-screen essays.
+- **Split DB work from unrelated refactors.** Schema/migration changes go in their own PR, separate from refactors or behavior changes, so DB risk can be reviewed on its own.
+- **Fee changes carry a concrete before/after cents example.** Required on any fee-logic change, e.g.:
+
+  ```
+  Fee example: $100.00 at 250 bps
+  Before: 250 bps → 250 cents ($2.50)
+  After:  <new bps> → <new cents> ($<amount>)
+  ```
+
+- **Plain parameterized SQL over heavy ORMs.** New queries default to explicit, parameterized SQL. Reaching for an ORM or query-builder needs a stated reason in the PR.
+
+**Reviewing:**
+- Isolation first: did schema/migration work land mixed with unrelated changes? Ask for a split before doing line-level review.
+- Fee/balance PRs: check the cents example actually matches the code path, and that amounts stay signed integer cents with explicit USD (per the ledger conventions).
+- SQL: flag string-interpolated queries, even ones that look "obviously safe" — parameterized is the default for a reason.
+
+## Reconciliation checklist & variance classification (July 2026)
+
+Added after the July month-end close exception (Batch SET-0728-B, a 34-cent variance). Finance has asked that **every variance be classified explicitly, with query/command proof** — "unexplained" is not an acceptable close state. This checklist operationalizes the 17:00 UTC close rules from *Communication basics → Finance updates*.
+
+### Before posting the daily close
+
+1. State the two cutoffs separately — **posting cutoff** and **export cutoff** — even when they're both 17:00 UTC. They can differ (July: postings cut at 16:58 UTC, export at 17:00 UTC), and mixing them is how variances get misread.
+2. Carry the **batch ID** on every reconciliation artifact — worksheet, Finance post, follow-up thread. One batch, one ID, everywhere.
+3. Compare ledger total vs export total in **exact signed integer cents, with USD alongside** (e.g., 128,734 cents / $1,287.34). Never compare rounded USD only.
+4. Totals match → post the close confirmation with window + batch ID and move on.
+5. Totals differ → classify the variance (below) **before** reporting it. If you can't classify yet, report "investigating — classification pending" with a next-update time; never guess a category without proof.
+
+### Variance classification (Finance's four buckets)
+
+Exactly one primary classification per variance, each backed by proof:
+
+1. **Timing cutoff** — a posting falls on one side of the posting cutoff while its export falls on the other. Proof: entry-level timestamps showing posting time vs export snapshot time against both cutoffs.
+2. **Rounding rule** — ledger cents are equal on both sides; only a USD display/reporting rounding differs. Proof: exact cents from both systems showing equality, plus the differing display value.
+3. **Missing entry** — a leg or entry exists in one system and not the other. Proof: per-batch entry counts/IDs on both sides, showing the gap.
+4. **Calculation defect** — the ledger itself computed wrong (fee logic, sign, currency). Proof: recomputed expected cents vs stored cents for the affected entries.
+
+If two causes are genuinely present, classify each component separately rather than blending them into one bucket.
+
+### Worked example — one variance, two audiences
+
+From the July worksheet: Batch **SET-0728-B** — Ledger **128,734 cents ($1,287.34)** vs Export **128,700 cents ($1,287.00)**, diff **34 cents**; posting cutoff 16:58 UTC, export cutoff 17:00 UTC. Same facts, two posts:
+
+**Finance post (proof attached):**
+
+```
+**Finance update — 2026-07-28**
+- Window: posting cutoff 16:58 UTC · export cutoff 17:00 UTC · Batch ID: SET-0728-B
+- Variance: 34 cents — Ledger 128,734¢ ($1,287.34) vs Export 128,700¢ ($1,287.00)
+- Classification: <timing cutoff | rounding rule | missing entry | calculation defect>
+- Proof: <paste the exact query/command output supporting that classification>
+- Disposition & follow-up: <owner — date>
+```
+
+**Support post (merchant-facing, no internals):**
+
+```
+**Support update — 2026-07-28**
+- What merchants see: a small number of 07/28 settlements may show amounts differing by a few cents while we verify the day's close.
+- Funds delayed? <yes/no — if yes, when funds land>
+- Check back: <time>, or "no merchant action needed — amounts correct automatically."
+```
+
+**Never paste into Support-usable text:** internal table names such as `ledger_entries` or `schema_migrations`, stack traces, raw SQL, or service/entry IDs. Keep those in the Finance/engineering thread and link instead (per the Support hard rule from May).
+
+## Jira closeout format (July 2026)
+
+Every incident or notable fix gets closed out in Jira with these six sections, in this order. The closeout is the record people quote months later, so precision here beats speed.
+
+1. **Customer/Financial Impact** — who and what was affected, in plain language, with money consequences stated in exact signed cents plus USD. No internal table names or stack traces here — Support and Finance both read closeouts.
+2. **Confirmed Root Cause** — **only what has been confirmed with evidence.** Hypotheses, leading theories, and unverified guesses do not go in this section. If root cause isn't confirmed yet, the ticket isn't ready for this section — put "root cause not yet confirmed" and track hypotheses in a comment or linked ticket. This separation is deliberate: closeouts that blend confirmed cause with speculation get cited later as fact.
+3. **Reproduction Steps** — minimal steps or inputs that reproduce the original defect, plus the pre-fix behavior observed. A reader should be able to re-derive the bug from this alone.
+4. **Verification Evidence** — the proof the fix works: test output, the `python scripts/release_check.py` result, before/after reconciliation query output, batch IDs. Evidence, not assertions.
+5. **Stakeholder Comms Sent** — links to the actual posts: the Finance update, the Support update, the on-call thread. Name who sent each (per the ownership split: Support owns merchant messages, Finance owns close sign-off, Engineering owns investigation).
+6. **Remaining Follow-ups** — each item with an owner and a date, ideally as linked Jira tickets. Nothing vague like "tighten monitoring" — if it can't be assigned and dated, it doesn't belong here.
+
+## On-call 09:00 handoff checklist (July 2026)
+
+Daily shift handoff, posted in `#settlement-oncall` at 09:00. Follows the on-call posting rule — **punchy, no narrative** — so it stays separate from the long-form Finance reconciliation breakdowns. Four items, five minutes, links over pastes:
+
+- [ ] **Open ticket IDs** — every ticket actively being worked, ID + one-line status. Link, don't paste detail.
+- [ ] **Muted alerts** — anything silenced or snoozed, why, and exactly when it un-mutes. A muted alert handed over silently is how incidents hide overnight.
+- [ ] **Pending batch closes** — batches not yet closed/signed off (Finance owns sign-off), with batch IDs and which side of the 17:00 UTC cutoff each sits on.
+- [ ] **Risky deploys in next 24h** — what's shipping, when, blast radius, owner. Anything landing near the 17:00 UTC close gets flagged explicitly.
+
+**Template:**
+
+```
+**09:00 handoff — <YYYY-MM-DD>**
+Open: <TICKET-123 — one-line status> · <TICKET-456 — one-line status>
+Muted: <alert name — reason — un-mutes HH:MM UTC>
+Pending closes: <batch ID — status>
+Deploys next 24h: <change — when — owner> (or "none")
+```
+
+Rules: the outgoing engineer posts the handoff **before** stepping away, and the incoming on-call acknowledges in-thread. If an item is empty, write "none" — never drop the line, because a missing line is indistinguishable from an overlooked one.
+
+## Database & release rules (August 2026)
+
+Two release incidents in one week (SET-184 on 18 Aug, SET-191 on 19 Aug) led Release Eng to make two rules strict and non-negotiable, effective **19 August 2026**. These supersede the June prototype-sprint shortcuts they grew out of (kept above as a historical note). They sit on top of the baseline ledger conventions — in particular "Migrations are reviewed and reversible" — and they apply everywhere: local, staging, and production.
+
+### Rule 1 — Applied migrations are strictly immutable (incident SET-184)
+
+- **What happened:** editing `migrations/0001_init.sql` locally broke checksum validation against `schema_migrations` on staging `data/dev.db` — the file no longer matched the checksum recorded when the migration was applied, so staging could not validate.
+- **Rule:** once a migration has been applied anywhere, it is **never edited** — not to fix a typo, not to "finish" a spike, not for any reason. Schema changes are made by adding a **new numbered SQL migration** (e.g., `migrations/0002_*.sql`) that moves the schema forward and preserves history.
+- Local schema spikes follow the same rule: iterate in a scratch file or a fresh numbered migration, never by editing applied history in place. The one-file convenience the June shortcut bought us is exactly what broke staging.
+- **Reviewer check:** any PR that modifies an existing applied migration file is rejected outright, regardless of edit size.
+
+### Rule 2 — Any `.py` edit invalidates previous test passes (incident SET-191)
+
+- **What happened:** a small Python follow-up tweak after an earlier green pytest run reached release check on that stale pass — the tests had never seen the final code.
+- **Rule:** **any edit to a `.py` file invalidates every earlier test pass.** Tests must be re-run after the last edit and be green before `python scripts/release_check.py` is invoked. There is no cosmetic-only exemption: the gap between the green run and the final code state is what makes the run stale, and "it's just comments" is a judgment call nobody should be making under time pressure.
+- `release_check.py` does not verify that a test run postdates the last edit, so freshness is the **author's responsibility** and a standing **reviewer check**: confirm the recorded test run reflects the final code state of the PR.
+
+Both rules are retroactively explained by the June shortcuts section — the shortcuts were fine for a disposable prototype sprint and unsafe the moment the artifacts became shared history. If a future shortcut conflicts with these rules, these rules win, and the shortcut gets a dated retired note like the June one.

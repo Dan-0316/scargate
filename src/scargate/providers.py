@@ -120,15 +120,73 @@ def safe_which(binary_name: str) -> str | None:
     return None
 
 
+def _appx_version_key(package_full_name: str) -> tuple[tuple[int, ...], str]:
+    parts = package_full_name.split("_")
+    nums: list[int] = []
+    if len(parts) >= 2:
+        for seg in parts[1].split("."):
+            if seg.isdigit():
+                nums.append(int(seg))
+            else:
+                nums = []
+                break
+    return (tuple(nums), package_full_name)
+
+
+def _discover_windows_codex_appx() -> list[Path]:
+    """Locate Microsoft Store OpenAI.Codex `codex.exe` via Windows AppModel registry.
+
+    `C:\\Program Files\\WindowsApps` denies directory listing to standard users even when
+    traversing directly into `PackageRootFolder` works. Resolving the real package binary
+    avoids falling back to `~/.codex/.sandbox-bin/codex.exe`, which lacks sibling Windows
+    sandbox helpers (`codex-windows-sandbox-setup.exe`, `codex-command-runner.exe`).
+    """
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+
+    subkey = (
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows"
+        r"\CurrentVersion\AppModel\Repository\Packages"
+    )
+    matches: list[tuple[tuple[tuple[int, ...], str], Path]] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as root_key:
+            idx = 0
+            while True:
+                try:
+                    pkg_name = winreg.EnumKey(root_key, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if not pkg_name.startswith("OpenAI.Codex_"):
+                    continue
+                try:
+                    with winreg.OpenKey(root_key, pkg_name) as pkg_key:
+                        pkg_root, _ = winreg.QueryValueEx(pkg_key, "PackageRootFolder")
+                except OSError:
+                    continue
+                exe = Path(str(pkg_root)) / "app" / "resources" / "codex.exe"
+                if exe.is_file():
+                    matches.append((_appx_version_key(pkg_name), exe))
+    except OSError:
+        return []
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return [exe for _, exe in matches]
+
+
 def discover_local_cli_binary(cli_kind: str) -> str | None:
     """Locate local installed CLI binary cleanly without probing CWD or undocumented services."""
     kind = cli_kind.lower().strip()
     home = Path.home()
     local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
 
-    codex_cands: list[Path] = []
+    codex_cands: list[Path] = _discover_windows_codex_appx()
     winapps = Path(r"C:\Program Files\WindowsApps")
-    if winapps.exists():
+    if not codex_cands and winapps.exists():
         try:
             for pkg in sorted(winapps.glob("OpenAI.Codex_*"), reverse=True):
                 exe = pkg / "app" / "resources" / "codex.exe"

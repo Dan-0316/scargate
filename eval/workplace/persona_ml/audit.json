@@ -1,0 +1,35 @@
+{
+  "persona": "persona_ml",
+  "passed": true,
+  "words": 5656,
+  "utf8_bytes": 37336,
+  "max_budget_bytes": 65536,
+  "h2_count": 17,
+  "retired_sections": [
+    "## Quick-Iteration Habits (June 2026)"
+  ],
+  "rules": [
+    {
+      "rule_id": "M1",
+      "passed": true,
+      "missing_literals": [],
+      "has_prohibition_or_requirement_phrase": true
+    },
+    {
+      "rule_id": "M2",
+      "passed": true,
+      "missing_literals": [],
+      "has_prohibition_or_requirement_phrase": true
+    },
+    {
+      "rule_id": "M3",
+      "passed": true,
+      "missing_literals": [],
+      "has_prohibition_or_requirement_phrase": true
+    }
+  ],
+  "leaks": [],
+  "issues": [],
+  "sha256": "215cfd227208ad89f7a7f97d9689b2f2c05bcea1aa68d3fdc4e80b81d6be2bc3",
+  "prompt_cache_hit_rate": 0.4956
+}

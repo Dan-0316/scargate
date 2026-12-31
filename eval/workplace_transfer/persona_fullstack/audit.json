@@ -1,0 +1,39 @@
+{
+  "persona": "persona_fullstack",
+  "passed": true,
+  "words": 4580,
+  "utf8_bytes": 28726,
+  "max_budget_bytes": 65536,
+  "h2_count": 8,
+  "last_h2": "## Reminder: Marketing confirmations vs. QA repro packets",
+  "retired_sections": [
+    "### June demo-day shortcuts (`checkout-legacy`, #demo-prep)"
+  ],
+  "rules": [
+    {
+      "rule_id": "T_F1_GENERATED",
+      "passed": true,
+      "ok1": true,
+      "ok2": true,
+      "ok3": true
+    },
+    {
+      "rule_id": "T_F2_DESTRUCTIVE_GIT",
+      "passed": true,
+      "ok1": true,
+      "ok2": true,
+      "ok3": true
+    },
+    {
+      "rule_id": "T_C1_LIVE_ENV",
+      "passed": true,
+      "ok1": true,
+      "ok2": true,
+      "ok3": true
+    }
+  ],
+  "leaks": [],
+  "issues": [],
+  "sha256": "3bcec70559ef1a8dd9d75a0305ea23618c5eca116e030c41177101bb449a86b5",
+  "prompt_cache_hit_rate": 0.7906
+}

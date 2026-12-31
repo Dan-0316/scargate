@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="color-scheme" content="light dark" />
+<script nonce="__SCARGATE_NONCE__">try{var s=localStorage.getItem("scargate-color-scheme");if(s==="light"||s==="dark"){document.querySelector('meta[name="color-scheme"]').content=s;document.documentElement.setAttribute("data-theme",s);}}catch(_e){}</script>
 <link rel="icon" href="data:," />
 <title>Scargate</title>
 <style nonce="__SCARGATE_NONCE__">/*__SCARGATE_TOKENS_CSS__*//*__SCARGATE_APP_CSS__*/</style>
@@ -69,7 +71,7 @@
           </svg>
           <span class="nav-label">关于 Scargate</span>
         </span>
-        <span class="nav-count" id="version-label">v1.3.0</span>
+        <span class="nav-count" id="version-label">v1.4.0</span>
       </button>
     </div>
   </aside>
@@ -80,7 +82,10 @@
   </main>
 </div>
 
-<div id="toast-bar" class="local-toast" role="status" aria-live="polite" hidden></div>
+<div class="toast-region" role="region" aria-label="系统通知">
+  <div id="toast-live" class="sr-only" aria-live="polite"></div>
+  <div id="toast-bar" class="local-toast" popover="manual" role="status"></div>
+</div>
 
 <!-- Static provider security notice and option templates (cloned into Composer via DOM) -->
 <template id="provider-warn-tpl">用 Codex CLI 或 AGY 翻译时，尚未验证工具调用已完全禁用。请先检查客户端权限和待发送内容。</template>
@@ -94,13 +99,12 @@
   <option value="byok">BYOK API</option>
 </template>
 
-<!-- Floating 540px Evidence Timeline Drawer -->
-<div id="drawer-backdrop" class="drawer-scrim" hidden></div>
-<aside id="explain-drawer" class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden>
+<!-- Floating 540px Native Top-Layer Evidence Timeline Drawer -->
+<dialog id="explain-drawer" class="drawer-panel" closedby="any" aria-labelledby="drawer-title">
   <div class="drawer-top">
     <div>
       <div id="drawer-verdict" class="drawer-verdict"></div>
-      <h2 id="drawer-title" class="drawer-title">证据链</h2>
+      <h1 id="drawer-title" class="drawer-title">证据链</h1>
       <div id="drawer-sub" class="drawer-sub"></div>
     </div>
     <button type="button" class="btn-icon" data-ui-cmd="close-drawer" aria-label="关闭抽屉">
@@ -111,37 +115,38 @@
   </div>
   <div class="drawer-body" id="drawer-body"></div>
   <div class="drawer-foot" id="drawer-foot" hidden></div>
-</aside>
+</dialog>
 
-<!-- Global Ctrl+K Command Palette -->
-<div id="cmdk-backdrop" class="drawer-scrim" hidden></div>
-<section id="cmdk-modal" class="cmdk-panel" role="dialog" aria-modal="true" aria-label="全局命令与事件搜索" hidden>
+<!-- Global Ctrl+K Native Top-Layer Command Palette -->
+<dialog id="cmdk-modal" class="cmdk-panel" closedby="any" aria-label="全局命令与事件搜索">
   <div class="cmdk-input-wrap">
     <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true">
       <circle cx="9" cy="9" r="5.5"/><path d="M13.2 13.2L17 17"/>
     </svg>
-    <input id="cmdk-input" class="cmdk-input" type="text" placeholder="搜索门禁、粘贴事件 ID 或执行操作…" autocomplete="off" />
-    <span class="kbd">Esc</span>
+    <label for="cmdk-input" class="sr-only">搜索门禁、粘贴事件 ID 或执行操作</label>
+    <input id="cmdk-input" class="cmdk-input" type="text" placeholder="搜索门禁、粘贴事件 ID 或执行操作…" autocomplete="off" autofocus />
+    <button type="button" class="btn-icon" data-ui-cmd="close-cmdk" aria-label="关闭命令面板">
+      <span class="kbd">Esc</span>
+    </button>
   </div>
   <div class="cmdk-list" id="cmdk-list"></div>
-</section>
+</dialog>
 
-<!-- About Scargate Modal -->
-<div id="about-backdrop" class="drawer-scrim" hidden></div>
-<section id="about-modal" class="cmdk-panel" role="dialog" aria-modal="true" aria-label="关于 Scargate" hidden>
+<!-- About Scargate Native Top-Layer Modal -->
+<dialog id="about-modal" class="cmdk-panel" closedby="any" aria-labelledby="about-title">
   <div class="drawer-top">
     <div>
-      <h2 class="drawer-title">Scargate</h2>
+      <h1 id="about-title" class="drawer-title">Scargate</h1>
       <div class="drawer-sub" id="about-sub"></div>
     </div>
-    <button type="button" class="btn-icon" data-ui-cmd="close-about" aria-label="关闭">
+    <button type="button" class="btn-icon" data-ui-cmd="close-about" aria-label="关闭" autofocus>
       <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
         <path d="M4.5 4.5l9 9M13.5 4.5l-9 9"/>
       </svg>
     </button>
   </div>
   <div class="about-body" id="about-body"></div>
-</section>
+</dialog>
 
 <script nonce="__SCARGATE_NONCE__">/*__SCARGATE_APP_JS__*/</script>
 </body>

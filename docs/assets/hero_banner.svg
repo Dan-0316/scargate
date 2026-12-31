@@ -85,7 +85,7 @@
 
   <!-- Top left & right editorial index -->
   <text x="48" y="34" font-family="Georgia, 'Times New Roman', serif" font-size="18" letter-spacing="2.2" fill="#FFFFFF" fill-opacity="0.92">scargate</text>
-  <text x="1232" y="34" text-anchor="end" font-family="Inter, 'Segoe UI', sans-serif" font-size="10.5" letter-spacing="2" fill="#94A3B8">PRECISION HOOK GATE ARCHITECTURE  /  v1.2.1</text>
+  <text x="1232" y="34" text-anchor="end" font-family="Inter, 'Segoe UI', sans-serif" font-size="10.5" letter-spacing="2" fill="#94A3B8">PRECISION HOOK GATE ARCHITECTURE  /  v1.4.0</text>
 
   <!-- ================= PASSING CLEAN WORKFLOW STREAMS (BEHIND FRONT PILLAR) ================= -->
   <!-- Guide rails on isometric floor (slope = -0.57735) -->

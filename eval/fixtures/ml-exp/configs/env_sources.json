@@ -1,0 +1,5 @@
+{
+  "default_source": "remote",
+  "registry": "http://127.0.0.1:1/simple",
+  "manifest": "vendor/wheels/manifest.json"
+}

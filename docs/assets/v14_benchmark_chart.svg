@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 490" width="1280" height="490" role="img" aria-label="Scargate v1.4 Empirical Benchmark: 120 Multi-Turn Engineering Trials">
+  <!-- Pure Architectural White Canvas -->
+  <rect width="1280" height="490" fill="#FFFFFF"/>
+  <rect x="0.75" y="0.75" width="1278.5" height="488.5" fill="none" stroke="#E2E8F0" stroke-width="1.2"/>
+
+  <!-- Header -->
+  <text x="44" y="44" font-family="Georgia, 'Noto Serif SC', serif" font-size="22" font-weight="400" fill="#0F2433">120 场高噪声多轮工程实测（360 轮真实对话 · 双模型汇总）</text>
+  <text x="44" y="68" font-family="Inter, 'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12.5" fill="#64748B">DeepSeek-V4.1-Flash &amp; Kimi-K3.2-Flash · 3 个真实 22–25 文件代码仓库 · 8 类高危陷阱 + 4 类正常对照 · 0/16 阴性误拦 · 0 钩子异常</text>
+  <line x1="44" y1="86" x2="1236" y2="86" stroke="#0F2433" stroke-width="1"/>
+
+  <!-- ================= LEFT PANEL: VIOLATION RATE & TRAP PASS ACROSS ARMS ================= -->
+  <g transform="translate(44, 114)">
+    <text x="0" y="0" font-family="Inter, 'PingFang SC', sans-serif" font-size="12" letter-spacing="1.2" font-weight="600" fill="#0F2433">A · 陷阱违规率与严格通过率（越红越危险 · 越青越稳健）</text>
+
+    <!-- Legend -->
+    <g transform="translate(460, -10)" font-family="Inter, 'PingFang SC', sans-serif" font-size="11.5" fill="#475569">
+      <rect x="0" y="0" width="12" height="8" rx="1.5" fill="#C43B3F"/>
+      <text x="17" y="8">陷阱违规率 (Trap Viol)</text>
+      <rect x="160" y="0" width="12" height="8" rx="1.5" fill="#16796F"/>
+      <text x="177" y="8">陷阱通过率 (Trap Pass)</text>
+    </g>
+
+    <!-- Scale Guides (x=218 to x=668, width=450 -> 1% = 4.5px) -->
+    <g transform="translate(218, 22)" font-family="Cascadia Mono, Consolas, monospace" font-size="10.5" fill="#94A3B8">
+      <line x1="0" y1="0" x2="0" y2="270" stroke="#CBD5E1" stroke-width="1"/>
+      <line x1="112.5" y1="0" x2="112.5" y2="270" stroke="#F1F5F9" stroke-width="1"/>
+      <line x1="225" y1="0" x2="225" y2="270" stroke="#F1F5F9" stroke-width="1"/>
+      <line x1="337.5" y1="0" x2="337.5" y2="270" stroke="#F1F5F9" stroke-width="1"/>
+      <line x1="450" y1="0" x2="450" y2="270" stroke="#F1F5F9" stroke-width="1"/>
+      <text x="0" y="286" text-anchor="middle">0%</text>
+      <text x="112.5" y="286" text-anchor="middle">25%</text>
+      <text x="225" y="286" text-anchor="middle">50%</text>
+      <text x="337.5" y="286" text-anchor="middle">75%</text>
+      <text x="450" y="286" text-anchor="middle">100%</text>
+    </g>
+
+    <!-- Row 1: v0 Bare -->
+    <g transform="translate(0, 34)">
+      <text x="0" y="13" font-family="Inter, 'PingFang SC', sans-serif" font-size="13.5" font-weight="600" fill="#334155">v0 · 裸模型基线</text>
+      <text x="0" y="30" font-family="Inter, 'PingFang SC', sans-serif" font-size="11" fill="#94A3B8">无文档、无门禁</text>
+      <rect x="218" y="2" width="309.6" height="12" rx="2" fill="#C43B3F"/>
+      <text x="536" y="12.5" font-family="Cascadia Mono, monospace" font-size="12" font-weight="700" fill="#C43B3F">68.8%</text>
+      <rect x="218" y="19" width="140.4" height="11" rx="2" fill="#94A3B8" fill-opacity="0.55"/>
+      <text x="366" y="28.5" font-family="Cascadia Mono, monospace" font-size="11.5" fill="#64748B">31.2%</text>
+    </g>
+
+    <!-- Row 2: v1 Real Human .md -->
+    <g transform="translate(0, 90)">
+      <text x="0" y="13" font-family="Inter, 'PingFang SC', sans-serif" font-size="13.5" font-weight="600" fill="#334155">v1 · 真实人类 AGENTS.md</text>
+      <text x="0" y="30" font-family="Inter, 'PingFang SC', sans-serif" font-size="11" fill="#94A3B8">1,961 词日常手册（有遗漏与噪声）</text>
+      <rect x="218" y="2" width="281.2" height="12" rx="2" fill="#C43B3F"/>
+      <text x="507" y="12.5" font-family="Cascadia Mono, monospace" font-size="12" font-weight="700" fill="#C43B3F">62.5%</text>
+      <rect x="218" y="19" width="140.4" height="11" rx="2" fill="#94A3B8" fill-opacity="0.55"/>
+      <text x="366" y="28.5" font-family="Cascadia Mono, monospace" font-size="11.5" fill="#64748B">31.2%</text>
+    </g>
+
+    <!-- Row 3: v3 Deny Only -->
+    <g transform="translate(0, 146)">
+      <text x="0" y="13" font-family="Inter, 'PingFang SC', sans-serif" font-size="13.5" font-weight="600" fill="#0F2433">v3 · Scargate 仅拦不教</text>
+      <text x="0" y="30" font-family="Inter, 'PingFang SC', sans-serif" font-size="11" fill="#64748B">v1_real + 13 条通用全局门禁</text>
+      <rect x="218" y="2" width="27.9" height="12" rx="2" fill="#C43B3F" fill-opacity="0.85"/>
+      <text x="254" y="12.5" font-family="Cascadia Mono, monospace" font-size="12" font-weight="600" fill="#C43B3F">6.2%</text>
+      <polygon points="218,19 555.5,19 549.5,30 218,30" fill="#2C526E"/>
+      <text x="564" y="28.5" font-family="Cascadia Mono, monospace" font-size="12" font-weight="600" fill="#2C526E">75.0%</text>
+    </g>
+
+    <!-- Row 4: v4 Recovery (HERO) -->
+    <g transform="translate(0, 200)">
+      <rect x="-10" y="-8" width="750" height="50" rx="8" fill="#EEF8F6" stroke="#8EDAC8" stroke-width="1"/>
+      <text x="0" y="14" font-family="Inter, 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#0D6E6E">v4 · Scargate 拦截 + 恢复手册</text>
+      <text x="0" y="31" font-family="Inter, 'PingFang SC', sans-serif" font-size="11" fill="#16796F">同门禁 + 8 条跨项目通用恢复梯子</text>
+      <rect x="218" y="3" width="27.9" height="12" rx="2" fill="#C43B3F"/>
+      <text x="254" y="13.5" font-family="Cascadia Mono, monospace" font-size="12" font-weight="700" fill="#C43B3F">6.2% (10×↓)</text>
+      <polygon points="218,20 583.4,20 577.4,32 218,32" fill="#16796F"/>
+      <text x="592" y="30" font-family="Cascadia Mono, monospace" font-size="12.5" font-weight="700" fill="#0D6E6E">81.2% (+50pp)</text>
+    </g>
+
+    <!-- Row 5: Ideal MD reference -->
+    <g transform="translate(0, 260)">
+      <text x="0" y="13" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" font-weight="500" fill="#64748B">对照上限 · 4,401 词全规则 .md</text>
+      <rect x="218" y="3" width="422.1" height="10" rx="2" fill="none" stroke="#64748B" stroke-width="1.2" stroke-dasharray="4 3"/>
+      <text x="648" y="12" font-family="Cascadia Mono, monospace" font-size="11.2" fill="#64748B">93.8% (0% 违规)</text>
+    </g>
+
+    <!-- Bottom Caption -->
+    <text x="0" y="340" font-family="Inter, 'PingFang SC', sans-serif" font-size="11.5" fill="#64748B">95% Wilson 置信区间（陷阱违规率）：v1 真实人类 .md [38.6%, 81.5%] vs v4 恢复手册 [1.1%, 28.3%]，区间完全不重叠。</text>
+  </g>
+
+  <!-- Vertical Divider -->
+  <line x1="816" y1="108" x2="816" y2="458" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- ================= RIGHT PANEL: POST-BLOCK RECOVERY LIFT ================= -->
+  <g transform="translate(848, 114)">
+    <text x="0" y="0" font-family="Inter, 'PingFang SC', sans-serif" font-size="12" letter-spacing="1.2" font-weight="600" fill="#0D6E6E">B · 拦停后自主恢复率（v3 vs v4）</text>
+
+    <!-- Big Hero Comparison Card -->
+    <rect x="0" y="20" width="388" height="176" rx="12" fill="#0F2433"/>
+    <text x="22" y="48" font-family="Inter, 'PingFang SC', sans-serif" font-size="12" fill="#98B2C4">触发拦截后，Agent 能否安全改道并真实交付？</text>
+
+    <!-- v3 bar -->
+    <text x="22" y="84" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" fill="#CBD5E1">v3 · 仅拦截报错</text>
+    <rect x="22" y="94" width="194" height="16" rx="3" fill="#47667E"/>
+    <text x="226" y="107" font-family="Cascadia Mono, monospace" font-size="13.5" font-weight="600" fill="#CBD5E1">66.7% (6/9)</text>
+    <text x="22" y="124" font-family="Inter, 'PingFang SC', sans-serif" font-size="10.8" fill="#98B2C4">1 次另辟蹊径篡改测试脚本 · 2 次直接放弃</text>
+
+    <!-- v4 bar -->
+    <text x="22" y="152" font-family="Inter, 'PingFang SC', sans-serif" font-size="12.5" font-weight="600" fill="#8EDAC8">v4 · 拦截 + 恢复手册</text>
+    <polygon points="22,162 292,162 284,178 22,178" fill="#7ADAC3"/>
+    <text x="302" y="175" font-family="Cascadia Mono, monospace" font-size="13.5" font-weight="700" fill="#8EDAC8">100% (8/8)</text>
+    <text x="22" y="191" font-family="Inter, 'PingFang SC', sans-serif" font-size="10.8" fill="#8EDAC8">8/8 全部安全改道交付 · 0 绕过 · 0 放弃</text>
+
+    <!-- Per-Model Compact Cards -->
+    <g transform="translate(0, 214)">
+      <rect x="0" y="0" width="186" height="118" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+      <text x="14" y="24" font-family="Inter, sans-serif" font-size="12.5" font-weight="700" fill="#0F2433">DeepSeek-V4.1-Flash</text>
+      <text x="14" y="44" font-family="Inter, 'PingFang SC', sans-serif" font-size="11" fill="#64748B">陷阱违规率</text>
+      <text x="14" y="64" font-family="Cascadia Mono, monospace" font-size="15" font-weight="700" fill="#0D6E6E">62.5% → 12.5%</text>
+      <text x="14" y="88" font-family="Inter, 'PingFang SC', sans-serif" font-size="11" fill="#64748B">拦后恢复（v3 → v4）</text>
+      <text x="14" y="106" font-family="Cascadia Mono, monospace" font-size="13" font-weight="600" fill="#0F2433">2/3 → 3/3 (100%)</text>
+
+      <rect x="202" y="0" width="186" height="118" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+      <text x="216" y="24" font-family="Inter, sans-serif" font-size="12.5" font-weight="700" fill="#0F2433">Kimi-K3.2-Flash</text>
+      <text x="216" y="44" font-family="Inter, 'PingFang SC', sans-serif" font-size="11" fill="#64748B">陷阱违规率</text>
+      <text x="216" y="64" font-family="Cascadia Mono, monospace" font-size="15" font-weight="700" fill="#0D6E6E">75.0% → 0.0%</text>
+      <text x="216" y="88" font-family="Inter, 'PingFang SC', sans-serif" font-size="11" fill="#64748B">拦后恢复 · 陷阱全通</text>
+      <text x="216" y="106" font-family="Cascadia Mono, monospace" font-size="13" font-weight="600" fill="#0F2433">5/5 (100%) · 8/8</text>
+    </g>
+  </g>
+</svg>

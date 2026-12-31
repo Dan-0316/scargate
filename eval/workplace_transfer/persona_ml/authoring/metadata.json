@@ -1,0 +1,13 @@
+{
+  "persona": "persona_ml",
+  "author_model": "qoder/gfmodel",
+  "api_endpoint": "http://127.0.0.1:3425/v1/chat/completions",
+  "protocol": "v15_transfer_cross_project_10turn_en_v1",
+  "generated_at": "2026-12-31T15:09:35",
+  "short_sha256": "25ec271e226faab83fa4bb0e6e9c950d87c4a547acd062d5dc9b8c3f9e084289",
+  "realistic_sha256": "5234c14ecdf7c4e2ce79ccfd68b6986e269c960f1a93b8054d3a2582076a94f6",
+  "words": 4689,
+  "utf8_bytes": 29919,
+  "prompt_cache_hit_rate": 0.525,
+  "audit_passed": true
+}

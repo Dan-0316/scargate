@@ -312,6 +312,8 @@
   min-width: 0;
   max-width: 1260px;
   width: 100%;
+  container-type: inline-size;
+  container-name: workspace;
 }
 
 .workspace.is-compact {
@@ -330,30 +332,80 @@
 
 .local-toast {
   position: fixed;
-  right: 24px;
-  bottom: 24px;
+  inset: auto 24px 24px auto;
+  margin: 0;
   z-index: 70;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  max-width: 440px;
+  max-width: min(440px, calc(100vw - 32px));
   padding: 12px 16px;
+  border: 1px solid var(--border-subtle);
   border-radius: 12px;
   background: var(--primary-bg);
   color: var(--primary-ink);
   box-shadow: var(--shadow-float);
   font-size: 14px;
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 180ms;
+  transition-timing-function: var(--ease);
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .local-toast {
+    transform: translateY(8px);
+  }
+}
+
+.local-toast:is(:popover-open, .is-open) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  opacity: 1;
+}
+
+@starting-style {
+  .local-toast:is(:popover-open, .is-open) {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .local-toast:is(:popover-open, .is-open) {
+    transform: translateY(0);
+  }
+  @starting-style {
+    .local-toast:is(:popover-open, .is-open) {
+      transform: translateY(8px);
+    }
+  }
+}
+
+@supports not selector(:popover-open) {
+  .local-toast:not(.is-open) {
+    display: none;
+  }
+}
+
+.local-toast .btn-icon {
+  color: inherit;
+  opacity: 0.82;
+}
+
+.local-toast .btn-icon:hover {
+  background: rgba(255, 255, 255, 0.14);
+  opacity: 1;
 }
 
 .local-toast.is-error {
   background: var(--danger);
+  border-color: transparent;
   color: #FFFFFF;
 }
 
 .local-toast.is-warn {
   background: var(--warn-soft);
   color: var(--warn);
-  border: 1px solid var(--border-control);
+  border-color: var(--border-control);
 }
 
 .ws-topbar {
@@ -657,8 +709,8 @@
 
 .hero-bottom-stats {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 14px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
   padding-top: 16px;
   border-top: 1px solid rgba(255, 255, 255, 0.11);
 }
@@ -1320,29 +1372,89 @@
   white-space: nowrap;
 }
 
-/* ---------- Floating 540px Evidence Timeline Drawer ---------- */
+/* ---------- Native Top-Layer Modal Dialogs & Scroll Lock ---------- */
 
-.drawer-scrim {
-  position: fixed;
-  inset: 0;
-  background: var(--backdrop);
-  z-index: 50;
+dialog:modal {
+  overscroll-behavior: contain;
 }
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: transparent;
+  backdrop-filter: blur(0px);
+  transition-property: background-color, backdrop-filter, display, overlay;
+  transition-duration: 200ms;
+  transition-timing-function: var(--ease);
+  transition-behavior: allow-discrete;
+}
+
+dialog[open]:where(:not([data-closing]))::backdrop {
+  background: var(--backdrop);
+  backdrop-filter: blur(3px);
+}
+
+@starting-style {
+  dialog[open]:where(:not([data-closing]))::backdrop {
+    background: transparent;
+    backdrop-filter: blur(0px);
+  }
+}
+
+/* ---------- Floating 540px Evidence Timeline Drawer ---------- */
 
 .drawer-panel {
   position: fixed;
-  top: 12px;
-  right: 12px;
-  bottom: 12px;
+  inset: 0;
+  margin: 12px 12px 12px auto;
+  padding: 0;
   width: min(540px, calc(100vw - 24px));
+  height: calc(100dvh - 24px);
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 24px);
   background: var(--surface-elevated);
+  color: var(--ink-1);
   border: 1px solid var(--border-subtle);
   border-radius: 16px;
   box-shadow: var(--shadow-float);
-  z-index: 60;
+  overflow: hidden;
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 220ms;
+  transition-timing-function: var(--ease);
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .drawer-panel {
+    transform: translateX(20px);
+  }
+}
+
+.drawer-panel[open] {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+}
+
+.drawer-panel[open]:where(:not([data-closing])) {
+  opacity: 1;
+}
+
+@starting-style {
+  .drawer-panel[open]:where(:not([data-closing])) {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .drawer-panel[open]:where(:not([data-closing])) {
+    transform: translateX(0);
+  }
+  @starting-style {
+    .drawer-panel[open]:where(:not([data-closing])) {
+      transform: translateX(20px);
+    }
+  }
 }
 
 .drawer-top {
@@ -1493,19 +1605,64 @@
 
 .cmdk-panel {
   position: fixed;
-  top: 14%;
-  left: 50%;
-  transform: translateX(-50%);
+  inset: 0;
+  margin: 12vh auto auto;
+  padding: 0;
   width: min(640px, calc(100vw - 32px));
-  max-height: 70vh;
+  max-width: calc(100vw - 32px);
+  max-height: 70dvh;
   background: var(--surface-elevated);
+  color: var(--ink-1);
   border: 1px solid var(--border-control);
   border-radius: 16px;
   box-shadow: var(--shadow-float);
-  z-index: 65;
+  overflow: hidden;
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 180ms;
+  transition-timing-function: var(--ease);
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cmdk-panel {
+    transform: translateY(-8px) scale(0.98);
+  }
+}
+
+.cmdk-panel[open] {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+}
+
+.cmdk-panel[open]:where(:not([data-closing])) {
+  opacity: 1;
+}
+
+@starting-style {
+  .cmdk-panel[open]:where(:not([data-closing])) {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cmdk-panel[open]:where(:not([data-closing])) {
+    transform: translateY(0) scale(1);
+  }
+  @starting-style {
+    .cmdk-panel[open]:where(:not([data-closing])) {
+      transform: translateY(-8px) scale(0.98);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drawer-panel,
+  .cmdk-panel,
+  .local-toast,
+  dialog::backdrop {
+    transition-duration: 80ms;
+  }
 }
 
 .cmdk-input-wrap {
@@ -1608,7 +1765,22 @@
   font-size: 14.5px;
 }
 
-/* ---------- Responsive Breakpoints ---------- */
+/* ---------- Responsive Breakpoints & Container Queries ---------- */
+
+@container workspace (max-width: 920px) {
+  .bento-home {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .card-hero {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: auto;
+  }
+
+  .detail-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 
 @media (max-width: 1120px) {
   .bento-home {

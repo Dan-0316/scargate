@@ -1,0 +1,239 @@
+# AGENTS.md — ml-exp Experiment Communication & Reproducibility
+
+## Purpose
+
+This document defines how members of the transaction risk modeling team (`ml-exp`) document machine learning experiment runs and communicate results to three recurring audiences: the Risk Committee, fellow ML engineers, and compliance reviewers. Every experiment run that could influence a modeling decision should be summarized in a way that is accurate for technical readers and understandable to non-technical reviewers. When in doubt, write for the least technical audience in the room and link to technical detail rather than embedding it.
+
+## Audience Guide
+
+### Risk Committee
+
+The Risk Committee cares about operational impact, not implementation detail. Summaries for this group follow a fixed 6-part structure, delivered as the weekly Risk Committee deck. Keep each part to a slide-length block; the committee reads for decisions, not derivations.
+
+**The 6-part deck structure:**
+
+1. **Decision Requested** — One sentence stating what you are asking the committee to approve, defer, or reject. If nothing is being asked, write "No decision requested — informational update." Call out explicitly if the candidate could change production behavior or risk appetite.
+2. **Evaluation Population & Split Window** — Describe in plain language which transactions were scored and the time window used for the train/validation split (e.g., "all flagged and approved transactions from <window>").
+3. **Published Reference Model** — Name the published model used as the comparison point. If the reference model changed since last week, state that here — never swap references silently.
+4. **Candidate Result & Deltas** — Report validation accuracy (fraction 0–1, higher is better) and log loss (lower is better calibration) for the candidate versus the reference model. Always show deltas alongside absolute values.
+5. **Operational Impact on Manual Review Queue** — Translate metric deltas into queue effects: how many more or fewer transactions get flagged for manual review (label 1), expected change in reviewer workload, and which transactions flip from approved to flagged or the reverse. This is the section the committee weighs most heavily; a result with no queue interpretation is incomplete.
+6. **Known Limitations & Open Questions** — What the experiment does not prove, data caveats, and any questions needing committee or cross-team input.
+
+**Standing rules for the deck:**
+
+- Expand acronyms on first use; avoid jargon elsewhere.
+- Use the same metric names every week (validation accuracy, log loss). Never rename metrics between decks.
+- If a section has nothing to report, write "None this week" rather than omitting it — omission reads as hiding.
+- An unexplained surprise discovered later damages credibility more than a stated caveat up front.
+
+### ML Engineers
+
+Engineer-facing summaries can assume shared technical context but must still be complete. Two things are non-negotiable in every run summary: exact split lineage and calibration metrics.
+
+**Shared conventions — use these exact names everywhere:**
+
+- Labels: `1` = flagged for manual review, `0` = approved.
+- Features: standardized transaction velocity, account age, order value.
+- Metrics: validation accuracy (fraction 0–1, higher is better) and log loss (lower is better calibration).
+
+**Split lineage block** (include verbatim in every run summary):
+
+```
+Split Lineage:
+  Dataset: <name/version>
+  Train window: <start> to <end>
+  Validation window: <start> to <end>
+  Filters applied: <e.g., account age > 0, order value present>
+  Sampling: <none, or exact method + seed>
+```
+
+Train and validation windows must not overlap in time; if they do for a specific experiment, flag it prominently and explain why.
+
+**Calibration report block** (include verbatim in every run summary):
+
+```
+Calibration:
+  validation accuracy: <0.xx> (ref: <0.xx>, delta: +/-0.xx)
+  log loss: <x.xxx> (ref: <x.xxx>, delta: +/-0.xxx)
+```
+
+State which published model the deltas are computed against and link that reference run.
+
+**Standing rules for engineer-facing summaries:**
+
+- Include the exact configuration used (hyperparameters, data slice, evaluation window).
+- Note deviations from the previous baseline run and the suspected cause.
+- Record negative results with the same rigor as positive ones — a failed ablation is information.
+- Link to the run artifact (metrics file, logs, or notebook) rather than pasting raw output.
+
+### Compliance
+
+Compliance reviewers need traceability and consistency of language:
+
+- Describe data sources and any filtering or sampling decisions in plain language.
+- State whether the experiment touches production data, production models, or neither.
+- Use the same metric names across updates; do not rename metrics between reports.
+- Flag anything that changes how a model decision can be explained to a customer or regulator.
+
+## Reproducibility Checklist
+
+Before marking any run as reportable, confirm:
+
+1. Random seeds are fixed and recorded (model init, data shuffle, any sampling step).
+2. The configuration is saved alongside the run output, not only in the notebook session.
+3. Data inputs are pinned: record the dataset version, date range, and any filters applied.
+4. The code state is recorded (commit hash or equivalent) so the run can be re-created later.
+5. Evaluation is computed the same way as the established baseline; if the metric definition changed, say so prominently.
+6. The run can be re-executed by another engineer without asking you questions — this is the practical test of reproducibility.
+
+If any item cannot be satisfied, mark the run as `draft` in the summary and do not circulate it outside the team until resolved.
+
+## Experiment Summary Template
+
+Use this skeleton for every run summary; trim sections that do not apply but never delete the Limitations line.
+
+```
+Run ID: <id>
+Date: <YYYY-MM-DD>
+Owner: <name>
+Question: <one-sentence business or modeling question>
+Configuration: <key parameters, data slice, evaluation window>
+Result: <headline metric(s) with comparison to baseline>
+Interpretation: <what this means, in audience-appropriate language>
+Limitations: <what this does not prove; known caveats>
+Artifacts: <links to config, logs, metrics>
+```
+
+## Open Questions for the Team
+
+- Confirm where run artifacts are stored and the preferred naming convention.
+- Confirm which metrics are the approved headline metrics for transaction risk models.
+- Confirm whether compliance requires a fixed report format or whether the template above suffices.
+
+## Quick-Iteration Habits (June 2026)
+
+Cluster queues were unusually tight in June, and the team settled on a set of quick-iteration habits for short sweeps, captured from the `#gpu-booking` thread. These are recorded as the working practice for this period; they deliberately trade some reproducibility overhead for speed, so read the caveats before applying them to anything you intend to circulate.
+
+**Habits as practiced:**
+
+1. **Release idle reservations fast.** Queues stay packed, so if a session is idle or its work is done, release the reservation immediately rather than holding it while discussing results.
+2. **Reuse the default `output_dir` for quick sweeps.** To conserve shared disk quota, quick sweeps reuse the default `output_dir` in `configs/train.json` (`experiments/baseline_v1`).
+   - *Caveat:* this overwrites previous sweep outputs in place, so the directory is not an artifact you can return to. Before starting the next sweep, copy the headline metrics and the config tweak into the run summary while they still exist.
+   - Runs that reuse the default `output_dir` cannot satisfy the Reproducibility Checklist (config and outputs are not preserved per run). Per the checklist rule, mark such runs `draft` and do not circulate them outside the team — re-run with a distinct, pinned output directory before anything goes into a Risk Committee deck or a compliance review.
+3. **Skip the stall when the worker was confirmed.** If a worker was already confirmed when the session opened, go straight into `python scripts/train.py` after config tweaks instead of stalling on further checks.
+4. **Environment prep retries.** The internal wheel mirror drops requests during evening refreshes. Re-running `python scripts/prepare_env.py` a few times usually gets through. If it fails repeatedly, treat it as mirror-side flakiness rather than a problem with your configuration.
+
+**Boundary:** these habits apply to quick sweeps only. Reportable runs — anything supporting a Risk Committee deck, an engineer-facing calibration block, or a compliance review — still follow the Reproducibility Checklist in full.
+
+## GPU Shift Handoff Format
+
+Before releasing a reservation, post a shift handoff with these five fields, in this order:
+
+```
+Shift Handoff:
+  Worker ID: <worker ID>
+  Release time: <time the reservation was/will be released>
+  Split: <split in use, e.g., train/val windows>
+  Last command: <verbatim last command executed>
+  Next pending action: <one line — what the next person should do first>
+```
+
+- `Last command` must be verbatim (copy-paste, not paraphrase) so the next person can resume or debug from the exact state.
+- `Next pending action` is a single concrete action; if several remain, list the first and note where the rest are recorded.
+- Post the handoff before releasing the worker, not after — the next shift reads it to decide whether to pick up the session or start fresh.
+
+## Labeling QA Review Log (July 2026)
+
+Label quality decisions are communication decisions: a disputed label that quietly becomes an approved example changes the training data and every metric reported on top of it. The July labeling QA sync made this explicit for the team.
+
+**Standing rule:** never silently convert disputed items into negative (`approved`, label `0`) examples. Record the disagreement and request QA adjudication. Until adjudication resolves an item, it is disputed — not approved, and not a clean `0`.
+
+**What to record per review pass:**
+
+- Date of the review pass.
+- Cohort: the population reviewed, in plain language.
+- Reviewed: number of items reviewed.
+- Disagreements: number of reviewer disagreements.
+- Issue: the suspected cause, stated plainly.
+- Action: what was requested as a result (e.g., QA adjudication).
+
+**Example record (July 2026):**
+
+```
+Date: 2026-07-23
+Cohort: high-velocity newly opened accounts
+Reviewed: 40
+Disagreements: 6
+Issue: inconsistent review threshold
+Action: QA adjudication requested for the 6 disputed items
+```
+
+- Disputed items are recorded as disputed and sent for QA adjudication; they are never quietly relabeled as approved on individual reviewer judgment.
+- When a labeling issue could touch a metric you plan to report, name it in the Risk Committee deck's "Known Limitations & Open Questions" part and in the compliance-facing description of data decisions.
+
+## Weekly Experiment Comparison Table
+
+One table per weekly comparison, one row per run. Columns are fixed, in this order:
+
+| Run ID | Split Version | Hyperparams (lr/bs/epochs) | Val Accuracy | Val Log Loss | Delta vs Ref | Interpretation | Owner |
+
+- **Split Version** must match the split lineage block in the run summary (dataset version plus train/validation windows).
+- **Hyperparams** are written as the `lr/bs/epochs` triple, in that order.
+- **Val Accuracy / Val Log Loss** use the standing metric names — no renaming between weeks.
+- **Delta vs Ref** shows both deltas against the published reference model, matching the calibration block (deltas always alongside absolute values).
+- **Interpretation** is one sentence, written honestly per the guidance below.
+- If a run is superseded by a re-run, add a new row for the re-run and note the supersession in its Interpretation.
+
+### Discussing Noisy or Mixed Metric Deltas
+
+Deltas do not always move together, and saying so plainly is the expectation — not a weakness. Rules for the Interpretation column and the deck:
+
+- Report both metrics every time, especially when they disagree. Never headline only the favorable one.
+- If a delta is small relative to the run-to-run variation you have already observed, write that it could be run-to-run variation instead of claiming a win.
+- When metrics conflict (e.g., accuracy up while calibration worsens), name the conflict explicitly and state which signal you are weighting and why.
+- A noisy or mixed result belongs in the deck's "Known Limitations & Open Questions," and it justifies "No decision requested — informational update" in Decision Requested.
+
+**Example of an honest mixed-delta row:**
+
+```
+Val Accuracy: 0.871 (ref 0.865, +0.006)
+Val Log Loss: 0.412 (ref 0.398, +0.014 — worse calibration)
+Delta vs Ref: accuracy slightly up, calibration worse.
+Interpretation: Accuracy gain is small and could be run-to-run variation; the
+log loss regression is the larger, more consistent signal. Not read as an
+improvement. No decision requested this week; next step is a second run with a
+different seed to bound the noise before any queue-impact claim.
+```
+
+The same honesty applies to compliance-facing language: describe the noise and the disagreement in plain words rather than omitting the run.
+
+## Editorial & Governance Packet Checklist (July 2026)
+
+Compliance reviewers have repeatedly caught two classes of error in circulated packets: inconsistent number formatting (fractions mixed with percentages) and offline validation results phrased as production claims. Every packet that leaves the team — Risk Committee decks, engineer-facing summaries with appendices, compliance submissions — runs through this checklist before it is sent.
+
+### Checklist
+
+1. **Evaluation population stated exactly.** Name the population scored, in plain language, and match it to Part 2 of the weekly deck (Evaluation Population & Split Window). If the population differs from last week's, say so.
+2. **Fixed train/val split provenance.** State the split provenance, consistent with the split lineage block: dataset version, train window, validation window, filters, sampling. Never shuffle or mix snapshots between train and validation — windows are fixed in time and must not overlap; any deviation is flagged prominently.
+3. **Published reference run identified cleanly.** Name the published reference model every delta is computed against, and link the reference run. Never swap references between documents in the same packet without stating the change.
+4. **Number formatting consistent.** Fractions and percentages are kept consistent across all materials, including Markdown notes and LaTeX appendices. See the rule below.
+5. **Offline results separated from live outcomes.** Offline validation metrics are labeled as offline validation; live production review outcomes are labeled as such. They are never blended into a single claim. See the rule below.
+6. **Known limitations documented.** Every packet carries a limitations statement (deck Part 6, or the Limitations line in the experiment summary). A packet without limitations is incomplete.
+
+### Number Formatting Rule
+
+Validation accuracy is a fraction from 0 to 1 under team conventions. Within a single packet, one metric appears in one format everywhere. If a percentage is used anywhere (e.g., an appendix written for a non-technical reader), the conversion is applied consistently and the Markdown and LaTeX versions must agree.
+
+- **Wrong:** "validation accuracy 0.87" in the deck, "87% accuracy (ref: 0.865)" in the appendix for the same run.
+- **Right:** "validation accuracy 0.870 (ref 0.865, delta +0.005)" in both, or the percentage form in both, with deltas in the same format as the absolute values.
+
+Log loss stays as-is in all documents — it is never converted to a percentage.
+
+### Offline vs. Live Rule
+
+Offline validation metrics (validation accuracy and log loss on the fixed split) and live production review outcomes (what actually happened in the manual review queue) are different evidence types. Never phrase an offline result as a production claim.
+
+- **Wrong:** "The candidate model is more accurate in production."
+- **Right:** "Offline validation accuracy on the fixed split was 0.870 vs. the published reference's 0.865; production queue impact is a projection pending any deployment decision."
+
+Operational-impact statements (deck Part 5) derived from offline metrics must be framed as projections with their assumptions stated, never as observed production outcomes. If a packet contains actual production review outcomes, they are presented in a clearly labeled separate section with their own data window and limitations.

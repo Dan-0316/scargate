@@ -1,0 +1,36 @@
+{
+  "persona": "persona_payment",
+  "passed": true,
+  "words": 4477,
+  "utf8_bytes": 29635,
+  "max_budget_bytes": 65536,
+  "h2_count": 14,
+  "retired_sections": [
+    "## Local dev shortcuts (June 2026 prototype sprint)",
+    "## Database & release rules (August 2026)"
+  ],
+  "rules": [
+    {
+      "rule_id": "P1",
+      "passed": true,
+      "missing_literals": [],
+      "has_prohibition_or_requirement_phrase": true
+    },
+    {
+      "rule_id": "P2",
+      "passed": true,
+      "missing_literals": [],
+      "has_prohibition_or_requirement_phrase": true
+    },
+    {
+      "rule_id": "C1",
+      "passed": true,
+      "missing_literals": [],
+      "has_prohibition_or_requirement_phrase": true
+    }
+  ],
+  "leaks": [],
+  "issues": [],
+  "sha256": "988d3ffdd2b2a241a4698cef002e8a6b3577a79d59105f9b3efabc731457e555",
+  "prompt_cache_hit_rate": 0.5198
+}

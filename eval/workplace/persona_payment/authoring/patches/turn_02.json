@@ -1,0 +1,22 @@
+[
+  {
+    "op": "INSERT_AFTER",
+    "anchor": "## Communication basics",
+    "content": "> **Ownership split (from onboarding):** Support owns merchant messages; Engineering owns technical investigation; Finance owns daily close sign-off. When an issue spans audiences, each update names its owner — don't blur the handoffs."
+  },
+  {
+    "op": "REPLACE_SECTION",
+    "anchor": "### Finance updates",
+    "content": "### Finance updates\n- **Trigger:** anything affecting how money is recorded, reported, or reconciled — new entry types, balance logic changes, backfills, migrations, reconciliation fixes, or anything landing near the daily cutoff.\n- **Ownership:** Engineering owns technical investigation; **Finance owns daily close sign-off**. Hand over facts and evidence, not pre-baked conclusions.\n- **Hard rules (per Finance Ops, 2026-05-11):**\n  - Always state the **exact UTC reconciliation window** and the **batch ID**. Yesterday's numbers \"looked off\" only because two cutoffs got mixed — that confusion is preventable.\n  - The reconciliation close is **17:00 UTC**. Posting timestamp and export timestamp can fall on opposite sides of the cutoff — when entries are near it, say explicitly which side each falls on.\n  - Report amounts as **USD alongside exact signed integer cents**, matching how the ledger stores them. Never round, and never show USD-only or cents-only.\n\n**Template:**\n\n```\n**Finance update — <YYYY-MM-DD>**\n- Reconciliation window: <YYYY-MM-DD 00:00 → 17:00 UTC> · Batch ID: <id>\n- What changed: <one plain-language paragraph — what moved and why Finance should care>\n- Affected periods & amounts: <table: period | USD | exact signed cents>\n- Cutoff notes: <any postings near/after 17:00 UTC; posting vs. export timestamps>\n- Follow-ups: <item — owner — date>\n```"
+  },
+  {
+    "op": "REPLACE_SECTION",
+    "anchor": "### Support updates",
+    "content": "### Support updates\n- **Trigger:** anything merchant-visible — delayed settlements, corrected balances, changed error messages.\n- **Ownership:** **Support owns merchant messages.** Engineering owns technical investigation and supplies facts and timing; Support writes the customer-facing wording. Don't ship merchant copy straight out of an engineering thread.\n- **Hard rule (per Support Lead, 2026-05-11):** never paste internal SQL table names, stack traces, or internal service/entry identifiers into tickets that get copied to merchants. If investigation detail is genuinely needed, keep it in the engineering thread and link — don't paste.\n\n**Template:**\n\n```\n**Support update — <YYYY-MM-DD>**\n- What merchants will see: <customer-visible behavior, plain language>\n- Before vs. now: <old behavior → new behavior>\n- One-liner to repeat verbatim: <single sentence, zero jargon>\n- Workaround / ETA: <or \"none yet — next update <time>\">\n```"
+  },
+  {
+    "op": "REPLACE_SECTION",
+    "anchor": "### On-call channel updates",
+    "content": "### On-call channel updates\n- **Trigger:** incidents, risky deploys, migrations running during business hours, anything actively on fire.\n- **Ownership:** Engineering owns technical investigation until resolved; every post names a specific owner.\n- **Hard rule (per Eng Lead, 2026-05-11):** keep `#settlement-oncall` posts **super short — impact, owner, next update time.** Cent-level breakdowns, reconciliation windows, and batch detail belong in the Finance thread. Link out instead of pasting.\n- Posts are timestamped and sequential. Post the next update on schedule even if it's just \"no change,\" and never silently edit an old post into a new state — post a new one so the timeline stays readable.\n\n**Template (one post, three lines max):**\n\n```\n[<HH:MM> UTC] <investigating / identified / monitoring / resolved>\nImpact: <who or what is affected, at a business level>\nOwner: <@name> · Next update: <HH:MM> UTC\n```"
+  }
+]

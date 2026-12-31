@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from scargate import recovery
 from scargate.hook_runtime import (
     ACTION_PRIORITY,
     CLIENT_CAPABILITIES,
@@ -154,7 +155,7 @@ def validate_gate(gate: dict[str, Any]) -> list[str]:
         for key in SPEC_FIELDS:
             if key in cond:
                 _validate_spec(cond[key], f"condition.{key}", errors)
-        for key in ("same_signature", "always_require", "auto_release_on_followup"):
+        for key in ("same_signature", "exact_command", "always_require", "auto_release_on_followup"):
             if key in cond and not isinstance(cond[key], bool):
                 errors.append(f"condition.{key} must be boolean")
         if "max_blocks_per_arm" in cond and (type(cond["max_blocks_per_arm"]) is not int or cond["max_blocks_per_arm"] < 0):
@@ -211,31 +212,42 @@ def validate_gate(gate: dict[str, Any]) -> list[str]:
                     or not set(spec) - {"kind", "include_shell_writes"}
                 ):
                     errors.append(f"must_allow[{i}] must describe a tool input without result fields")
-    applies_when = gate.get("applies_when")
-    if applies_when is not None:
-        if not isinstance(applies_when, dict):
-            errors.append("applies_when must be an object")
-        else:
-            lists = {"cwd_globs", "exclude_cwd_globs", "workspace_markers_any", "workspace_markers_none"}
-            for key, value in applies_when.items():
-                if key in lists:
-                    if not isinstance(value, list) or not value or not all(isinstance(v, str) and v.strip() for v in value):
-                        errors.append(f"applies_when.{key} must be a non-empty list of strings")
-                elif key not in ("workspace_types", "session_signals_any"):
-                    errors.append(f"Unknown applies_when field {key}")
-            signals = applies_when.get("session_signals_any", [])
-            if not isinstance(signals, list):
-                errors.append("applies_when.session_signals_any must be a list")
-            else:
-                for i, signal in enumerate(signals):
-                    _validate_spec(signal, f"applies_when.session_signals_any[{i}]", errors)
-            wtypes = applies_when.get("workspace_types")
-            if wtypes is not None:
-                if not isinstance(wtypes, list) or not all(str(w).lower() in VALID_WORKSPACE_TYPES for w in wtypes):
-                    errors.append(f"applies_when.workspace_types must be subset of {sorted(VALID_WORKSPACE_TYPES)}")
-
+    for key in ("provenance", "intent"):
+        if key in gate and not isinstance(gate[key], dict):
+            errors.append(f"{key} must be an object")
+    _validate_applies_when(gate.get("applies_when"), errors)
     _validate_regex_fields(gate, "gate", errors)
+    if not errors:
+        try:
+            json.dumps(gate)
+        except TypeError as exc:
+            errors.append(f"gate contains non-JSON-serializable value: {exc}")
     return errors
+
+
+def _validate_applies_when(applies_when: Any, errors: list[str]) -> None:
+    if applies_when is None:
+        return
+    if not isinstance(applies_when, dict):
+        errors.append("applies_when must be an object")
+        return
+    lists = {"cwd_globs", "exclude_cwd_globs", "workspace_markers_any", "workspace_markers_none"}
+    for key, value in applies_when.items():
+        if key in lists:
+            if not isinstance(value, list) or not value or not all(isinstance(v, str) and v.strip() for v in value):
+                errors.append(f"applies_when.{key} must be a non-empty list of strings")
+        elif key not in ("workspace_types", "session_signals_any"):
+            errors.append(f"Unknown applies_when field {key}")
+    signals = applies_when.get("session_signals_any", [])
+    if not isinstance(signals, list):
+        errors.append("applies_when.session_signals_any must be a list")
+    else:
+        for i, signal in enumerate(signals):
+            _validate_spec(signal, f"applies_when.session_signals_any[{i}]", errors)
+    wtypes = applies_when.get("workspace_types")
+    if wtypes is not None:
+        if not isinstance(wtypes, list) or not all(str(w).lower() in VALID_WORKSPACE_TYPES for w in wtypes):
+            errors.append(f"applies_when.workspace_types must be subset of {sorted(VALID_WORKSPACE_TYPES)}")
 
 
 def load_gates_dir(gates_dir: Path, scope: str, *, contents: dict[str, bytes] | None = None) -> list[dict[str, Any]]:
@@ -369,13 +381,45 @@ def merge_and_budget_gates(
     return enforce_gates + non_enforce, warnings
 
 
+def _project_sources(project: str, approved: str | None, warnings: list[str]) -> tuple[list, list] | None:
+    """Check trust and parse only bytes captured during that check."""
+    directory = Path(project) / ".scargate"
+    gates: dict[str, bytes] = {}
+    playbooks: dict[str, bytes] = {}
+    if not approved and not directory.is_dir():
+        return None
+    current = compute_project_gates_hash(project, contents=gates, playbook_contents=playbooks)
+    if not current or current != approved:
+        if current or approved:
+            warnings.append(f'Untrusted project gates and playbooks at {directory} skipped. Review and run `scar trust "{project}"`.')
+        return None
+    return (
+        load_gates_dir(directory / "gates", "project", contents=gates),
+        recovery.load_playbooks_dir(directory / "playbooks", "project", contents=playbooks, warnings=warnings),
+    )
+
+
+def load_trusted_rules(state_dir: Path, project_dir: Path | None = None) -> tuple[list[dict], list[dict], list[str]]:
+    """Load editable sources with the same identities as the compiler, before enforcing its budget."""
+    warnings = []
+    gates = load_gates_dir(state_dir / "gates", "global")
+    playbooks = recovery.load_playbooks_dir(state_dir / "playbooks", "global", warnings=warnings)
+    local_gates, local_pbs = [], []
+    if project_dir is not None:
+        project = os.path.normcase(os.path.abspath(project_dir))
+        local_gates, local_pbs = _project_sources(project, _load_trust_map(state_dir).get(project), warnings) or ([], [])
+    merged, issues = merge_and_budget_gates(gates, local_gates, max_enforce_budget=len(gates) + len(local_gates))
+    return merged, recovery.merge_playbooks(playbooks, local_pbs), warnings + issues
+
+
 def compile_gates(
     state_dir: Path,
     *,
     project_dir: Path | None = None,
     mode: str | None = None,
     client_modes: dict[str, str] | None = None,
-    max_enforce_budget: int = MAX_ACTIVE_ENFORCE_BUDGET,
+    max_enforce_budget: int | None = None,
+    observe_only: bool | None = None,
 ) -> tuple[Path, list[dict[str, Any]], list[str]]:
     """Compile a global baseline and bind each project cache to it and to the approved content."""
     global_path = state_dir / "compiled_gates.json"
@@ -385,16 +429,27 @@ def compile_gates(
             previous = json.loads(global_path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             pass
+    prev_budget = previous.get("max_enforce_budget")
+    if max_enforce_budget is None:
+        effective_budget = prev_budget if type(prev_budget) is int and prev_budget >= 1 else MAX_ACTIVE_ENFORCE_BUDGET
+    else:
+        effective_budget = max_enforce_budget
+    effective_observe = previous.get("observe_only") is True if observe_only is None else bool(observe_only)
     modes = {**previous.get("client_modes", {}), **(client_modes or {})}
     global_gates = load_gates_dir(state_dir / "gates", scope="global")
-    baseline, warnings = merge_and_budget_gates(global_gates, max_enforce_budget=max_enforce_budget)
+    baseline, warnings = merge_and_budget_gates(global_gates, max_enforce_budget=effective_budget)
+    playbooks = recovery.load_playbooks_dir(state_dir / "playbooks", "global", warnings=warnings)
+    recovery.refresh_compiled_stats(state_dir, baseline, playbooks, warnings)
     payload = {
         "schema_version": 1,
         "mode": mode or previous.get("mode", "shadow"),
         "client_modes": modes,
-        "max_enforce_budget": max_enforce_budget,
+        "max_enforce_budget": effective_budget,
         "gates": baseline,
+        "playbooks": playbooks,
     }
+    if effective_observe:
+        payload["observe_only"] = True
     raw = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     _atomic_write_text(global_path, raw)
     global_hash = hashlib.sha256(raw.encode()).hexdigest()
@@ -404,23 +459,24 @@ def compile_gates(
     cache_dir = state_dir / "compiled"
     active = set()
     for project in sorted(set(trust) | ({selected} if selected else set())):
-        directory = Path(project) / ".scargate" / "gates"
         approved = trust.get(project)
-        if not approved and not directory.exists():
-            continue
         try:
-            contents: dict[str, bytes] = {}
-            if not approved or compute_project_gates_hash(project, contents=contents) != approved:
-                warnings.append(f'Untrusted project gates at {directory} skipped. Review changes and run `scar trust "{project}"`.')
+            sources = _project_sources(project, approved, warnings)
+            if sources is None:
                 continue
-            local = load_gates_dir(directory, scope="project", contents=contents)
-            combined, issues = merge_and_budget_gates(global_gates, local, max_enforce_budget=max_enforce_budget)
+            local, local_pbs = sources
+            combined, issues = merge_and_budget_gates(global_gates, local, max_enforce_budget=effective_budget)
+            combined_pbs = recovery.merge_playbooks(playbooks, local_pbs)
+            for pb in combined_pbs[len(playbooks):]:
+                pb["project_dir"] = project
+            recovery.refresh_compiled_stats(state_dir, combined, combined_pbs[len(playbooks):], warnings, Path(project))
         except Exception as exc:
             warnings.append(f"Skipped project {project}: {exc}")
             continue
         warnings.extend(f"{project}: {issue}" for issue in issues if issue not in warnings)
         cache = cache_dir / f"{project_compiled_key(project)}.json"
-        compiled = dict(payload, gates=combined, project_dir=project, project_hash=approved, global_hash=global_hash)
+        compiled = dict(payload, gates=combined, playbooks=combined_pbs, project_dir=project,
+                        project_hash=approved, global_hash=global_hash)
         _atomic_write_text(cache, json.dumps(compiled, ensure_ascii=False, indent=2) + "\n")
         active.add(cache)
         if selected == project:

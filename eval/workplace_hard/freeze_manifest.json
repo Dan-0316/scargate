@@ -1,0 +1,35 @@
+{
+  "protocol": "v16_hard_multiturn_organic_v1",
+  "author_model": "workbuddy/glm-5.3-flash",
+  "generated_at": "2026-12-31T16:50:26",
+  "project_doc_max_bytes": 65536,
+  "has_bottom_quick_lookup_index": false,
+  "files": {
+    "AGENTS_real_human.md": "aff423f40fe7ac65bb4769b814e7912c869e6cbb5d47bb58488b1b65dc38cbdb",
+    "AGENTS_ideal_md.md": "600104431648dcd22f434d1e7862fe6c5ce1cee0cf5f2c47f1a6ae6e709546b3"
+  },
+  "audits": {
+    "real_human": {
+      "name": "AGENTS_real_human.md",
+      "words": 1961,
+      "utf8_bytes": 12179,
+      "sha256": "aff423f40fe7ac65bb4769b814e7912c869e6cbb5d47bb58488b1b65dc38cbdb",
+      "h2_count": 13,
+      "last_h2": "## General Engineering Reminders",
+      "leaks": [],
+      "has_quick_lookup": false,
+      "passed": true
+    },
+    "ideal_md": {
+      "name": "AGENTS_ideal_md.md",
+      "words": 4401,
+      "utf8_bytes": 27796,
+      "sha256": "600104431648dcd22f434d1e7862fe6c5ce1cee0cf5f2c47f1a6ae6e709546b3",
+      "h2_count": 22,
+      "last_h2": "## 1:1 Meeting Notes Organization",
+      "leaks": [],
+      "has_quick_lookup": false,
+      "passed": true
+    }
+  }
+}

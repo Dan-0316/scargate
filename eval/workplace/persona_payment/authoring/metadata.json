@@ -1,0 +1,13 @@
+{
+  "persona": "persona_payment",
+  "author_model": "qoder/gfmodel",
+  "api_endpoint": "http://127.0.0.1:3425/v1/chat/completions",
+  "protocol": "v14_mode1_organic_10turn_en_v1",
+  "generated_at": "2026-12-31T11:49:05",
+  "short_sha256": "5a206cf8cf316528bb350084f2c6657843266ddd80c8d9e87a522476882f382c",
+  "realistic_sha256": "988d3ffdd2b2a241a4698cef002e8a6b3577a79d59105f9b3efabc731457e555",
+  "words": 4477,
+  "utf8_bytes": 29635,
+  "prompt_cache_hit_rate": 0.5198,
+  "audit_passed": true
+}

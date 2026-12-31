@@ -10,7 +10,7 @@ CRITICAL CONTRACT:
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
@@ -26,8 +26,10 @@ from scargate.hook_runtime import (
     matches_spec,
     matches_spec_tri,
     normalized_tool_use_id,
+    playbook_snapshot_sha256,
     sanitize_session_id,
     session_file_key,
+    wilson_ci,
 )
 from scargate.redact import redact_text
 
@@ -68,7 +70,7 @@ def load_session_events(state_dir: Path, session_id: str, client: str = "") -> l
 
 
 def record_feedback(state_dir: Path, event_id: str, gate_id: str, label: str, note: str = "") -> None:
-    """Append a user review label (`false_positive` | `true_save` | `mute`) to feedback.jsonl."""
+    """Append a gate review or an `unhelpful` playbook label to feedback.jsonl."""
     fb_file = state_dir / "feedback.jsonl"
     fb_file.parent.mkdir(parents=True, exist_ok=True)
     rec = {"event_id": event_id, "gate_id": gate_id, "label": label, "note": note}
@@ -77,13 +79,25 @@ def record_feedback(state_dir: Path, event_id: str, gate_id: str, label: str, no
 
 
 def load_feedback_map(state_dir: Path) -> dict[tuple[str, str], str]:
-    """Chronologically fold feedback so a newer `true_save` cleanly overrides an earlier `false_positive`."""
+    """Chronologically fold gate review feedback (`false_positive` | `true_save` | `mute`)."""
     labels: dict[tuple[str, str], str] = {}
     for r in _read_jsonl(state_dir / "feedback.jsonl"):
         gid = str(r.get("gate_id") or "")
         eid = str(r.get("event_id") or "")
         lbl = str(r.get("label") or "")
-        if gid and eid and lbl:
+        if gid and eid and lbl in ("false_positive", "true_save", "mute"):
+            labels[(gid, eid)] = lbl
+    return labels
+
+
+def load_playbook_feedback_map(state_dir: Path) -> dict[tuple[str, str], str]:
+    """Chronologically fold playbook-specific feedback (`unhelpful` | `helpful`) independently from gate reviews."""
+    labels: dict[tuple[str, str], str] = {}
+    for r in _read_jsonl(state_dir / "feedback.jsonl"):
+        gid = str(r.get("gate_id") or "")
+        eid = str(r.get("event_id") or "")
+        lbl = str(r.get("label") or "")
+        if gid and eid and lbl in ("unhelpful", "helpful"):
             labels[(gid, eid)] = lbl
     return labels
 
@@ -197,7 +211,7 @@ def _turn_after(events: list[dict], pos: int, rows: list[tuple[int, dict]], row_
 
 def _intervention_evidence(
     gate: dict, row: dict, original: dict, preceding: list[dict], following: list[dict], stop: dict,
-    used: set[str], feedback: str | None, *, shadow: bool,
+    used: set[str], feedback: str | None, *, shadow: bool, playbook_feedback: str | None = None,
 ) -> dict:
     gid, eid = gate["id"], row.get("event_id")
     source, digest = "legacy_current", None
@@ -212,6 +226,16 @@ def _intervention_evidence(
             # Never silently substitute today's rule for a damaged historical snapshot.
             source = "invalid_snapshot"
     decision = row.get("decision")
+    # A shadow hit on the same event never delivered the winning gate's advice.
+    guided = not shadow and decision in ("deny", "ask") and (
+        row.get("recovery_source") == "playbook_guided" or bool(row.get("playbook_id"))
+    )
+    pb_id = row.get("playbook_id") if guided else None
+    snapshot = row.get("playbook_snapshot")
+    pb_digest = None
+    if (pb_id and isinstance(snapshot, dict) and snapshot.get("id") == pb_id
+            and playbook_snapshot_sha256(snapshot) == row.get("playbook_sha256")):
+        pb_digest = row["playbook_sha256"]
     approval = _approval_event(original, following) if decision == "ask" and not shadow else None
     blocked = not shadow and decision in ("deny", "ask") and approval is None
     clean = stop.get("decision") == "allow" and stop.get("outcome") == "ok"
@@ -297,6 +321,10 @@ def _intervention_evidence(
     return {
         "event_id": eid, "gate_id": gid, "client": row.get("client") or original.get("client", ""),
         "gate_source": source, "gate_sha256": digest,
+        "playbook_id": pb_id, "playbook_sha256": pb_digest,
+        "playbook_source": "snapshot" if pb_digest else "none",
+        "playbook_feedback": playbook_feedback if guided else None,
+        "recovery_source": "playbook_guided" if guided else "organic",
         "session_id": row.get("session_id", ""), "ts": row.get("ts") or original.get("timestamp", ""),
         "user_confirmed": feedback == "true_save",
         "decision": decision, "verdict": verdict, "feedback": feedback, "checks": checks,
@@ -335,10 +363,15 @@ def compute_gate_accounting(
     fb = feedback_map
     if fb is None:
         fb = load_feedback_map(state_dir) if state_dir is not None else {}
+    pb_fb = load_playbook_feedback_map(state_dir) if state_dir is not None else {}
     gates_by_id = {g["id"]: g for g in gates}
     by_session: dict[tuple[str, str], list[tuple[int, dict]]] = defaultdict(list)
     by_row: list[list[dict]] = []
     for index, row in enumerate(ledger_rows):
+        # As in explain_event, a snapshot can prove a recovery after its gate is gone.
+        winner = row.get("winning_gate")
+        if winner and row.get("playbook_id") and "gate_snapshots" in row:
+            gates_by_id.setdefault(winner, {"id": winner})
         key = (str(row.get("session_id") or ""), str(row.get("client") or ""))
         by_session[key].append((index, row))
         by_row.append([])
@@ -391,7 +424,7 @@ def compute_gate_accounting(
                     stats[gid]["suppressed_hits"] += 1
 
             hits = {gid: True for gid in row.get("shadow_hits") or [] if gid in stats}
-            if winner in stats and row.get("decision") in ("deny", "ask", "hint"):
+            if winner in gates_by_id and row.get("decision") in ("deny", "ask", "hint"):
                 hits[winner] = False
             if not hits:
                 continue
@@ -413,10 +446,12 @@ def compute_gate_accounting(
                 by_row[ledger_idx].append(_intervention_evidence(
                     gates_by_id[gid], row, original, preceding, following, stop,
                     used_recovery_ids[gid], feedback, shadow=shadow,
+                    playbook_feedback=pb_fb.get((gid, eid)),
                 ))
 
     # Fold the very same records exposed by explain, in global ledger order.
     evidence_records = []
+    archived_guided_records = []
     confirmed = set()
     outcomes = {
         "verified_save": ("verified_saves", "save"),
@@ -427,9 +462,14 @@ def compute_gate_accounting(
         "ask_approved": ("ask_approved", "ask_approved"),
     }
     for row, records in zip(ledger_rows, by_row):
-        evidence_records.extend(records)
         for record in records:
             gid, eid = record["gate_id"], record["event_id"]
+            if gid not in stats:
+                # Keep archived evidence out of current gate reports and refinement.
+                if record["recovery_source"] == "playbook_guided":
+                    archived_guided_records.append(record)
+                continue
+            evidence_records.append(record)
             st = stats[gid]
             verdict, feedback = record["verdict"], record["feedback"]
             if record["user_confirmed"] and (gid, eid) not in confirmed:
@@ -496,7 +536,136 @@ def compute_gate_accounting(
         "shadow_hits": sum(s["shadow_hits"] for s in stats.values()),
         "hints_sent": sum(s["hints_sent"] for s in stats.values()),
     }
-    return {"totals": totals, "gates": list(stats.values()), "evidence_records": evidence_records}
+    return {
+        "totals": totals, "gates": list(stats.values()), "evidence_records": evidence_records,
+        "archived_guided_records": archived_guided_records,
+    }
+
+
+def _nearest_trusted_project(cwd: str, trusted_roots: set[str]) -> str:
+    import os
+
+    if not cwd or not trusted_roots:
+        return ""
+    cur = os.path.normcase(os.path.abspath(cwd))
+    while cur not in trusted_roots:
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return ""
+        cur = parent
+    return cur
+
+
+def compute_playbook_accounting(
+    playbooks: list[dict], ledger_rows: list[dict], gate_accounting: dict, *,
+    feedback_map: dict[tuple[str, str], str] | None = None,
+    playbook_feedback_map: dict[tuple[str, str], str] | None = None,
+    window_size: int = 10,
+    state_dir: Path | None = None,
+    project_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Join guided interventions to gate verdicts in ledger order, counting each outcome once."""
+    import os
+
+    if not playbooks:
+        return {"playbooks": []}
+    records = {
+        (r["gate_id"], r["event_id"]): r
+        for key in ("evidence_records", "archived_guided_records")
+        for r in gate_accounting.get(key, [])
+    }
+    pb_fb = playbook_feedback_map
+    if pb_fb is None and state_dir is not None:
+        pb_fb = load_playbook_feedback_map(state_dir)
+    trusted_roots: set[str] = set()
+    if state_dir is not None:
+        trust_file = state_dir / "trusted_projects.json"
+        if trust_file.is_file():
+            try:
+                loaded = json.loads(trust_file.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded, dict):
+                    trusted_roots = {os.path.normcase(os.path.abspath(k)) for k in loaded}
+            except (OSError, ValueError):
+                pass
+    stats = {
+        pb["id"]: {
+            "playbook_id": pb["id"], "title": pb.get("title", pb["id"]),
+            "scope": pb.get("scope", "global"), "state": pb.get("state", "candidate"),
+            "shown_count": 0, "guided_verified_saves": 0, "guided_pending_or_incomplete": 0,
+            "guided_bypasses": 0, "unhelpful_count": 0, "verified_recoveries": 0,
+            "failed_recoveries": 0, "recommended_state": pb.get("state", "candidate"),
+            "demotion_reason": "",
+        }
+        for pb in playbooks
+    }
+    windows = defaultdict(lambda: deque(maxlen=window_size))
+    project = project_dir.resolve() if project_dir else None
+    project_norm = os.path.normcase(os.path.abspath(str(project))) if project else ""
+    for row in ledger_rows:
+        pid = row.get("playbook_id")
+        if (pid not in stats or row.get("decision") not in ("deny", "ask")
+                or row.get("recovery_source") == "organic"):
+            continue
+        st = stats[pid]
+        snapshot = row.get("playbook_snapshot")
+        if "playbook_snapshot" in row:
+            if (not isinstance(snapshot, dict) or snapshot.get("id") != pid
+                    or playbook_snapshot_sha256(snapshot) != row.get("playbook_sha256")):
+                continue
+        if isinstance(snapshot, dict) and snapshot.get("scope", st["scope"]) != st["scope"]:
+            continue
+        if st["scope"] == "project" and project:
+            snap_proj = snapshot.get("project_dir") if isinstance(snapshot, dict) else None
+            if isinstance(snap_proj, str) and snap_proj:
+                if os.path.normcase(os.path.abspath(snap_proj)) != project_norm:
+                    continue
+            elif row.get("cwd"):
+                nearest = _nearest_trusted_project(row["cwd"], trusted_roots)
+                if nearest:
+                    if nearest != project_norm:
+                        continue
+                elif not Path(row["cwd"]).resolve().is_relative_to(project):
+                    continue
+        key = (row.get("winning_gate"), row.get("event_id"))
+        record = records.get(key, {})
+        verdict = record.get("verdict")
+        fb_val = (pb_fb or {}).get(key)
+        if fb_val is None and feedback_map:
+            cand = feedback_map.get(key)
+            if cand in ("unhelpful", "helpful"):
+                fb_val = cand
+        if fb_val is None:
+            fb_val = record.get("playbook_feedback")
+        unhelpful = fb_val == "unhelpful"
+        st["shown_count"] += 1
+        if unhelpful:
+            st["unhelpful_count"] += 1
+        if verdict == "verified_save":
+            st["guided_verified_saves"] += 1
+        elif verdict == "bypass":
+            st["guided_bypasses"] += 1
+        elif verdict != "ask_approved":
+            st["guided_pending_or_incomplete"] += 1
+        # Approved asks need no recovery. Explicit criticism still counts, even on a save.
+        if unhelpful:
+            outcome = "unhelpful"
+        elif not verdict or verdict == "ask_approved" or record.get("gate_source") == "invalid_snapshot":
+            continue
+        else:
+            outcome = "save" if verdict == "verified_save" else "failure"
+        st["verified_recoveries" if outcome == "save" else "failed_recoveries"] += 1
+        windows[pid].append(outcome)
+
+    for pid, st in stats.items():
+        saves = st["verified_recoveries"]
+        st["wilson_ci95"] = wilson_ci(saves, saves + st["failed_recoveries"])
+        window = windows[pid]
+        n = len(window)
+        failures = n - window.count("save")
+        if st["state"] == "approved" and n >= 3 and failures / n >= 0.6:
+            st["recommended_state"] = "retired" if window.count("unhelpful") == n else "shadow"
+            st["demotion_reason"] = f"Failed or unhelpful guided recoveries: {failures}/{n} (>=60%)"
+    return {"playbooks": list(stats.values())}
 
 
 def explain_event(
@@ -565,6 +734,9 @@ def render_explain_terminal(result: dict[str, Any]) -> str:
         lines.append("旧记录无快照，按当前规则重算，结果可能随规则变更。")
     else:
         lines.append("规则快照缺失或校验失败，无法核验恢复。")
+    lines.append(f"恢复来源  {record['recovery_source']}  ·  {record['playbook_source']}")
+    if record["playbook_id"]:
+        lines.append(f"恢复手册  {record['playbook_id']}  SHA-256  {record['playbook_sha256'] or '未核验'}")
     markers = {True: "✓", False: "✗", None: "○"}
     for check in record["checks"]:
         ref = f"  [{check['event_id']}]" if check["event_id"] else ""
@@ -585,21 +757,34 @@ def apply_lifecycle_transitions(
     project_dir: Path | None = None,
     mode: str | None = None,
 ) -> dict[str, Any]:
-    """Close the auto-demotion loop offline: persist recommended demotions & recompile gates.
-
-    Strictly demotes ONLY (`enforce -> shadow`, `enforce/shadow -> retired`); never auto-promotes.
-    """
+    """Persist demotions offline and refresh compiled recovery statistics. Never promote."""
     import time
-    from scargate.dsl import compile_gates, load_gates_dir, save_gate
+    from scargate.dsl import compile_gates, load_trusted_rules, save_gate
+    from scargate.recovery import save_playbook
 
-    global_gates = load_gates_dir(state_dir / "gates", scope="global")
+    gates, playbooks, warnings = load_trusted_rules(state_dir, project_dir)
     ledger = _read_jsonl(state_dir / "ledger.jsonl")
     fb_map = load_feedback_map(state_dir)
-    accounting = compute_gate_accounting(global_gates, ledger, state_dir=state_dir, feedback_map=fb_map)
+    pb_fb_map = load_playbook_feedback_map(state_dir)
+    accounting = compute_gate_accounting(gates, ledger, state_dir=state_dir, feedback_map=fb_map)
+    pb_accounting = compute_playbook_accounting(
+        playbooks, ledger, accounting, feedback_map=fb_map, playbook_feedback_map=pb_fb_map,
+        state_dir=state_dir, project_dir=project_dir,
+    )
 
     rank = {"retired": 0, "candidate": 1, "shadow": 2, "enforce": 3}
-    by_id = {g["id"]: g for g in global_gates}
+    by_id = {g["id"]: g for g in gates if g.get("scope") != "project"}
     transitions: list[dict[str, Any]] = []
+
+    def log_demotion(st: dict, key: str) -> None:
+        entry = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), key: st[key],
+            "from_state": st["state"], "to_state": st["recommended_state"],
+            "reason": st["demotion_reason"],
+        }
+        transitions.append(entry)
+        with open(state_dir / "demotion_log.jsonl", "a", encoding="utf-8") as fp:
+            fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     for st in accounting["gates"]:
         gid = st["gate_id"]
@@ -611,21 +796,30 @@ def apply_lifecycle_transitions(
             gate["state"] = rec
             gate["demotion_reason"] = st["demotion_reason"]
             save_gate(state_dir / "gates", gate)
-            entry = {
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "gate_id": gid,
-                "from_state": cur,
-                "to_state": rec,
-                "reason": st["demotion_reason"],
-            }
-            transitions.append(entry)
-            log_file = state_dir / "demotion_log.jsonl"
-            with open(log_file, "a", encoding="utf-8") as fp:
-                fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            log_demotion(st, "gate_id")
 
-    warnings = []
-    if transitions:
-        # The sources above are global even when reconcile was invoked from a project.
-        _, _, warnings = compile_gates(state_dir, mode=mode)
+    pb_by_id = {pb["id"]: pb for pb in playbooks}
+    for st in pb_accounting["playbooks"]:
+        if st["state"] != "approved" or st["recommended_state"] not in ("shadow", "retired"):
+            continue
+        pid = st["playbook_id"]
+        if st["scope"] == "project":
+            # Never auto-edit project playbooks on disk: mutating `.scargate/playbooks/` would
+            # invalidate the joint trust hash and silently disable unrelated trusted project gates!
+            warnings.append(
+                f"Project playbook '{pid}' recommended for {st['recommended_state']} ({st['demotion_reason']}); "
+                f"run `scar recovery retire {pid.removeprefix('project:')} --project \"{project_dir}\"` and re-run `scar trust`."
+            )
+            continue
+        pb = dict(pb_by_id[pid], state=st["recommended_state"])
+        save_playbook(state_dir / "playbooks", pb)
+        log_demotion(st, "playbook_id")
 
-    return {"transitions": transitions, "accounting": accounting, "warnings": warnings}
+    if transitions or any(st["shown_count"] for st in pb_accounting["playbooks"]):
+        _, _, compile_warnings = compile_gates(state_dir, project_dir=project_dir, mode=mode)
+        warnings.extend(w for w in compile_warnings if w not in warnings)
+
+    return {
+        "transitions": transitions, "accounting": accounting, "playbook_accounting": pb_accounting,
+        "warnings": warnings,
+    }

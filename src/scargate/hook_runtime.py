@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -281,27 +282,37 @@ def project_compiled_key(cwd: str) -> str:
     return f"{c1:08x}{c2:08x}"
 
 
-def compute_project_gates_hash(project_dir: str, *, contents: dict[str, bytes] | None = None) -> str:
-    """Hash only top-level rule files. The compiler parses the exact bytes that were checked."""
-    directory = os.path.join(project_dir, ".scargate", "gates")
-    try:
-        with os.scandir(directory) as entries:
-            names = sorted(
-                (f.name for f in entries if f.name.lower().endswith((".json", ".yaml", ".yml")) and f.is_file()),
-                key=os.path.normcase,
-            )
-    except FileNotFoundError:
-        return ""
+def compute_project_gates_hash(
+    project_dir: str,
+    *,
+    contents: dict[str, bytes] | None = None,
+    playbook_contents: dict[str, bytes] | None = None,
+) -> str:
+    """Hash and capture the same bytes for compilation, preserving gate-only trust records."""
     digest = hashlib.sha256()
-    for name in names:
-        digest.update(name.encode("utf-8") + b"\0")
-        with open(os.path.join(directory, name), "rb") as f:
-            raw = f.read()
-        digest.update(raw)
-        digest.update(b"\0")
-        if contents is not None:
-            contents[name] = raw
-    return digest.hexdigest()[:16]
+    found = False
+    for section, captured in (("gates", contents), ("playbooks", playbook_contents)):
+        directory = os.path.join(project_dir, ".scargate", section)
+        try:
+            with os.scandir(directory) as entries:
+                names = sorted(
+                    (f.name for f in entries if f.name.lower().endswith((".json", ".yaml", ".yml")) and f.is_file()),
+                    key=os.path.normcase if section == "gates" else None,
+                )
+        except FileNotFoundError:
+            continue
+        if names and section == "playbooks":
+            digest.update(b"\x01playbooks\0")
+        for name in names:
+            with open(os.path.join(directory, name), "rb") as f:
+                raw = f.read()
+            found = True
+            digest.update(name.encode("utf-8") + b"\0")
+            digest.update(raw)
+            digest.update(b"\0")
+            if captured is not None:
+                captured[name] = raw
+    return digest.hexdigest()[:16] if found else ""
 
 
 def canonicalize_client(client: str) -> str:
@@ -1820,13 +1831,27 @@ def evaluate_gate_tri(
         count_spec = cond.get("count_event") or {}
         reset_spec = cond.get("reset_event")
         same_sig = bool(cond.get("same_signature", False))
+        exact_cmd = bool(cond.get("exact_command", False))
         threshold = int(cond.get("threshold", 3))
         cur_sig = command_signature(event)
+        cur_exact = (
+            (event.get("command_segments") or [], event.get("command_connectors") or [])
+            if event.get("tool") == "shell" and event.get("command_segments")
+            else event.get("input_fingerprint", "")
+        )
 
         # Track both extremes so a later known reset or enough definite hits resolve uncertainty.
         minimum = maximum = 0
         for h in history:
-            if same_sig and command_signature(h) != cur_sig:
+            if exact_cmd:
+                h_exact = (
+                    (h.get("command_segments") or [], h.get("command_connectors") or [])
+                    if h.get("tool") == "shell" and h.get("command_segments")
+                    else h.get("input_fingerprint", "")
+                )
+                if h_exact != cur_exact:
+                    continue
+            elif same_sig and command_signature(h) != cur_sig:
                 continue
             if _own_block(h, gate, trigger):
                 minimum = maximum = 0
@@ -1984,6 +2009,85 @@ def _gate_snapshots(gates: list[dict], result: dict) -> dict:
     return snapshots
 
 
+_ORGANIC_RECOVERY = {
+    "playbook_id": None, "playbook_sha256": None, "playbook_snapshot": None, "recovery_source": "organic",
+}
+
+
+def _playbook_snapshot(pb: dict) -> dict:
+    fields = ("id", "gate_ids", "scope", "state", "applies_when", "steps", "ask_tip", "verify_hint", "project_dir")
+    return {key: pb[key] for key in fields if key in pb}
+
+
+def playbook_snapshot_sha256(pb: dict) -> str:
+    """A stats update must not change the identity of previously delivered instructions."""
+    return gate_snapshot_sha256(_playbook_snapshot(pb))
+
+
+def wilson_ci(successes: int, n: int, z: float = 1.96, *, rounded: bool = True) -> tuple[float, float] | None:
+    """Wilson score interval, keeping full precision for ranking and four decimals for reports."""
+    if n <= 0:
+        return None
+    p = successes / n
+    denom = 1 + z * z / n
+    center = (p + z * z / (2 * n)) / denom
+    half = (z * math.sqrt((p * (1 - p) + z * z / (4 * n)) / n)) / denom
+    lower, upper = max(0.0, center - half), min(1.0, center + half)
+    return (round(lower, 4), round(upper, 4)) if rounded else (lower, upper)
+
+
+def select_recovery_playbook(
+    winning_gate: str | None, decision: str, event: dict, history: list[dict], playbooks: list[dict],
+) -> dict | None:
+    if not winning_gate or decision not in ("deny", "ask") or (event.get("kind") == "stop" and decision != "deny"):
+        return None
+
+    best = best_rank = None
+    for pb in playbooks:
+        try:
+            if pb.get("state") != "approved" or not isinstance(pb["id"], str):
+                continue
+            project = pb.get("scope") == "project"
+            ids = pb["gate_ids"]
+            if not isinstance(ids, list) or (
+                winning_gate not in ids and not (project and winning_gate.removeprefix("project:") in ids)
+            ):
+                continue
+            context = pb.get("applies_when")
+            if context and check_applies_when_tri(context, event, history) != TRI_MATCHED:
+                continue
+            stats = pb.get("stats") or {}
+            verified = stats.get("verified_recoveries", 0)
+            total = verified + stats.get("failed_recoveries", 0)
+            interval = wilson_ci(verified, total, rounded=False) if verified else None
+            specificity = 2 * project + bool(context)
+            rank = (-specificity, -interval[0] if interval else 0.0, pb["id"])
+            if best_rank is None or rank < best_rank:
+                best, best_rank = pb, rank
+        except Exception:
+            # A corrupt entry must not hide a valid alternative.
+            continue
+    return best
+
+
+def format_recovery_suffix(pb: dict, decision: str) -> str:
+    if decision not in ("deny", "ask"):
+        return ""
+    prefix = f"[recovery:{pb['id']}] "
+    steps = pb["steps"]
+    if not isinstance(steps, list) or not steps or not all(isinstance(s, str) and s.strip() for s in steps):
+        return ""
+    if decision == "ask":
+        tip = pb.get("ask_tip") or steps[0]
+        return (prefix + " ".join(tip.splitlines()))[:140]
+    text = prefix + " ".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
+    if pb.get("verify_hint"):
+        verify = " Verify: " + pb["verify_hint"]
+        if len(text) + len(verify) <= 400:
+            text += verify
+    return text[:400]
+
+
 def _append_jsonl(path: str, record: dict) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
@@ -2033,22 +2137,29 @@ def _load_session_history(session_file: str) -> tuple[list[dict], set[str], floa
     return events, (sent_hints | pending_hints), start_epoch, carryovers
 
 
-def _load_compiled_gates(state_dir: str, cwd: str, client: str = "") -> tuple[list[dict], str]:
+def _load_compiled_bundle(
+    state_dir: str, cwd: str, client: str = "",
+) -> tuple[list[dict], list[dict], str, bool]:
     """Use the global baseline even when a project cache is stale, missing or unreadable."""
     global_path = os.path.join(state_dir, "compiled_gates.json")
     if not os.path.isfile(global_path):
-        return [], "shadow"
+        return [], [], "shadow", False
     with open(global_path, encoding="utf-8-sig") as fp:
         raw = fp.read()
     data = json.loads(raw)
     gates = data.get("gates") or []
+    playbooks = data.get("playbooks")
+    if not isinstance(playbooks, list):
+        playbooks = []
     mode = (data.get("client_modes") or {}).get(client, data.get("mode", "shadow"))
-    if not cwd:
-        return gates, mode
+    observe_only = data.get("observe_only") is True
+    baseline = gates, playbooks, mode, observe_only
+    if observe_only or not cwd:
+        return baseline
 
     trust_path = os.path.join(state_dir, "trusted_projects.json")
     if not os.path.isfile(trust_path):
-        return gates, mode
+        return baseline
     try:
         with open(trust_path, encoding="utf-8-sig") as fp:
             trust = json.load(fp)
@@ -2056,18 +2167,27 @@ def _load_compiled_gates(state_dir: str, cwd: str, client: str = "") -> tuple[li
         while project not in trust:
             parent = os.path.dirname(project)
             if parent == project:
-                return gates, mode
+                return baseline
             project = parent
         trusted = trust[project]
         cache = os.path.join(state_dir, "compiled", project_compiled_key(project) + ".json")
         with open(cache, encoding="utf-8-sig") as fp:
             cached = json.load(fp)
         if cached.get("project_dir") != project or cached.get("global_hash") != hashlib.sha256(raw.encode()).hexdigest():
-            return gates, mode
+            return baseline
         if trusted and cached.get("project_hash") == trusted and compute_project_gates_hash(project) == trusted:
+            observe_only = cached.get("observe_only") is True
             gates = gates + [g for g in cached["gates"] if g.get("scope") == "project"]
+            local = cached.get("playbooks")
+            if isinstance(local, list):
+                playbooks = playbooks + [pb for pb in local if isinstance(pb, dict) and pb.get("scope") == "project"]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
+    return gates, playbooks, mode, observe_only
+
+
+def _load_compiled_gates(state_dir: str, cwd: str, client: str = "") -> tuple[list[dict], str]:
+    gates, _, mode, _ = _load_compiled_bundle(state_dir, cwd, client)
     return gates, mode
 
 
@@ -2292,6 +2412,10 @@ def handle_hook_invocation(
         sid = session_file_key(c, event["session_id"])
         session_file = os.path.join(sdir, "sessions", f"{sid}.jsonl")
         ledger_file = os.path.join(sdir, "ledger.jsonl")
+        gates, playbooks, global_mode, observe_only = _load_compiled_bundle(sdir, event.get("cwd", ""), c)
+        if observe_only:
+            _safe_append_jsonl(sdir, session_file, {"rec_type": "event", "epoch": time.time(), "event": event}, c, phase)
+            return (0, "{}\n", "") if c in ("antigravity", "cursor") else (0, "", "")
 
         # P0-3: Isolate drift diagnostics so malformed payloads or drift I/O NEVER abort gate evaluation
         try:
@@ -2302,7 +2426,6 @@ def handle_hook_invocation(
             pass
 
         history, sent_hints, start_epoch, carryovers = _load_session_history(session_file)
-        gates, global_mode = _load_compiled_gates(sdir, event.get("cwd", ""), c)
 
         if global_mode == "shadow":
             gates = [dict(g, state="shadow") if g.get("state") == "enforce" else g for g in gates]
@@ -2392,7 +2515,7 @@ def handle_hook_invocation(
                     client=c,
                 )
                 still_violated = still_res["decision"] == "deny"
-                unres_event = dict(event)
+                unres_event = dict(event, **_ORGANIC_RECOVERY)
                 unres_event["decision"] = "allow"
                 unres_event["previous_stop_gate"] = prev_stop_deny.get("winning_gate")
                 unres_event["winning_gate"] = still_res["winning_gate"] if still_violated else None
@@ -2419,6 +2542,7 @@ def handle_hook_invocation(
                         "enforce_hits": [h["gate_id"] for h in still_res["enforce_hits"]],
                         "shadow_hits": [],
                         "gate_snapshots": _gate_snapshots(gates, still_res),
+                        **_ORGANIC_RECOVERY,
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
                     },
                     c,
@@ -2498,6 +2622,7 @@ def handle_hook_invocation(
                     "enforce_hits": [delivered_pre_hint],
                     "shadow_hits": [],
                     "gate_snapshots": {delivered_pre_hint: pending_snapshot},
+                    **_ORGANIC_RECOVERY,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
                 },
                 c,
@@ -2516,6 +2641,24 @@ def handle_hook_invocation(
         if (delivered_pre_hint or dsh_post_blocked) and res["decision"] == "hint":
             res = dict(res, decision="allow", winning_gate=None, reason="", enforce_hits=[])
 
+        reason = res["reason"]
+        recovery = _ORGANIC_RECOVERY
+        if playbooks and res["decision"] in ("deny", "ask"):
+            try:
+                pb = select_recovery_playbook(res["winning_gate"], res["decision"], event, history, playbooks)
+                if pb and (suffix := format_recovery_suffix(pb, res["decision"])):
+                    suffix.encode("utf-8")  # Reject lone surrogates before binary stdout/stderr emission.
+                    recovery = {
+                        "playbook_id": pb["id"],
+                        "playbook_sha256": playbook_snapshot_sha256(pb),
+                        "playbook_snapshot": _playbook_snapshot(pb),
+                        "recovery_source": "playbook_guided",
+                    }
+                    reason = f"{reason} {suffix}"
+            except Exception:
+                # Guidance is optional. A malformed playbook cannot turn a block into an allow.
+                pass
+
         # P1: Resolve actual phase-delivered output BEFORE recording blocked/hint_sent/carryover_flushed in ledger!
         carryover_msgs = [str(co.get("message") or "") for co in carryovers if co.get("message")] if event["kind"] == "user_msg" else []
         rc_out, stdout_out, stderr_out, delivered_dec, delivered_co = _emit_client_output(
@@ -2525,18 +2668,20 @@ def handle_hook_invocation(
             event["kind"],
             res["decision"],
             res["winning_gate"],
-            res["reason"],
+            reason,
             carryover_msgs=carryover_msgs,
         )
 
+        if delivered_dec not in ("deny", "ask"):
+            recovery = _ORGANIC_RECOVERY
         is_deferred_dsh_hint = bool(c == "dsh" and event["kind"] == "pre_tool" and delivered_dec == "hint")
         snapshots = _gate_snapshots(gates, res) if delivered_dec != "allow" or res["shadow_hits"] else {}
-        stored_event = dict(event)
+        stored_event = dict(event, **recovery)
         if is_deferred_dsh_hint:
             stored_event["pending_gate_snapshot"] = snapshots.get(res["winning_gate"])
         stored_event["decision"] = "hint_pending" if is_deferred_dsh_hint else delivered_dec
         stored_event["winning_gate"] = res["winning_gate"] if delivered_dec != "allow" else None
-        stored_event["decision_reason"] = res["reason"] if delivered_dec != "allow" else ""
+        stored_event["decision_reason"] = reason if delivered_dec != "allow" else ""
         if delivered_dec == "deny":
             stored_event["outcome"] = "blocked"
         _safe_append_jsonl(sdir, session_file, {"rec_type": "event", "epoch": time.time(), "event": stored_event}, c, phase)
@@ -2570,6 +2715,7 @@ def handle_hook_invocation(
                     "enforce_hits": [h["gate_id"] for h in res["enforce_hits"]] if (delivered_dec != "allow" and not is_deferred_dsh_hint) else [],
                     "shadow_hits": [h["gate_id"] for h in res["shadow_hits"]],
                     "gate_snapshots": snapshots,
+                    **recovery,
                     "elapsed_ms": elapsed_ms,
                 },
                 c,

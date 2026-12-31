@@ -294,6 +294,7 @@ def render_static_html(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="color-scheme" content="light dark" />
 <link rel="icon" href="data:," />
 <title>Scargate · 运行与核验报告</title>
 <style>

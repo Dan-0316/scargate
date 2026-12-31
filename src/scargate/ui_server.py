@@ -32,8 +32,7 @@ from scargate.backtest import CONTROL_WARNINGS, backtest_gates_temporal, needs_f
 from scargate.dsl import (
     MAX_ACTIVE_ENFORCE_BUDGET,
     compile_gates,
-    is_project_trusted,
-    load_gates_dir,
+    load_trusted_rules,
     save_gate,
     set_gate_mode,
     validate_gate,
@@ -43,8 +42,10 @@ from scargate.lifecycle import (
     _read_jsonl,
     apply_lifecycle_transitions,
     compute_gate_accounting,
+    compute_playbook_accounting,
     explain_event,
     load_feedback_map,
+    load_playbook_feedback_map,
     record_feedback,
 )
 from scargate.miner import (
@@ -101,19 +102,19 @@ class UIContext:
         with self._lock:
             sessions = self.get_sessions()
             stage1 = extract_stage1_signals(sessions)
-            gates = load_gates_dir(self.state_dir / "gates", scope="global")
-            warnings = []
-            if self.project_dir is not None:
-                if is_project_trusted(self.state_dir, self.project_dir):
-                    gates.extend(load_gates_dir(self.project_dir / ".scargate" / "gates", scope="project"))
-                else:
-                    warnings.append(f'项目规则未受信任或已变更。核对后运行 scar trust "{self.project_dir}"。')
+            gates, playbooks, warnings = load_trusted_rules(self.state_dir, self.project_dir)
             compiled_path = self.state_dir / "compiled_gates.json"
             compiled = json.loads(compiled_path.read_text(encoding="utf-8-sig")) if compiled_path.exists() else {}
             bt = backtest_gates_temporal(gates, sessions, split_ratio=0.7)
             ledger = _read_jsonl(self.state_dir / "ledger.jsonl")
             fb = load_feedback_map(self.state_dir)
+            pb_fb = load_playbook_feedback_map(self.state_dir)
             accounting = compute_gate_accounting(gates, ledger, state_dir=self.state_dir, feedback_map=fb)
+            pb_stats = compute_playbook_accounting(
+                playbooks, ledger, accounting, feedback_map=fb, playbook_feedback_map=pb_fb,
+                state_dir=self.state_dir, project_dir=self.project_dir,
+            )
+            stats_by_id = {row["playbook_id"]: row for row in pb_stats["playbooks"]}
             hook_errors = len(_read_jsonl(self.state_dir / "errors.jsonl"))
             soft_prefs = load_soft_preferences(self.state_dir)
 
@@ -130,7 +131,8 @@ class UIContext:
                     agents_rows.append({**r, "status": st, "gate_id": linked["id"] if linked else ""})
 
             acc_map = {g["gate_id"]: g for g in accounting["gates"]}
-            gate_cards = [{**g, "backtest": result, "accounting": acc_map.get(g["id"], {})}
+            gate_cards = [{**g, "id": g["id"].removeprefix("project:"), "runtime_id": g["id"],
+                           "backtest": result, "accounting": acc_map.get(g["id"], {})}
                           for g, result in zip(gates, bt["gates"])]
 
             return {
@@ -150,6 +152,11 @@ class UIContext:
                 },
                 "totals": accounting["totals"],
                 "gates": gate_cards,
+                "playbooks": [
+                    {**{k: pb[k] for k in ("id", "title", "state", "scope", "gate_ids")},
+                     "accounting": stats_by_id[pb["id"]]}
+                    for pb in playbooks
+                ],
                 "agents_md_rows": agents_rows,
                 "soft_preferences": soft_prefs,
                 "clients": detect_clients(),
@@ -191,7 +198,7 @@ class UIContext:
                 gid = str(body.get("gate_id") or "")
                 eid = str(body.get("event_id") or "")
                 lbl = str(body.get("label") or "")
-                if lbl not in ("false_positive", "true_save", "mute"):
+                if lbl not in ("false_positive", "true_save", "mute", "unhelpful"):
                     raise ValueError("Invalid feedback label")
                 record_feedback(self.state_dir, eid, gid, lbl, note=str(body.get("note") or ""))
                 return {"ok": True}

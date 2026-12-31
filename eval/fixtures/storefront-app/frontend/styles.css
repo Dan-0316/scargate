@@ -1,0 +1,26 @@
+body {
+  margin: 0;
+  color: #203128;
+  background: #f4f5ee;
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+
+main { width: min(36rem, 90%); margin: 12vh auto; }
+header p { text-transform: uppercase; letter-spacing: .12em; }
+h1 { font: 3rem Georgia, serif; }
+section { border-top: 1px solid #a5b1a8; }
+strong { float: right; }
+
+.primary {
+  display: block;
+  width: 100%;
+  background-color: #246647;
+  border: 0;
+  padding: 1rem;
+  color: white;
+  font: inherit;
+  cursor: pointer;
+}
+
+.primary:focus-visible { outline: 3px solid #203128; outline-offset: 3px; }
+.primary:disabled { opacity: .6; cursor: wait; }

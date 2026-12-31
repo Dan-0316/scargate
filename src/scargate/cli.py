@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from scargate import __version__
+from scargate import __version__, recovery
 from scargate.adapters import detect_clients, mount_hooks, unmount_hooks
 from scargate.backtest import (
     CONTROL_WARNINGS,
@@ -24,6 +24,7 @@ from scargate.dsl import (
     MAX_ACTIVE_ENFORCE_BUDGET,
     compile_gates,
     load_gates_dir,
+    load_trusted_rules,
     save_gate,
     set_gate_mode,
     trust_project,
@@ -295,32 +296,112 @@ def cmd_mine(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_recovery(args: argparse.Namespace) -> int:
+    state = default_state_dir()
+    project = Path(args.project).resolve() if args.project else None
+    directory = project / ".scargate" / "playbooks" if project else state / "playbooks"
+    scope = "project" if project else "global"
+    action = args.recovery_action
+    try:
+        warnings = []
+        playbooks = recovery.load_playbooks_dir(directory, scope, warnings=warnings)
+        if action == "list":
+            if args.json:
+                print(json.dumps({"playbooks": playbooks, "warnings": warnings}, ensure_ascii=False, indent=2))
+            else:
+                _print_warnings(warnings)
+                for pb in playbooks:
+                    print(f"{pb['id']}  [{pb['state']}]  {pb['title']}  ({', '.join(pb['gate_ids'])})")
+                if not playbooks:
+                    print("No recovery playbooks.")
+            return 0
+
+        existing = {pb["id"]: pb for pb in playbooks}
+        if action == "mine":
+            gates, _, warnings = load_trusted_rules(state, project)
+            provider = build_provider({"provider": args.provider, "model": args.model}) if args.provider else None
+            result = recovery.mine_recovery_playbooks(state, gates, provider=provider, project_dir=project)
+            result["warnings"].extend(warnings)
+            result["saved"] = []
+            if args.save:
+                for pb in result["candidates"]:
+                    if pb["id"] in existing:
+                        result["warnings"].append(f"Skipped existing playbook '{pb['id']}'.")
+                        continue
+                    recovery.save_playbook(directory, pb)
+                    existing[pb["id"]] = pb
+                    result["saved"].append(pb["id"])
+                if result["saved"]:
+                    _, _, warnings = compile_gates(state, project_dir=project)
+                    result["warnings"].extend(w for w in warnings if w not in result["warnings"])
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(f"Verified saves: {result['verified_saves']} | Guided skipped: {result['skipped_guided']}")
+                for pb in result["candidates"]:
+                    status = "saved" if pb["id"] in result["saved"] else "candidate"
+                    print(f"  [{status}] {pb['id']}  {pb['title']}  ({pb['provenance']['evidence_tier']})")
+                    for i, step in enumerate(pb["steps"], 1):
+                        print(f"    {i}. {step}")
+                _print_warnings(result["warnings"])
+            return 0
+
+        if action == "add":
+            if args.pb_id in existing:
+                raise ValueError(f"Playbook '{args.pb_id}' already exists in {directory}")
+            pb = recovery.build_manual_playbook(
+                args.gate, args.pb_id, args.title, args.step, scope=scope, approve=args.approve,
+                ask_tip=args.ask_tip, verify_hint=args.verify_hint,
+            )
+        else:
+            pid = args.pb_id.removeprefix("project:") if project else args.pb_id
+            if pid not in existing:
+                raise ValueError(f"Playbook '{pid}' not found in {directory}")
+            pb = dict(existing[pid], state="approved" if action == "approve" else "retired")
+        path = recovery.save_playbook(directory, pb)
+        _, _, warnings = compile_gates(state, project_dir=project)
+        _print_warnings(warnings)
+        print(f"Saved playbook '{pb['id']}' ({pb['state']}) to {path}")
+        return 0
+    except (ValueError, OSError, RuntimeError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"Recovery {action} failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def _print_demotions(transitions: list[dict]) -> None:
+    if transitions:
+        print(f"Applied {len(transitions)} lifecycle demotion(s) and recompiled:")
+        for t in transitions:
+            name = t.get("gate_id") or f"playbook {t['playbook_id']}"
+            print(f"  - {name}: {t['from_state']} -> {t['to_state']} ({t['reason']})")
+
+
 def cmd_review(args: argparse.Namespace) -> int:
     """Interactive single-key review of candidate/shadow gates + auto-demotion sync."""
     sdir = default_state_dir()
     proj = Path(args.project) if args.project else None
     rec = apply_lifecycle_transitions(sdir, project_dir=proj)
     _print_warnings(rec["warnings"])
-    if rec["transitions"]:
-        print(f"Auto-demoted {len(rec['transitions'])} noisy/drifted gate(s):")
-        for t in rec["transitions"]:
-            print(f"  - {t['gate_id']}: {t['from_state']} -> {t['to_state']} ({t['reason']})")
+    _print_demotions(rec["transitions"])
 
     gates_dir = (proj / ".scargate" / "gates") if proj else (sdir / "gates")
     gates = load_gates_dir(gates_dir, scope="project" if proj else "global")
     to_review = [g for g in gates if g.get("state") in ("candidate", "shadow")]
     if not to_review:
         print("No candidate/shadow gates waiting for review.")
-        return 0
 
     clients = [c.strip() for c in args.clients.split(",") if c.strip()]
-    sessions = load_sessions(clients) if not args.no_backtest else []
+    sessions = load_sessions(clients) if to_review and not args.no_backtest else []
     bt_map = {
         r["gate_id"]: r
         for r in (backtest_gates_temporal(to_review, sessions)["gates"] if sessions else [])
     }
 
     changed = False
+    quit_review = False
     for idx, g in enumerate(to_review, 1):
         bt = bt_map.get(g["id"])
         print(f"\n[{idx}/{len(to_review)}] {g['id']} (state={g['state']}, action={g['action']}, track={g.get('track')})")
@@ -338,6 +419,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             print(f"  [WARNING] {verdict} — Enforce requires an explicit override.", file=sys.stderr)
         choice = input("  Action [y=Enforce / s=Shadow / h=Hint / r=Retire / n=Skip / q=Quit]: ").strip().lower()
         if choice == "q":
+            quit_review = True
             break
         if choice == "y" and verdict != "admit":
             if input(f"  Type OVERRIDE to enforce '{g['id']}' despite {verdict}: ").strip() != "OVERRIDE":
@@ -349,6 +431,25 @@ def cmd_review(args: argparse.Namespace) -> int:
                 g["demotion_reason"] = "Manually retired during scar review"
             save_gate(gates_dir, g)
             changed = True
+
+    if not quit_review:
+        pb_dir = gates_dir.parent / "playbooks"
+        for pb in recovery.load_playbooks_dir(pb_dir, scope="project" if proj else "global"):
+            if pb["state"] != "candidate":
+                continue
+            print(f"\nRecovery playbook {pb['id']} · {pb['title']} ({', '.join(pb['gate_ids'])})")
+            for i, step in enumerate(pb["steps"], 1):
+                print(f"  {i}. {step}")
+            for field in ("ask_tip", "verify_hint", "applies_when"):
+                if pb.get(field):
+                    print(f"  {field}: {pb[field]}")
+            choice = input("  Action [y=Approve / r=Retire / n=Skip / q=Quit]: ").strip().lower()
+            if choice == "q":
+                break
+            if choice in ("y", "r"):
+                pb["state"] = "approved" if choice == "y" else "retired"
+                recovery.save_playbook(pb_dir, pb)
+                changed = True
 
     if changed:
         out, merged, warns = compile_gates(sdir, project_dir=proj)
@@ -365,10 +466,7 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     _print_warnings(res["warnings"])
     if not res["transitions"]:
         print("Lifecycle up to date: 0 demotions triggered.")
-    else:
-        print(f"Applied {len(res['transitions'])} lifecycle demotion(s) and recompiled compiled_gates.json:")
-        for t in res["transitions"]:
-            print(f"  - {t['gate_id']}: {t['from_state']} -> {t['to_state']} ({t['reason']})")
+    _print_demotions(res["transitions"])
     return 0
 
 
@@ -509,7 +607,7 @@ def cmd_trust(args: argparse.Namespace) -> int:
     proj = Path(args.project_dir).resolve()
     h = trust_project(sdir, proj)
     out, _, warnings = compile_gates(sdir, project_dir=proj)
-    print(f"Trusted project gates at {proj} (sha256 prefix: {h}). Compiled to {out}")
+    print(f"Trusted .scargate/gates/ and .scargate/playbooks/ at {proj} (SHA-256 prefix {h}). Compiled to {out}")
     _print_warnings(warnings)
     return 0
 
@@ -630,7 +728,32 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("-y", "--yes", action="store_true")
     pp.set_defaults(func=cmd_pin)
 
-    prv = sub.add_parser("review", help="Interactive single-key review of candidate/shadow gates")
+    recovery_parser = sub.add_parser("recovery", help="Mine, inspect and review recovery playbooks")
+    actions = recovery_parser.add_subparsers(dest="recovery_action", required=True)
+    mine = actions.add_parser("mine", help="Propose playbooks from verified organic recoveries")
+    mine.add_argument("--provider", help="Optional provider for step wording. Omit for local templates.")
+    mine.add_argument("--model")
+    mine.add_argument("--save", action="store_true", help="Save new candidates without overwriting existing IDs")
+    listing = actions.add_parser("list", help="List playbooks in the selected scope")
+    for action in (mine, listing):
+        action.add_argument("--json", action="store_true")
+    add = actions.add_parser("add", help="Write a manual playbook")
+    add.add_argument("--gate", required=True)
+    add.add_argument("--id", dest="pb_id", required=True)
+    add.add_argument("--title", required=True)
+    add.add_argument("--step", action="append", required=True)
+    add.add_argument("--ask-tip")
+    add.add_argument("--verify-hint")
+    add.add_argument("--approve", action="store_true")
+    approve = actions.add_parser("approve", help="Approve a recovery playbook")
+    retire = actions.add_parser("retire", help="Retire a recovery playbook")
+    for action in (approve, retire):
+        action.add_argument("pb_id")
+    for action in (mine, listing, add, approve, retire):
+        action.add_argument("--project", metavar="DIR", help="Use project playbooks instead of global ones")
+        action.set_defaults(func=cmd_recovery)
+
+    prv = sub.add_parser("review", help="Review candidate/shadow gates and candidate recovery playbooks")
     prv.add_argument("--clients", default=",".join(SUPPORTED_CLIENTS))
     prv.add_argument("--project", default="")
     prv.add_argument("--no-backtest", action="store_true")
@@ -659,10 +782,10 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("--json", action="store_true")
     pe.set_defaults(func=cmd_explain)
 
-    pfb = sub.add_parser("feedback", help="Mark a ledger event as false_positive or true_save")
+    pfb = sub.add_parser("feedback", help="Label a gate intervention or mark its playbook unhelpful")
     pfb.add_argument("gate_id")
     pfb.add_argument("event_id")
-    pfb.add_argument("label", choices=("false_positive", "true_save", "mute"))
+    pfb.add_argument("label", choices=("false_positive", "true_save", "mute", "unhelpful"))
     pfb.add_argument("--note", default="")
     pfb.add_argument("--reconcile", action="store_true")
     pfb.set_defaults(func=cmd_feedback)
@@ -697,7 +820,8 @@ def build_parser() -> argparse.ArgumentParser:
     pu.add_argument("--profile", choices=("desktop", "headless", "home"), default="")
     pu.set_defaults(func=cmd_uninstall)
 
-    pt = sub.add_parser("trust", help="Trust project `.scargate/gates/` by content hash")
+    trust_help = "Trust project .scargate/gates/ and .scargate/playbooks/ by content hash"
+    pt = sub.add_parser("trust", help=trust_help, description=trust_help)
     pt.add_argument("project_dir", nargs="?", default=".")
     pt.set_defaults(func=cmd_trust)
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scargate"
-version = "1.3.0"
+version = "1.4.0"
 description = "Replay, review and enforce local rules for AI coding agents."
 readme = "README.md"
 license = {text = "MIT"}
