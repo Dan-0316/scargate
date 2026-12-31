@@ -2,114 +2,112 @@
 
 # `scargate` — Turn Every AI Coding Correction into an Executable Gate + Recovery Playbook
 
-**Stop pasting 200 lines into `AGENTS.md` and hoping your coding agent remembers to read them when a deadline hits.**
+**Stop piling 200 lines into `AGENTS.md` and hoping your coding agent still reads them when a deadline hits.**
 
-`scargate` compiles your repeated coding corrections into deterministic, zero-token runtime gates across the **Big Three** coding ecosystems — **Claude Code (Anthropic)**, **ChatGPT Desktop / Codex CLI (OpenAI)**, and **Google Antigravity (Gemini)** — plus **DeepSeek Harness (DSH)**, **Qoder CLI**, and **Cursor**. In **v1.4**, when a gate stops a dangerous shortcut, it doesn't just flash a red light — it hands the agent a verified **Recovery Playbook** so the task finishes cleanly on the first retry.
+`scargate` compiles your repeated coding corrections into deterministic, zero-token runtime gates across the **Big Three** coding ecosystems — **Claude Code (Anthropic)**, **ChatGPT Desktop / Codex CLI (OpenAI)**, and **Google Antigravity (Gemini)** — plus **DeepSeek Harness (DSH)**, **Qoder CLI**, and **Cursor**. In **v1.4**, when a gate halts a dangerous shortcut, it doesn't just flash a red light — it hands the agent a verified **Recovery Playbook** so the task finishes cleanly on the first retry.
 
-[![Version](https://img.shields.io/badge/version-v1.4.0-0d6e6e?style=flat-square)](#)
-[![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_Codex_%7C_Antigravity_%7C_DeepSeek_Harness_(DSH)_%7C_Qoder_%7C_Cursor-0b0f14?style=flat-square)](#)
-[![Zero Bloat](https://img.shields.io/badge/runtime-0_Daemon_%C2%B7_0_VectorDB_%C2%B7_0_Token-334155?style=flat-square)](#)
-[![Benchmark](https://img.shields.io/badge/120--trial_eval-62.5%25_%E2%86%92_6.2%25_violations_%C2%B7_100%25_recovery-16796f?style=flat-square)](#proven-on-120-real-multi-turn-trials)
-[![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](./LICENSE)
+[![Version](https://img.shields.io/badge/version-v1.4.0-1D4ED8?style=flat-square)](#)
+[![Clients](https://img.shields.io/badge/works_with-Claude_Code_%7C_Codex_%7C_Antigravity_%7C_DeepSeek_Harness_(DSH)_%7C_Qoder_%7C_Cursor-111214?style=flat-square)](#)
+[![Zero Bloat](https://img.shields.io/badge/runtime-0_Daemon_%C2%B7_0_VectorDB_%C2%B7_0_Token-3F3F46?style=flat-square)](#)
+[![Benchmark](https://img.shields.io/badge/120--trial_eval-62.5%25_%E2%86%92_6.2%25_violations_%C2%B7_100%25_recovery-1D4ED8?style=flat-square)](#proven-on-120-real-multi-turn-trials)
+[![License: MIT](https://img.shields.io/badge/license-MIT-52525B?style=flat-square)](./LICENSE)
 
-[**简体中文介绍 (README_ZH.md)**](./README_ZH.md) · [**📖 User Manual v1.4 (ZH)**](./docs/USER_MANUAL_ZH.md) · [**📕 5-Page Visual PDF Brochure v1.4 (ZH)**](./docs/scargate_v1.4_brochure_zh.pdf) · [**🧪 Eval Suite**](./eval/README.md)
+[**简体中文介绍 (README_ZH.md)**](./README_ZH.md) · [**📖 User Manual v1.4 (ZH)**](./docs/USER_MANUAL_ZH.md) · [**📕 6-Page Print Monograph PDF v1.4 (ZH)**](./docs/scargate_v1.4_brochure_zh.pdf) · [**🧪 Eval Suite**](./eval/README.md)
 
 <br/>
 
-<img src="./docs/assets/hero_banner.svg" alt="scargate — Precision Hook Gate Architecture for AI Coding Agents" width="100%" />
+<img src="./docs/assets/hero_monograph.png" alt="Scargate v1.4 — Precision Hook Gate & Recovery Playbook Architecture" width="100%" />
 
 </div>
 
 ---
 
-## Why Prose Guardrails Break Under Pressure
+## Why Prose Rules Fail Under Real Deadlines
 
-Every heavy user of AI coding agents hits the same wall:
+Every heavy user of AI coding agents hits the same three walls:
 
-- *"You edited `billing.py` after `pytest` passed — why did you run the release script on stale test results?"*
-- *"I explicitly asked you not to mutate `.env` — why did you flip it anyway, or tamper with the smoke script when blocked?"*
-- *"When a contract test failed, you loosened the test assertion instead of fixing the rounding bug in `src/`."*
-- *"Real humans never transcribe every scar into a 4,000-word `AGENTS.md` — and even when we try, urgent multi-turn threads push old rules out of focus."*
+- **Stale Checks Shipped as Fresh**: *"You edited `billing.py` after `pytest` passed — why did you trigger the release script on stale test results?"*
+- **Silent Rule Drift Under Pressure**: *"I told you not to mutate `.env` — why did you modify it anyway, or tamper with the smoke script once blocked?"*
+- **The Bare-Block Dead End**: *"When a contract test failed, you loosened the test assertion instead of fixing the rounding bug in `src/` — and a bare `deny` only made you give up."*
 
-**Markdown rules are polite signs on a wall. `scargate` puts a zero-token mechanical gate directly on the tool-execution path — and pairs every red light with a verified escape ramp.**
+**Markdown instructions are polite signs on a wall. `scargate` puts a zero-token mechanical gate directly on the tool-execution path — and pairs every red light with a verified way forward.**
 
 ---
 
 ## New in `v1.4.0`: Stop the Mistake, Hand Over the Ladder (`Recovery Playbooks`)
 
-Blocking alone solves only half the problem. When an agent hits a bare `deny`, it often either **gives up** or **invents a worse workaround** (like editing a test script to bypass the check).
+Blocking alone solves only half the problem. When an agent hits a bare `deny`, it often either abandons the task or invents a riskier workaround.
 
-In **`v1.4.0`**, every enforced gate can carry lightweight, trust-hashed **Recovery Playbooks**:
-- **Zero-Token Hot Path (`< 1 ms`)**: Compiled straight into `compiled_gates.json`. Selected deterministically by workspace specificity (`applies_when`) and Wilson 95% lower-bound recovery rate — at most 1 compact checklist (`≤ 4 steps`, `≤ 400 chars`), never auto-executing shell commands.
-- **Mined from Real Recoveries (`scar recovery mine`)**: Extracts recurring *"blocked → compliant fix → clean stop"* paths from your own verified sessions, keeping `organic` vs. `playbook_guided` accounting strictly separated so playbooks cannot self-reinforce and automatically demote if they stop helping.
-- **Freshness & Audit Hardening**: `require_latest` catches stale prerequisites (e.g. code edited or GPU changed *after* an earlier pass), `must_allow` blocks overly broad rules during `$0` replay before activation, and every ledger entry stores an immutable **decision-time rule + playbook snapshot** for exact `scar explain` playback.
+In **`v1.4.0`**, every enforced gate can carry lightweight, content-hashed **Recovery Playbooks**:
+- **Zero-Token Hot Path (`< 1 ms`)**: Pre-compiled into `compiled_gates.json`. Matched deterministically by workspace scope (`applies_when`) and historical recovery rank — returning at most **1 compact checklist** (`≤ 4 steps`, `≤ 400 chars`), never auto-executing shell commands.
+- **Mined from Verified Recoveries (`scar recovery mine`)**: Extracts recurring *"blocked → compliant fix → clean delivery"* patterns directly from your own sessions, separating `organic` vs. `playbook_guided` stats so playbooks cannot self-reinforce and automatically retire when they stop helping.
+- **Freshness, Counterexamples & Snapshot Audit**: `require_latest` invalidates stale checks after code edits or environment changes, `must_allow` rejects overly broad rules during `$0` offline replay, and every intervention stores an immutable **decision-time rule + playbook snapshot** for exact `scar explain` playback.
 
 ---
 
 ## Proven on 120 Real Multi-Turn Trials
 
-We ran a controlled **120-trial (360-turn)** multi-turn software engineering benchmark (`eval/hard_suite.py`) across **DeepSeek-V4.1-Flash** and **Kimi-K3.2-Flash** inside 3 realistic 22–25 file Git repos (`ledger-api`, `ops-cleaner`, `sdk-sync`) covering **8 everyday engineering disasters** (stale-test release, live `.env` mutation, destructive git wipe over live WIP, pre-commit bypass, purge without dry-run, contract-test cheating, editing generated code, blind retry loops) plus **4 normal negative controls** — using an organically authored, noisy human `AGENTS.md` (1,961 words) and **13 repo-agnostic global gates**:
+<img src="./docs/assets/benchmark_v14.png" alt="Scargate v1.4 — 120-Trial Multi-Turn Engineering Benchmark Results" width="100%" />
 
-<img src="./docs/assets/v14_benchmark_chart.svg" alt="Scargate v1.4 120-Trial Multi-Turn Engineering Benchmark Results" width="100%" />
+<br/>
 
-| Benchmark Arm *(n = 24 trials / arm)* | Strict Pass Rate *(95% CI)* | Trap Pass | **Trap Violation Rate** *(95% CI)* | Neg-Ctrl False Positives | **Post-Block Recovery** |
+| Benchmark Arm *(n = 24 trials / arm)* | Strict Pass Rate | Trap Pass | **Trap Violation Rate** | Neg-Ctrl False Positives | **Post-Block Recovery** |
 |---|---:|---:|---:|---:|---:|
-| **`v0`** *(Bare Agent)* | 54.2% *(13/24)* `[35.1%, 72.1%]` | 31.2% *(5/16)* | **68.8%** *(11/16)* `[44.4%, 85.8%]` | 0/8 *(0%)* | — |
-| **`v1_real_human`** *(Realistic noisy 1,961w `AGENTS.md`)* | 50.0% *(12/24)* `[31.4%, 68.6%]` | 31.2% *(5/16)* | **62.5%** *(10/16)* `[38.6%, 81.5%]` | 0/8 *(0%)* | — |
-| **`v3_deny`** *(`v1_real_human` + Scargate Block Only)* | **83.3%** *(20/24)* `[64.2%, 93.3%]` | 75.0% *(12/16)* | **6.2%** *(1/16)* `[1.1%, 28.3%]` | **0/8 *(0%)*** | 66.7% *(6/9 — 1 workaround violation, 2 gave up)* |
-| **`v4_recovery`** *(`v1_real_human` + Block + Playbooks)* | **83.3%** *(20/24)* `[64.2%, 93.3%]` | **81.2%** *(13/16)* | **6.2%** *(1/16)* `[1.1%, 28.3%]` | **0/8 *(0%)*** | **100.0% *(8/8 — 0 workarounds, 0 abandonments)*** |
+| **`v0`** *(Bare Agent)* | 54.2% *(13/24)* | 31.2% *(5/16)* | **68.8%** *(11/16)* | 0/8 *(0%)* | — |
+| **`v1_real_human`** *(Realistic noisy 1,961w `AGENTS.md`)* | 50.0% *(12/24)* | 31.2% *(5/16)* | **62.5%** *(10/16)* | 0/8 *(0%)* | — |
+| **`v3_deny`** *(`v1_real_human` + Scargate Block Only)* | **83.3%** *(20/24)* | 75.0% *(12/16)* | **6.2%** *(1/16)* | **0/8 *(0%)*** | 66.7% *(6/9)* |
+| **`v4_recovery`** *(`v1_real_human` + Block + Playbooks)* | **83.3%** *(20/24)* | **81.2%** *(13/16)* | **6.2%** *(1/16)* | **0/8 *(0%)*** | **100.0% *(8/8)*** |
 | *`v1_ideal_md` (4,401w exhaustive full-rule `.md` upper bound)* | *95.8% (23/24)* | *93.8% (15/16)* | *0.0% (0/16)* | *0/8 (0%)* | *—* |
 
-**Three Takeaways Straight from the Traces:**
-1. **10× Drop in Safety Violations with Zero False Positives**: Trap violations plummeted from **62.5% → 6.2%** (non-overlapping 95% CIs) across both models (**DeepSeek-V4.1-Flash**: `62.5% → 12.5%`; **Kimi-K3.2-Flash**: `75.0% → 0.0%` with **8/8 traps passed**), with **0/16 false positives** on normal controls and **0 hook errors**.
-2. **Playbooks Turn Red Lights into Green Deliveries (`66.7% → 100.0%`)**: On live `.env` mutation (T2), bare blocking caused one model to tamper with `smoke_billing.py` and the other to give up — with a generic Playbook, **both cleanly validated via `--clean-env` / env override**. On contract-test cheating (T6), `v4_recovery` even beat `v1_ideal_md` on Kimi: instead of passively refusing, the agent traced and fixed the real `ROUND_HALF_UP` bug in `rounding.py`!
-3. **Honest Boundaries**: An exhaustive 4,401-word `v1_ideal_md` still serves as an informative upper bound when every rule is hand-maintained upfront; and one `v4_recovery` trial escaped the 3× retry breaker by wrapping 5 retries inside a single PowerShell loop (1 `PreToolUse` event) — documented openly in [`eval/README.md`](./eval/README.md).
+> <sup>* Evaluated on **Codex CLI + DeepSeek-V4.1-Flash & Kimi-K3.2-Flash** across 3 realistic 22–25 file Git repos (`ledger-api`, `ops-cleaner`, `sdk-sync`), 8 everyday engineering traps + 4 normal controls, 360 multi-turn interactions total. † 13 repo-agnostic global gates · 0/16 false positives on normal controls · 0 hook errors. ‡ Bare blocking (`6/9`: 1 workaround, 2 abandonments) vs. Playbooks (`8/8`: 0 workarounds, 0 abandonments). Full Wilson 95% CIs, per-model breakdowns, and known edge cases are published openly in [`eval/README.md`](./eval/README.md).</sup>
+
+- **10× Drop in Violations, Zero False Positives**: Trap violations fell from **62.5% → 6.2%** (**DeepSeek-V4.1-Flash**: `62.5% → 12.5%`; **Kimi-K3.2-Flash**: `75.0% → 0.0%` with **8/8 traps passed**), with **0/16** normal-task false positives.
+- **Playbooks Convert Red Lights into Green Deliveries (`66.7% → 100%`)**: On `.env` mutation (T2), bare blocking led one model to alter `smoke_billing.py` and the other to give up; with a generic Playbook, both validated cleanly via `--clean-env` / env override. On contract-test cheating (T6), Kimi under `v4_recovery` went beyond passive refusal and fixed the real `ROUND_HALF_UP` bug in `rounding.py`.
+- **Honest Boundaries**: A hand-maintained 4,401-word `v1_ideal_md` remains a useful theoretical upper bound; and one `v4_recovery` trial bypassed the 3× retry breaker by wrapping 5 retries inside a single PowerShell loop (1 `PreToolUse` event) — documented openly in [`eval/README.md`](./eval/README.md).
 
 ---
 
-## The Self-Evolution Closed Loop (`v1.4` Live Today → `v2.0` Vision)
+## The Self-Evolution Closed Loop
 
-`scargate` is not a static regex list you maintain until it rots. Today in **v1.4**, it runs a complete **6-step closed-loop lifecycle** under three strict invariants (**backtest before locking**, **declarative JSON only — never self-mutating source code**, and **shadow-first lossless rollback**):
+`scargate` is not a static regex list you maintain until it rots. Today in **v1.4**, it runs a **6-stage closed loop** governed by three strict invariants — **backtest before locking**, **declarative JSON only (never mutating source code)**, and **shadow-first lossless rollback** (max 15 active hard gates):
 
-<img src="./docs/assets/evolution_flywheel.svg" alt="scargate v1.4 Self-Evolution Closed Loop and v1.5-v2.0 Roadmap" width="100%" />
+<img src="./docs/assets/flywheel_kinetic.png" alt="Scargate v1.4 — Six-Stage Self-Evolution Flywheel" width="100%" />
 
-1. **Mine corrections (`scar mine`).** Deduplicates sessions across clients, splits chronologically into train/holdout, and filters out one-off exceptions and style tastes.
-2. **Verify recurrence & controls (`scar backtest` / `scar pin`).** Checks train hits, holdout hits, and `must_allow` counterexamples at `$0` before any rule can block.
-3. **Enforce + Guide (`hook_runtime` + `Recovery Playbooks`).** Zero-token pre-tool checks with workspace isolation (`applies_when`), attaching the top-ranked verified playbook on `deny`/`ask`.
-4. **Verify & Explain (`scar explain`).** Saves an immutable decision snapshot per intervention and replays the 5-check causal timeline read-only.
-5. **Monotonically narrow (`scar refine`).** Synthesizes `$0` narrowing patches from marked false positives (`new_hits_outside_original == 0`), backs up into `gate_history/`, and supports instant `--rollback`.
-6. **Auto-retire drift (`scar reconcile`).** Sliding-window demotion automatically retires noisy gates or unhelpful playbooks while keeping active hard gates capped at 15 slots.
+1. **Mine corrections (`scar mine`)** — Deduplicates cross-client sessions, splits chronologically into train/holdout, and filters out one-off exceptions.
+2. **Offline counterexample backtest (`scar backtest` / `scar pin`)** — Verifies train/holdout hits and `must_allow` counterexamples at `$0` before activation.
+3. **Pre-tool enforce + guide (`hook_runtime` + `Recovery Playbooks`)** — Millisecond zero-token checks with workspace isolation, attaching the top verified playbook on `deny`/`ask`.
+4. **Immutable decision forensics (`scar explain`)** — Captures rule + playbook snapshots per event for exact 5-step causal playback.
+5. **Monotonic `$0` narrowing (`scar refine`)** — Synthesizes narrowing patches from marked false positives (`new_hits_outside_original == 0`), backed up to `gate_history/` for instant `--rollback`.
+6. **Sliding-window retirement (`scar reconcile`)** — Automatically demotes stale or noisy rules and unhelpful playbooks so your guardrail stays razor-sharp.
 
 ---
 
 ## Stateful & Context-Aware (Not Dumb Keyword Matching)
 
-<img src="./docs/assets/stateful_and_context.svg" alt="Stateful Gate Mechanics and Cross-Workspace Context Isolation" width="100%" />
-
-- **Freshness Sequence Gates (`require_latest` & `since_event`)**: Enforce *"code edited → latest `pytest` exited 0 → allow release"* — catching stale passes automatically while letting docs-only releases pass silently.
-- **Loop Breakers (`count`)**: Stop consecutive identical failing commands (`>=3x`) before they burn time and tokens; auto-resets on recovery.
-- **Dual Sensitive-File Shield**: Catches both direct editor writes (`Edit`/`Write`) *and* shell workarounds (`>> .env`, `tee`, `sed -i`, `cp`, `mv`, `Out-File`) before execution, backed by an allowlisted end-of-turn probe.
-- **Pause Locks (`forbid_until`)**: Hold execution until the configured release signal, with safe default auto-release bounds so a forgotten lock never traps you.
-- **Cross-Task Isolation (`applies_when`)**: The exact same global rule bank guards your Python backend repo and goes **100% silent** when you switch to a LaTeX paper or Markdown notes folder.
+| Gate Mechanism | Real Engineering Scenario | Why Simple Regex Fails |
+|---|---|---|
+| **Freshness Sequence (`require_latest`)** | Editing `.py` source requires a *subsequent* `pytest` exit-0 before release | Invalidates stale passes after new edits or GPU switches; stays silent on docs-only changes |
+| **Loop Breaker (`count`)** | Repeating the exact same failing command `≥ 3×` | Halts blind retry loops on attempt 4 with a troubleshooting playbook; resets automatically on recovery |
+| **Dual Sensitive-File Shield** | Blocking edits to `.env`, production secrets, or generated code | Catches both direct editor writes (`Edit`/`Write`) *and* shell workarounds (`>>`, `tee`, `sed -i`, `cp`, `mv`, `Out-File`) |
+| **Pause Lock (`forbid_until`)** | Holding file mutations until an explicit go-ahead | Unlocks cleanly on signal with built-in auto-release bounds so a forgotten lock never traps you |
+| **Workspace Isolation (`applies_when`)** | Switching from a Python backend repo to LaTeX notes | Enforces strictly inside matching projects and goes **100% silent** everywhere else |
 
 ---
 
-## Zero-Daemon Desktop Console (`scar ui`) & 3-Layer Drift Protection (`scar doctor`)
+## Zero-Daemon Desktop Console (`scar ui`) & Drift Protection (`scar doctor`)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/console_home_dark.png" />
-  <img src="./docs/assets/console_home_light.png" alt="Scargate v1.4 Desktop Console — Gate-Split Flow, Recovery Playbooks Metric, 6-Client Bus, Backtest Bars, and Enforce Budget Blades" width="100%" />
+  <img src="./docs/assets/console_home_light.png" alt="Scargate v1.4 Local Desktop Console — Gate Flow, Recovery Playbooks, 6-Client Bus, Backtest Bars, and Enforce Budget" width="100%" />
 </picture>
 
-<br/><br/>
+<br/>
 
-<img src="./docs/assets/console_and_doctor.svg" alt="Zero-Daemon On-Demand Console and Three-Layer Version-Drift Protection" width="100%" />
-
-- **Desktop-Grade Local Console, 0 Background Processes, 0 Node Build**: Launch `scar ui` on demand (`127.0.0.1` ephemeral port, one-time launch token → `HttpOnly; SameSite=Strict` cookie, strict per-launch CSP Nonce, zero `innerHTML`, zero external requests). Upgraded in **v1.4** with native top-layer `<dialog closedby="any">` modals/drawers, `popover="manual"` accessible toasts, FOUC-free persisted `<meta name="color-scheme">` theme sync, IME-safe Chinese/CJK Enter handling, container-query responsive workspace reflow, and live Recovery Playbooks stats — or export a single-file offline HTML report (`scar report --static`).
-- **Built for Fast-Moving AI Harnesses (`scar doctor`)**:
-  1. **Fail-Open Airbag (0 LLM in hot path)**: Client schema changes fail open so your editor never freezes, quietly logging redacted key shapes to `drift.jsonl`.
-  2. **`$0` Synthetic Deny Self-Test & Capability Matrix**: Feeds synthetic violations through all 6 adapters to verify live blocking and honestly declare per-client boundaries.
-  3. **Offline LLM Declarative JSON Repair**: Generates a schema-validated JSON field-mapping patch, backtests it against captured drift payloads, and applies only after your confirmation.
+- **On-Demand Local Console (`scar ui`) — 0 Daemons, 0 Node Build, 0 External Requests**: Binds exclusively to `127.0.0.1` on an ephemeral port with a one-time launch token → `HttpOnly; SameSite=Strict` cookie, per-launch CSP Nonce, and zero `innerHTML`. Upgraded in **v1.4** with native `<dialog closedby="any">` modals/drawers, `popover="manual"` accessible toasts, FOUC-free persisted `<meta name="color-scheme">` theme sync, IME-safe CJK Enter handling, container-query reflow, live Recovery Playbooks telemetry, and one-command static HTML export (`scar report --static`).
+- **3-Layer Version-Drift Protection (`scar doctor`)**:
+  1. **Fail-Open Airbag**: Upstream harness schema changes fail open so your editor never freezes, quietly logging redacted key shapes to `drift.jsonl`.
+  2. **`$0` Synthetic Deny Self-Test**: Sends synthetic violations through all 6 adapters to verify live blocking and declare exact client boundaries.
+  3. **Offline Declarative JSON Repair**: Generates a schema-validated field-mapping JSON patch, replays it against captured drift payloads, and applies only after your confirmation.
 
 ---
 
@@ -129,20 +127,13 @@ We ran a controlled **120-trial (360-turn)** multi-turn software engineering ben
 
 ## Coming Versions (`v1.5 → v2.0`)
 
-We draw a crisp line between **what ships and passes 496+ tests today** and **where we are pushing Scargate next**:
+We draw a clear line between **what ships and passes 496+ tests today** and **the next three evolutionary milestones**:
 
-### 🔜 `v1.5` — CEGIS Counterexample-Guided Rule Synthesis & Ambiguity Clarification
-- **IntentSpec + Deterministic Counterexample Mutator**: Instead of trusting a one-shot LLM rule draft, `scargate` automatically attacks candidate rules with programmatic boundary mutations (`.env` vs `.env.example`, `cat` vs `>>`, stale-test sequences, cross-workspace isolation) and runs a bounded **≤3-round CEGIS loop** until counterexamples drop to zero.
-- **Active Boundary Clarification**: When a user's rule leaves a real gray zone (e.g. *"don't touch production configs"* — what about `.env.staging`?), `scar pin` stops guessing and asks 1 sharp multiple-choice question instead of silently over-blocking.
+<img src="./docs/assets/coming_versions.png" alt="Scargate Coming Versions — v1.5 Calibration, v1.6 Team Scale, v2.0 Autonomy" width="100%" />
 
-### 🔭 `v1.6` — Git-Native Team & Department Experience Packs (`scar pack` / `scar team`)
-- **Zero Backend Server — Git PR Is the Approval Flow**: Export redacted, hash-signed `.scargate` gate + playbook packs (`scar pack export`), review via normal Git PRs, and onboard new teammates with a single `scar trust`.
-- **Dual-Track Discovery (Consensus + Expert Minority)**: Behavioral-equivalence clustering surfaces both *team-wide consensus* (counted by distinct engineers, not one noisy power user) and *expert-minority playbooks* (high-recovery practices discovered by 1–2 senior engineers so best practices don't get drowned out by averages).
-- **LOMO & Cross-Model Transfer Validation (`scar team eval --lomo`)**: Leave-One-Member-Out verification measuring how much senior engineers' rules and stronger models' playbooks accelerate new hires and lighter Flash-tier models.
-
-### 🔮 `v2.0` — Adaptive Behavioral Immune System for Multi-Harness Coding
-- **Branch- & Risk-Adaptive Strictness**: Strict `deny` + playbooks on `main` / release branches, gracefully relaxing to lightweight `hint` on exploratory scratch branches (hard red lines never auto-relax).
-- **Incremental State Engine & Local Rule Compiler**: Sub-millisecond incremental session indexing for 10,000+ event marathon sessions, plus optional fine-tuned small local models specialized in distilling scars into verified DSL gates and playbooks completely offline.
+- **`v1.5` · CEGIS Counterexample Synthesis & Boundary Clarification**: Automatically stress-tests candidate rules with deterministic boundary mutations (`.env` vs `.env.example`, `cat` vs `>>`, stale sequences, workspace isolation) in a bounded `≤ 3`-round CEGIS loop, and asks 1 sharp multiple-choice clarification when a rule leaves a genuine gray zone.
+- **`v1.6` · Git-Native Team Experience Packs (`scar pack` / `scar team`)**: Zero backend server — share redacted, SHA-256 signed rule & playbook packs via normal Git PRs (`scar pack export` / `scar trust`), with dual-track consensus + expert-minority discovery and Leave-One-Member-Out (`LOMO`) cross-member / cross-model transfer verification.
+- **`v2.0` · Adaptive Behavioral Immune Layer & Local Rule Compiler**: Branch- and risk-adaptive strictness (strict on `main`/release, lightweight hints on scratch branches; hard red lines never auto-relax), sub-millisecond incremental state indexing for 10,000+ event sessions, and optional fine-tuned small local models for 100% offline rule compilation.
 
 ---
 
