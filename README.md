@@ -12,7 +12,7 @@
 [![Benchmark](https://img.shields.io/badge/120--trial_eval-62.5%25_%E2%86%92_6.2%25_violations_%C2%B7_100%25_recovery-16796f?style=flat-square)](#proven-on-120-real-multi-turn-trials)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](./LICENSE)
 
-[**简体中文介绍 (README_ZH.md)**](./README_ZH.md) · [**📖 User Manual v1.4 (ZH)**](./docs/USER_MANUAL_ZH.md) · [**📕 Editorial PDF Brochure v1.4 (ZH)**](./docs/scargate_v1.4_brochure_zh.pdf) · [**🧪 Eval Suite**](./eval/README.md)
+[**简体中文介绍 (README_ZH.md)**](./README_ZH.md) · [**📖 User Manual v1.4 (ZH)**](./docs/USER_MANUAL_ZH.md) · [**📕 5-Page Visual PDF Brochure v1.4 (ZH)**](./docs/scargate_v1.4_brochure_zh.pdf) · [**🧪 Eval Suite**](./eval/README.md)
 
 <br/>
 

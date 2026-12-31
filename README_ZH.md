@@ -12,7 +12,7 @@
 [![120-Trial Eval](https://img.shields.io/badge/120%E5%9C%BA%E5%A4%9A%E8%BD%AE%E5%AE%9E%E6%B5%8B-%E8%BF%9D%E8%A7%84%E7%8E%8762.5%25%E2%86%926.2%25_%C2%B7_%E6%8B%A6%E5%90%8E100%25%E6%81%A2%E5%A4%8D-16796f?style=flat-square)](#120-%E5%9C%BA%E7%9C%9F%E5%AE%9E%E5%A4%9A%E8%BD%AE%E5%B7%A5%E7%A8%8B%E5%AE%9E%E6%B5%8B%E6%88%98%E6%8A%A5)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](./LICENSE)
 
-[English](./README.md) · [**📖 图文用户手册 (v1.4)**](./docs/USER_MANUAL_ZH.md) · [**📕 编辑风 PDF 产品画册 (v1.4)**](./docs/scargate_v1.4_brochure_zh.pdf) · [**🧪 评测说明**](./eval/README.md)
+[English](./README.md) · [**📖 图文用户手册 (v1.4)**](./docs/USER_MANUAL_ZH.md) · [**📕 5 页精编 PDF 产品画册 (v1.4)**](./docs/scargate_v1.4_brochure_zh.pdf) · [**🧪 评测说明**](./eval/README.md)
 
 <br/>
 
@@ -154,7 +154,7 @@
 
 > **“帮我从 `github.com/Dan-0316/scargate` 安装 `scargate`，先跑一遍 `scar doctor` 自检和只读的 `scar audit` 看看我历史里反复踩过哪些坑，再打开 `scar ui` 控制台给我看一眼；在我亲自确认前，不要开启硬拦截。”**
 
-想看更精美的产品图鉴与实战案例？请直接打开 👉 [**《Scargate v1.4 用户手册》**](./docs/USER_MANUAL_ZH.md) 或 [**📕 编辑风 PDF 产品画册（v1.4）**](./docs/scargate_v1.4_brochure_zh.pdf)。
+想看更精美的产品图鉴与实战案例？请直接打开 👉 [**《Scargate v1.4 用户手册》**](./docs/USER_MANUAL_ZH.md) 或 [**📕 5 页精编 PDF 产品画册（v1.4）**](./docs/scargate_v1.4_brochure_zh.pdf)。
 
 ---
 

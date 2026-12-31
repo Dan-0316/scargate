@@ -4,7 +4,7 @@
 
 **把你反复纠正 AI 的血泪教训，变成平时零打扰、越线毫秒级拦下、还能顺手递出排障梯子的个人安全闸。**
 
-[中文主页](../README_ZH.md) · [English README](../README.md) · [**📕 8 页编辑风 PDF 产品画册 (v1.4)**](./scargate_v1.4_brochure_zh.pdf) · [🧪 评测说明](../eval/README.md) · [🗺️ 演进路线图](./ROADMAP_ZH.md)
+[中文主页](../README_ZH.md) · [English README](../README.md) · [**📕 5 页精编 PDF 产品画册 (v1.4)**](./scargate_v1.4_brochure_zh.pdf) · [🧪 评测说明](../eval/README.md) · [🗺️ 演进路线图](./ROADMAP_ZH.md)
 
 </div>
 
@@ -132,4 +132,4 @@
 - **`v1.6` · Git 原生团队经验包与跨成员迁移（`scar pack` / `scar team`）**：零后端服务器，用 Git PR 审批带签名的团队规则与恢复手册包；内置“团队共识 + 少数资深高手”双轨发现与留一成员验证（LOMO），把资深工程师和强模型的经验一键迁移给新人与轻量模型。
 - **`v2.0` · 多端自适应行为免疫层与本地规则编译器**：分支自适应松紧度（`main` 严守 / 实验分支轻提醒）、万级事件增量状态引擎，以及彻底离线的小模型规则与手册编译器。
 
-> 更多技术设计细节请查阅 [演进路线图 (ROADMAP_ZH.md)](./ROADMAP_ZH.md) 或下载收藏 [**📕 8 页编辑风 PDF 产品画册（v1.4）**](./scargate_v1.4_brochure_zh.pdf)。
+> 更多技术设计细节请查阅 [演进路线图 (ROADMAP_ZH.md)](./ROADMAP_ZH.md) 或下载收藏 [**📕 5 页精编 PDF 产品画册（v1.4）**](./scargate_v1.4_brochure_zh.pdf)。
