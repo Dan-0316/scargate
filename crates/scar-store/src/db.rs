@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::StoreError;
 
-const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+const BUSY_TIMEOUT: Duration = Duration::from_millis(15000);
 const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY);
@@ -572,7 +572,7 @@ mod tests {
                 "wal"
             );
             for (name, value) in [
-                ("busy_timeout", 5000),
+                ("busy_timeout", BUSY_TIMEOUT.as_millis() as i32),
                 ("user_version", 2),
                 ("foreign_keys", 1),
                 ("synchronous", 1),
@@ -586,7 +586,7 @@ mod tests {
         assert!(tmp.path().join("state.db-shm").is_file());
         let store = Store::open(&file).unwrap();
         for (key, value) in [
-            ("busy_timeout", 5000),
+            ("busy_timeout", BUSY_TIMEOUT.as_millis() as i32),
             ("synchronous", 1),
             ("foreign_keys", 1),
         ] {
