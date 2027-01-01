@@ -775,11 +775,12 @@ mod tests {
     #[test]
     fn real_and_lexical_resolution_match_absolute_and_relative_exclusions() {
         let tmp = tempdir().unwrap();
-        fs::create_dir(tmp.path().join("src")).unwrap();
-        let paths = PathResolver::new(tmp.path(), "src").unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        let paths = PathResolver::new(&root, "src").unwrap();
         let mut e = event(1, EventKind::PreTool, "edit");
-        e.workspace_root = tmp.path().to_str().unwrap().into();
-        e.cwd = tmp.path().join("src").to_str().unwrap().into();
+        e.workspace_root = root.to_str().unwrap().into();
+        e.cwd = root.join("src").to_str().unwrap().into();
         let excluded = paths.resolve("../.env.example").unwrap();
         let spec = from_value(json!({"kind":"pre_tool","path_globs":[".env*"],
             "exclude_globs":[globset::escape(excluded.absolute())]}))
