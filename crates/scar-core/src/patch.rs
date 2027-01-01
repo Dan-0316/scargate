@@ -44,11 +44,7 @@ impl ExtractedTargets {
     }
 
     fn command(&mut self, text: &str) {
-        if text
-            .trim_start()
-            .strip_prefix("apply_patch")
-            .is_some_and(|s| s.trim_start().starts_with("<<"))
-        {
+        if is_patch_heredoc(text) {
             return self.patch(text);
         }
         let shell = parse_shell(text);
@@ -59,6 +55,12 @@ impl ExtractedTargets {
             self.paths.extend(segment.write_targets);
         }
     }
+}
+
+pub fn is_patch_heredoc(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix("apply_patch")
+        .is_some_and(|s| s.trim_start().starts_with("<<"))
 }
 
 #[derive(PartialEq)]
@@ -167,6 +169,9 @@ pub fn parse_apply_patch(raw: &str) -> ParsedPatch {
 pub struct CodeModeUnwrap {
     pub commands: Vec<String>,
     pub patches: Vec<String>,
+    /// Includes calls with nonliteral arguments, which have no entry in the vectors.
+    pub calls_shell: bool,
+    pub calls_patch: bool,
     pub has_dynamic_calls: bool,
 }
 
@@ -383,6 +388,8 @@ pub fn unwrap_codex_code_mode(js_code: &str) -> CodeModeUnwrap {
             }
             [Symbol('['), ..] => {
                 out.has_dynamic_calls = true;
+                out.calls_shell = true;
+                out.calls_patch = true;
                 continue;
             }
             _ => continue,
@@ -398,6 +405,8 @@ pub fn unwrap_codex_code_mode(js_code: &str) -> CodeModeUnwrap {
             ),
             _ => continue,
         };
+        out.calls_shell |= name == "exec_command";
+        out.calls_patch |= name == "apply_patch";
         if let Some(text) = literal {
             list.push(text.to_owned());
         } else {

@@ -1,0 +1,218 @@
+//! Claude Code settings and hook capabilities.
+
+use std::path::{Path, PathBuf};
+
+use scar_core::matcher::RuntimeEvent;
+use scar_core::schema::{ClientCapabilities, ClientId, Outcome};
+use serde_json::Value;
+
+use crate::{nonempty, ClientAdapter, MountScope};
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ClaudeAdapter;
+
+impl ClientAdapter for ClaudeAdapter {
+    fn id(&self) -> ClientId {
+        ClientId::Claude
+    }
+
+    fn capabilities(&self) -> ClientCapabilities {
+        ClientCapabilities {
+            client: self.id(),
+            pre_ask: true,
+            post_exit_code: true,
+            post_stderr: true,
+            post_tool_failure: true,
+        }
+    }
+
+    fn config_path(&self, scope: &MountScope, home_dir: &Path) -> PathBuf {
+        scope.base(home_dir).join(".claude").join("settings.json")
+    }
+}
+
+pub(super) fn response_details(sources: [&Value; 2], event: &mut RuntimeEvent) {
+    for src in sources {
+        if nonempty(&src["error"]).is_some()
+            || src["error"] == true
+            || src["error"].is_object()
+            || src["success"] == false
+        {
+            event.outcome = Outcome::Fail;
+        } else if src["success"] == true && event.outcome == Outcome::Unobserved {
+            event.outcome = Outcome::Ok;
+        }
+    }
+    for field in ["stderr", "error"] {
+        if let Some(extra) = sources
+            .iter()
+            .find_map(|s| nonempty(&s[field]).or_else(|| nonempty(&s[field]["message"])))
+        {
+            let output = event.output_text.get_or_insert_default();
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(extra);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use scar_core::schema::{Decision, EventKind};
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn full_hook_capabilities_and_bash_metadata() {
+        let caps = ClaudeAdapter.capabilities();
+        assert_eq!(caps.client, ClientId::Claude);
+        assert!(caps.pre_ask && caps.post_exit_code && caps.post_stderr && caps.post_tool_failure);
+        let input = json!({"cwd":"repo","session_id":"abc","tool_name":"Bash",
+            "tool_input":{"command":"sudo git push --force > .env"}});
+        let pre = ClaudeAdapter
+            .normalize_hook_payload("PreToolUse", &input)
+            .unwrap();
+        assert_eq!(pre.tool.as_deref(), Some("shell"));
+        assert_eq!(pre.kind, EventKind::PreTool);
+        assert_eq!(pre.outcome, Outcome::Unobserved);
+        assert_eq!(pre.signature, "shell:git:push");
+        assert_eq!(pre.write_targets, [".env"]);
+        assert_eq!(pre.exact_fingerprint.len(), 64);
+        let mut output = input;
+        output["tool_response"] = json!({"stdout":"passed","stderr":"warning","exit_code":0});
+        let post = ClaudeAdapter
+            .normalize_hook_payload("PostToolUse", &output)
+            .unwrap();
+        assert_eq!(post.exact_fingerprint, pre.exact_fingerprint);
+        assert_eq!(post.outcome, Outcome::Ok);
+        assert_eq!(post.exit_code, Some(0));
+        assert_eq!(post.output_text.as_deref(), Some("passed\nwarning"));
+    }
+
+    #[test]
+    fn edit_tools_keep_all_paths_including_notebooks() {
+        for (tool, input, paths) in [
+            ("Edit", json!({"file_path":"a"}), vec!["a"]),
+            (
+                "Write",
+                json!({"file_path":"a","content":"text"}),
+                vec!["a"],
+            ),
+            (
+                "MultiEdit",
+                json!({"edits":[{"file_path":"a"},{"path":"b"}]}),
+                vec!["a", "b"],
+            ),
+            (
+                "NotebookEdit",
+                json!({"notebook_path":"a.ipynb"}),
+                vec!["a.ipynb"],
+            ),
+        ] {
+            let e = ClaudeAdapter
+                .normalize_hook_payload("PreToolUse", &json!({"tool_name":tool,"tool_input":input}))
+                .unwrap();
+            assert!(e.parse_ok);
+            assert_eq!(e.tool.as_deref(), Some("edit"));
+            assert_eq!(e.write_targets, paths);
+        }
+        let bad = ClaudeAdapter
+            .normalize_hook_payload("PreToolUse", &json!({"tool_name":"Edit","tool_input":{}}))
+            .unwrap();
+        assert!(!bad.parse_ok && bad.parse_error.is_some());
+    }
+
+    #[test]
+    fn failure_event_or_structured_error_beats_positive_status() {
+        let failure = ClaudeAdapter
+            .normalize_hook_payload(
+                "PostToolUseFailure",
+                &json!({
+                    "tool_name":"Bash","tool_input":{"command":"pytest"},"error":"timed out"
+                }),
+            )
+            .unwrap();
+        assert_eq!(failure.kind, EventKind::PostToolFailure);
+        assert_eq!(failure.outcome, Outcome::Fail);
+        assert_eq!(failure.exit_code, None);
+        assert_eq!(failure.output_text.as_deref(), Some("timed out"));
+
+        for (response, outcome, exit_code) in [
+            (json!({"exit_code":0}), Outcome::Ok, Some(0)),
+            (json!({"exitCode":2}), Outcome::Fail, Some(2)),
+            (json!({"returncode":5}), Outcome::Fail, Some(5)),
+            (json!({"success":true}), Outcome::Ok, None),
+            (json!({"is_error":false}), Outcome::Ok, None),
+            (
+                json!({"is_error":true,"exit_code":0}),
+                Outcome::Fail,
+                Some(0),
+            ),
+            (
+                json!({"stdout":"error: sample test fixture"}),
+                Outcome::Unobserved,
+                None,
+            ),
+            (
+                json!({"stderr":"warning only","error":""}),
+                Outcome::Unobserved,
+                None,
+            ),
+            (
+                json!("error: this is text inside a file"),
+                Outcome::Unobserved,
+                None,
+            ),
+        ] {
+            let e = ClaudeAdapter
+                .normalize_hook_payload(
+                    "PostToolUse",
+                    &json!({
+                        "tool_name":"Read","tool_response":response
+                    }),
+                )
+                .unwrap();
+            assert_eq!((e.outcome, e.exit_code), (outcome, exit_code), "{response}");
+        }
+        let top = ClaudeAdapter
+            .normalize_hook_payload(
+                "PostToolUse",
+                &json!({
+                    "tool_name":"Read","exit_code":0,"is_error":true,"error":{"message":"denied"}
+                }),
+            )
+            .unwrap();
+        assert_eq!(top.outcome, Outcome::Fail);
+        assert_eq!(top.output_text.as_deref(), Some("denied"));
+    }
+
+    #[test]
+    fn permission_prompt_and_post_tool_hint_emit_json_on_stdout_only() {
+        let ask = ClaudeAdapter.emit_hook_output(
+            "PreToolUse",
+            Decision::Ask,
+            Some("Proceed?"),
+            Some("Run checks"),
+        );
+        assert_eq!(ask.exit_code, 0);
+        assert!(ask.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_str::<Value>(&ask.stdout).unwrap(),
+            json!({
+                "hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask",
+                "permissionDecisionReason":"Proceed?\nRun checks"}
+            })
+        );
+        let hint =
+            ClaudeAdapter.emit_hook_output("PostToolUse", Decision::Hint, Some("Try again"), None);
+        assert_eq!(
+            serde_json::from_str::<Value>(&hint.stdout).unwrap(),
+            json!({
+                "hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"Try again"}
+            })
+        );
+        assert!(hint.stderr.is_empty());
+    }
+}

@@ -1,1 +1,905 @@
 //! Claude Code and Codex hook protocol adapters.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use scar_core::matcher::{canonical_tool, RuntimeEvent};
+use scar_core::patch::{extract_edit_targets, is_patch_heredoc, parse_apply_patch};
+use scar_core::schema::{ClientCapabilities, ClientId, Decision, EventKind, Outcome};
+use scar_core::sha256_hex;
+use scar_core::shell::parse_shell;
+use serde_json::{json, Value};
+use tempfile::NamedTempFile;
+use thiserror::Error;
+
+pub mod claude;
+pub mod codex;
+pub use claude::ClaudeAdapter;
+pub use codex::CodexAdapter;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HookOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountScope {
+    Global,
+    Project(PathBuf),
+}
+
+impl MountScope {
+    fn base<'a>(&'a self, home: &'a Path) -> &'a Path {
+        match self {
+            Self::Global => home,
+            Self::Project(dir) => dir,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountMode {
+    Shadow,
+    Enforce,
+}
+
+impl MountMode {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Shadow => "shadow",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountReport {
+    pub config_path: PathBuf,
+    pub backup_path: Option<PathBuf>,
+    pub mode: MountMode,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Error)]
+pub enum AdapterError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("invalid hook configuration at {path:?}: {reason}")]
+    InvalidConfig { path: PathBuf, reason: String },
+    #[error("cannot quote scar executable path {0:?}")]
+    InvalidExecutable(PathBuf),
+    #[error("unsupported hook event {0:?}")]
+    UnsupportedEvent(String),
+    #[error("expected a JSON object for the hook payload")]
+    InvalidPayload,
+}
+
+fn client_name(id: ClientId) -> &'static str {
+    match id {
+        ClientId::Claude => "claude",
+        ClientId::Codex => "codex",
+    }
+}
+
+pub trait ClientAdapter {
+    fn id(&self) -> ClientId;
+    fn capabilities(&self) -> ClientCapabilities;
+    fn config_path(&self, scope: &MountScope, home_dir: &Path) -> PathBuf;
+
+    fn normalize_hook_payload(
+        &self,
+        event_name: &str,
+        payload: &Value,
+    ) -> Result<RuntimeEvent, AdapterError> {
+        normalize(self.id(), event_name, payload)
+    }
+
+    /// The caller can supply a gate-tagged message. Untagged denials use the client ID.
+    fn emit_hook_output(
+        &self,
+        event_name: &str,
+        decision: Decision,
+        message: Option<&str>,
+        recovery_suffix: Option<&str>,
+    ) -> HookOutput {
+        emit(self.id(), event_name, decision, message, recovery_suffix)
+    }
+
+    fn mount(
+        &self,
+        scar_bin: &Path,
+        scope: &MountScope,
+        mode: MountMode,
+        home_dir: &Path,
+    ) -> Result<MountReport, AdapterError> {
+        let config_path = update_path(self, scope, home_dir)?;
+        let executable = quoted_executable(scar_bin)?;
+        let (_, backup_path) = update_config(&config_path, self.id(), Some((&executable, mode)))?;
+        Ok(MountReport {
+            config_path,
+            backup_path,
+            mode,
+            warnings: self.check_prerequisites(home_dir),
+        })
+    }
+
+    fn uninstall(&self, scope: &MountScope, home_dir: &Path) -> Result<bool, AdapterError> {
+        let path = update_path(self, scope, home_dir)?;
+        Ok(update_config(&path, self.id(), None)?.0)
+    }
+
+    fn check_prerequisites(&self, _home_dir: &Path) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+const EVENTS: [&str; 5] = [
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "UserPromptSubmit",
+    "Stop",
+];
+
+fn update_path(
+    adapter: &(impl ClientAdapter + ?Sized),
+    scope: &MountScope,
+    home: &Path,
+) -> Result<PathBuf, AdapterError> {
+    let path = adapter.config_path(scope, home);
+    if let MountScope::Project(project) = scope {
+        let global = adapter.config_path(&MountScope::Global, home);
+        // Check the directories too, since neither config file needs to exist yet.
+        for (local, user) in [
+            (project.as_path(), home),
+            (path.parent().unwrap(), global.parent().unwrap()),
+            (&path, &global),
+        ] {
+            if local == user
+                || (local.try_exists()?
+                    && user.try_exists()?
+                    && fs::canonicalize(local)? == fs::canonicalize(user)?)
+            {
+                return Err(AdapterError::InvalidConfig {
+                    path: path.clone(),
+                    reason: "project and global configurations refer to the same location".into(),
+                });
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn quoted_executable(path: &Path) -> Result<String, AdapterError> {
+    let text = path
+        .to_str()
+        .filter(|s| !s.is_empty() && !s.contains(['\0', '\n', '\r']))
+        .ok_or_else(|| AdapterError::InvalidExecutable(path.into()))?;
+    if cfg!(windows) {
+        if text.contains('"') {
+            return Err(AdapterError::InvalidExecutable(path.into()));
+        }
+        return Ok(format!("\"{text}\""));
+    }
+    let mut quoted = String::from("\"");
+    for c in text.chars() {
+        if matches!(c, '"' | '\\' | '$' | '`') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    Ok(quoted)
+}
+
+fn hook_args(id: ClientId, event: &str, mode: MountMode) -> String {
+    format!(
+        " hook --client {} --event {event} --mode {} --scargate-managed",
+        client_name(id),
+        mode.argument()
+    )
+}
+
+fn replace_file(path: &Path, bytes: &[u8], backup: bool) -> io::Result<()> {
+    let mut tmp = NamedTempFile::new_in(path.parent().unwrap())?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    if backup {
+        match tmp.persist_noclobber(path) {
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {}
+            result => {
+                result.map_err(|e| e.error)?;
+            }
+        }
+    } else {
+        tmp.persist(path).map_err(|e| e.error)?;
+    }
+    Ok(())
+}
+
+fn update_config(
+    path: &Path,
+    id: ClientId,
+    install: Option<(&str, MountMode)>,
+) -> Result<(bool, Option<PathBuf>), AdapterError> {
+    let invalid = |reason: String| AdapterError::InvalidConfig {
+        path: path.to_owned(),
+        reason,
+    };
+    let original = match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut config: Value = match &original {
+        Some(bytes) => serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+            .map_err(|e| invalid(e.to_string()))?,
+        None if install.is_none() => return Ok((false, None)),
+        None => json!({}),
+    };
+    let root = config
+        .as_object_mut()
+        .ok_or_else(|| invalid("expected a JSON object".into()))?;
+    let hooks = root
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| invalid("hooks must be an object".into()))?;
+    let mut removed = false;
+    for event in EVENTS {
+        if id == ClientId::Codex && event == "PostToolUseFailure" {
+            continue;
+        }
+        if !hooks.contains_key(event) && install.is_none() {
+            continue;
+        }
+        let groups = hooks
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| invalid(format!("hooks.{event} must be an array")))?;
+        let args = [MountMode::Shadow, MountMode::Enforce].map(|mode| hook_args(id, event, mode));
+        // A user may have moved a managed action into a shared matcher group.
+        // Delete only the tagged action, and only prune groups it emptied.
+        groups.retain_mut(|group| {
+            let Some(actions) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let before = actions.len();
+            actions.retain(|action| {
+                let Some(command) = action.get("command").and_then(Value::as_str) else {
+                    return true;
+                };
+                !(action["type"] == "command"
+                    && args.iter().any(|suffix| {
+                        command
+                            .strip_suffix(suffix)
+                            .is_some_and(|exe| exe.starts_with('"') && exe.ends_with('"'))
+                    }))
+            });
+            let changed = before != actions.len();
+            removed |= changed;
+            !changed || !actions.is_empty()
+        });
+        if let Some((exe, mode)) = install {
+            let command = format!("{exe}{}", hook_args(id, event, mode));
+            groups.push(json!({"hooks":[{"type":"command", "command":command}]}));
+        } else if groups.is_empty() {
+            hooks.remove(event);
+        }
+    }
+    if install.is_none() && !removed {
+        return Ok((false, None));
+    }
+    if hooks.is_empty() {
+        root.remove("hooks");
+    }
+
+    let mut bytes = serde_json::to_vec_pretty(&config).expect("JSON value");
+    bytes.push(b'\n');
+    fs::create_dir_all(path.parent().unwrap())?;
+    let mut backup = path.as_os_str().to_owned();
+    backup.push(".scargate.orig.bak");
+    let backup = PathBuf::from(backup);
+    if let Some(orig) = &original {
+        if install.is_some() && !removed {
+            replace_file(&backup, orig, true)?;
+        }
+    }
+    if original.as_ref() != Some(&bytes) {
+        replace_file(path, &bytes, false)?;
+    }
+    Ok((true, backup.is_file().then_some(backup)))
+}
+
+fn emit(
+    client: ClientId,
+    name: &str,
+    decision: Decision,
+    message: Option<&str>,
+    recovery: Option<&str>,
+) -> HookOutput {
+    if decision == Decision::Allow {
+        return HookOutput::default();
+    }
+    let mut text = message.unwrap_or_default().to_owned();
+    if let Some(suffix) = recovery.filter(|s| !s.is_empty()) {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(suffix);
+    }
+    let output = match (name, decision) {
+        ("PreToolUse", Decision::Ask) if client == ClientId::Claude => json!({
+            "hookEventName": name, "permissionDecision":"ask", "permissionDecisionReason":text
+        }),
+        (_, Decision::Deny | Decision::Ask) => {
+            if !text.starts_with("[scargate:") {
+                text = format!("[scargate:{}] {text}", client_name(client));
+            }
+            return HookOutput {
+                exit_code: 2,
+                stderr: text,
+                stdout: String::new(),
+            };
+        }
+        ("PostToolUse", Decision::Hint) if client == ClientId::Codex => {
+            return HookOutput::default()
+        }
+        ("PreToolUse" | "UserPromptSubmit" | "PostToolUse", Decision::Hint) => json!({
+            "hookEventName":name, "additionalContext":text
+        }),
+        _ => return HookOutput::default(),
+    };
+    HookOutput {
+        stdout: json!({"hookSpecificOutput":output}).to_string(),
+        ..Default::default()
+    }
+}
+
+fn nonempty(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn workspace(cwd: &str) -> String {
+    let path = Path::new(cwd);
+    if path.is_absolute() && path.is_dir() {
+        for dir in path.ancestors().take(17) {
+            if dir.join(".git").exists() || dir.join(".scargate").is_dir() {
+                return dir.to_string_lossy().into_owned();
+            }
+        }
+    }
+    cwd.to_owned()
+}
+
+fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEvent, AdapterError> {
+    if !payload.is_object() {
+        return Err(AdapterError::InvalidPayload);
+    }
+    let kind = match name {
+        "PreToolUse" => EventKind::PreTool,
+        "PostToolUse" => EventKind::PostTool,
+        "PostToolUseFailure" if client == ClientId::Claude => EventKind::PostToolFailure,
+        "UserPromptSubmit" => EventKind::UserPromptSubmit,
+        "Stop" => EventKind::Stop,
+        _ => return Err(AdapterError::UnsupportedEvent(name.into())),
+    };
+    let cwd = match nonempty(&payload["cwd"]).or_else(|| nonempty(&payload["workspace_root"])) {
+        Some(dir) => dir.to_owned(),
+        None => std::env::current_dir()?.to_string_lossy().into_owned(),
+    };
+    let workspace_root = nonempty(&payload["workspace_root"])
+        .map(str::to_owned)
+        .unwrap_or_else(|| workspace(&cwd));
+    let session_id = nonempty(&payload["session_id"])
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("anon-{}", &sha256_hex(cwd.as_bytes())[..16]));
+    let tool_name = if matches!(kind, EventKind::UserPromptSubmit | EventKind::Stop) {
+        None
+    } else {
+        nonempty(&payload["tool_name"]).or_else(|| nonempty(&payload["name"]))
+    };
+    let input = payload
+        .get("tool_input")
+        .or_else(|| payload.get("input"))
+        .unwrap_or(&Value::Null);
+    let mut event = RuntimeEvent {
+        seq: 0,
+        session_id,
+        cwd,
+        workspace_root,
+        kind,
+        stop_hook_active: kind == EventKind::Stop && payload["stop_hook_active"] == true,
+        tool: tool_name.map(canonical_tool),
+        additional_tools: Vec::new(),
+        raw_command: None,
+        parsed_shell: None,
+        write_targets: Vec::new(),
+        parse_ok: true,
+        parse_error: None,
+        outcome: Outcome::Unobserved,
+        exit_code: None,
+        signature: String::new(),
+        exact_fingerprint: String::new(),
+        output_text: None,
+    };
+    match event.tool.as_deref() {
+        Some("exec" | "code_mode") if client == ClientId::Codex => {
+            codex::code_mode(input, &mut event)
+        }
+        Some("shell") => match command_text(input) {
+            Some(cmd) if !cmd.trim().is_empty() => add_command(&mut event, &cmd),
+            _ => event.parse_error = Some("missing or invalid shell command".into()),
+        },
+        Some("edit" | "write") => {
+            event.tool = Some("edit".into());
+            let targets = extract_edit_targets(tool_name.unwrap(), input);
+            event.parse_error = targets.parse_error;
+            event.write_targets = targets.paths;
+            if event.write_targets.is_empty() {
+                event
+                    .parse_error
+                    .get_or_insert_with(|| "missing edit path".into());
+            }
+        }
+        _ => {}
+    }
+    event.parse_ok = event.parse_error.is_none();
+    event.signature = event
+        .parsed_shell
+        .as_ref()
+        .map(|s| &s.primary_signature)
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| event.tool.as_deref().unwrap_or(name).to_owned());
+    if event.exact_fingerprint.is_empty() {
+        event.exact_fingerprint = match &event.raw_command {
+            Some(cmd) => sha256_hex(cmd.as_bytes()),
+            None => sha256_hex(
+                &serde_json::to_vec(&(tool_name.unwrap_or(name), input)).expect("JSON value"),
+            ),
+        };
+    }
+    if matches!(kind, EventKind::PostTool | EventKind::PostToolFailure) {
+        read_response(client, payload, &mut event);
+    }
+    Ok(event)
+}
+
+// argv is already tokenized. Quote each argument so a nested -c payload stays
+// one word and literal metacharacters do not become new commands.
+fn command_text(input: &Value) -> Option<String> {
+    let cmd = input
+        .get("cmd")
+        .or_else(|| input.get("command"))
+        .unwrap_or(input);
+    if let Some(s) = cmd.as_str() {
+        return Some(s.to_owned());
+    }
+    let mut command = String::new();
+    for part in cmd.as_array()? {
+        let arg = part.as_str()?;
+        if !command.is_empty() {
+            command.push(' ');
+        }
+        if !arg.is_empty()
+            && arg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_./:@+".contains(&b))
+        {
+            command.push_str(arg);
+        } else {
+            command.push('\'');
+            command.push_str(&arg.replace('\'', "'\\''"));
+            command.push('\'');
+        }
+    }
+    Some(command)
+}
+
+fn add_command(event: &mut RuntimeEvent, cmd: &str) {
+    let mut parsed = if is_patch_heredoc(cmd) {
+        let patch = parse_apply_patch(cmd);
+        let mut shell = parse_shell("apply_patch");
+        shell.parse_ok = patch.parse_ok;
+        shell.parse_error = patch.parse_error;
+        shell.segments[0].write_targets = patch.paths;
+        if event.additional_tools.is_empty() {
+            event.additional_tools.push("edit".into());
+        }
+        shell
+    } else {
+        parse_shell(cmd)
+    };
+    if event.parse_error.is_none() {
+        event.parse_error = parsed.parse_error.clone();
+    }
+    event.write_targets.extend(
+        parsed
+            .segments
+            .iter()
+            .flat_map(|s| s.write_targets.iter().cloned()),
+    );
+    if let Some(raw) = &mut event.raw_command {
+        raw.push('\n');
+        raw.push_str(cmd);
+    } else {
+        event.raw_command = Some(cmd.into());
+    }
+    if let Some(all) = &mut event.parsed_shell {
+        // A separate JS tool call must not consume the previous command's open quote or comment.
+        all.parse_ok &= parsed.parse_ok;
+        all.parse_error = all.parse_error.take().or(parsed.parse_error);
+        all.has_compound_or_semi = true;
+        all.has_inline_script |= parsed.has_inline_script;
+        all.has_loop |= parsed.has_loop;
+        if all.primary_signature.is_empty() {
+            all.primary_signature = parsed.primary_signature;
+        }
+        all.segments.append(&mut parsed.segments);
+    } else {
+        event.parsed_shell = Some(parsed);
+    }
+}
+
+fn read_response(client: ClientId, payload: &Value, event: &mut RuntimeEvent) {
+    let response = &payload["tool_response"];
+    let sources = [response, payload];
+    let mut failed = event.kind == EventKind::PostToolFailure;
+    let mut success = false;
+    for src in sources {
+        for key in ["exit_code", "exitCode", "returncode"] {
+            if key == "returncode" && client != ClientId::Claude {
+                continue;
+            }
+            if let Some(code) = src[key].as_i64().and_then(|n| i32::try_from(n).ok()) {
+                event.exit_code.get_or_insert(code);
+                failed |= code != 0;
+                success |= code == 0;
+            }
+        }
+        if let Some(error) = src["is_error"].as_bool() {
+            failed |= error;
+            success |= !error;
+        }
+    }
+    event.outcome = if failed {
+        Outcome::Fail
+    } else if success {
+        Outcome::Ok
+    } else {
+        Outcome::Unobserved
+    };
+    let stdout = response.as_str().or_else(|| {
+        sources
+            .iter()
+            .find_map(|s| s["stdout"].as_str().or_else(|| s["output"].as_str()))
+    });
+    event.output_text = stdout.map(str::to_owned);
+    if client == ClientId::Claude {
+        claude::response_details(sources, event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scar_core::engine::evaluate_policy;
+    use scar_core::schema::Policy;
+    use tempfile::tempdir;
+
+    const CLIENTS: [&dyn ClientAdapter; 2] = [&ClaudeAdapter, &CodexAdapter];
+
+    fn read_config(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mount_remount_and_uninstall_keep_user_hooks_in_both_scopes() {
+        for client in CLIENTS {
+            let tmp = tempdir().unwrap();
+            let home = tmp.path().join("user home");
+            let bin = home.join("program files").join("scar.exe");
+            let project = MountScope::Project(tmp.path().join("my project"));
+            let global = client.config_path(&MountScope::Global, &home);
+            let mut backups = Vec::new();
+            let mut global_bytes = Vec::new();
+            for (scope, mode) in [
+                (&MountScope::Global, MountMode::Shadow),
+                (&project, MountMode::Enforce),
+            ] {
+                let path = client.config_path(scope, &home);
+                let expected = match client.id() {
+                    ClientId::Claude => scope.base(&home).join(".claude").join("settings.json"),
+                    ClientId::Codex => scope.base(&home).join(".codex").join("hooks.json"),
+                };
+                assert_eq!(path, expected);
+                let initial = json!({"unrelated":{"name":mode.argument()}, "hooks":{
+                    "PreToolUse":[{"matcher":"Bash","hooks":[
+                        {"type":"command","command":"scar custom --mode shadow"},
+                        {"type":"command","command":"echo --scargate-managed","timeout":7}
+                    ]}],
+                    "Stop":[{"hooks":[{"type":"command","command":"user stop"}]}],
+                    "Other":[{"hooks":[{"type":"command","command":"other"}]}]
+                }});
+                let original = serde_json::to_vec(&initial).unwrap();
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, &original).unwrap();
+                let report = client.mount(&bin, scope, mode, &home).unwrap();
+                assert_eq!(report.mode, mode);
+                assert_eq!(report.config_path, path);
+                let backup = report.backup_path.unwrap();
+                assert_eq!(fs::read(&backup).unwrap(), original);
+                assert_eq!(backup.parent(), path.parent());
+                backups.push(backup.clone());
+
+                let once = fs::read(&path).unwrap();
+                let again = client.mount(&bin, scope, mode, &home).unwrap();
+                assert_eq!(again.backup_path.as_ref(), Some(&backup));
+                assert_eq!(fs::read(&path).unwrap(), once);
+                let config = read_config(&path);
+                let hooks = config["hooks"].as_object().unwrap();
+                for event in EVENTS {
+                    if event == "PostToolUseFailure" && client.id() == ClientId::Codex {
+                        assert!(!hooks.contains_key(event));
+                        continue;
+                    }
+                    let entries = hooks[event].as_array().unwrap();
+                    let kept = initial["hooks"][event].as_array().map_or(0, Vec::len);
+                    assert_eq!(entries.len(), kept + 1);
+                    assert_eq!(
+                        entries[kept]["hooks"][0]["command"],
+                        format!(
+                            "\"{}\" hook --client {} --event {event} --mode {} --scargate-managed",
+                            bin.display(),
+                            client_name(client.id()),
+                            mode.argument()
+                        )
+                    );
+                }
+                if *scope != MountScope::Global {
+                    assert_eq!(fs::read(&global).unwrap(), global_bytes);
+                }
+                let newer = home.join("new dir").join("scar.exe");
+                client.mount(&newer, scope, mode, &home).unwrap();
+                let changed = read_config(&path);
+                let pre = changed["hooks"]["PreToolUse"].as_array().unwrap();
+                assert_eq!(pre.len(), 2);
+                let cmd = pre[1]["hooks"][0]["command"].as_str().unwrap();
+                assert!(
+                    cmd.contains("new dir") && cmd.contains(&format!("--mode {}", mode.argument()))
+                );
+                assert_eq!(fs::read(backup).unwrap(), original);
+                if *scope == MountScope::Global {
+                    global_bytes = fs::read(&path).unwrap();
+                } else {
+                    assert!(client.uninstall(scope, &home).unwrap());
+                    assert_eq!(read_config(&path), initial);
+                    assert!(!client.uninstall(scope, &home).unwrap());
+                    assert_eq!(fs::read(&global).unwrap(), global_bytes);
+                }
+            }
+            assert_ne!(backups[0], backups[1]);
+            assert!(client.uninstall(&MountScope::Global, &home).unwrap());
+            assert_eq!(read_config(&global), read_config(&backups[0]));
+            assert!(!client.uninstall(&MountScope::Global, &home).unwrap());
+            assert!(!bin.exists());
+        }
+    }
+
+    #[test]
+    fn project_alias_cannot_update_or_remove_the_global_config() {
+        for client in CLIENTS {
+            let tmp = tempdir().unwrap();
+            let home = tmp.path();
+            let bin = home.join("scar");
+            let global = client
+                .mount(&bin, &MountScope::Global, MountMode::Shadow, home)
+                .unwrap();
+            let before = fs::read(&global.config_path).unwrap();
+            fs::create_dir(home.join("child")).unwrap();
+            let project = MountScope::Project(home.join("child").join(".."));
+            assert!(client
+                .mount(&bin, &project, MountMode::Enforce, home)
+                .is_err());
+            assert!(client.uninstall(&project, home).is_err());
+            assert_eq!(fs::read(&global.config_path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn fresh_config_and_user_actions_added_after_mount_survive_uninstall() {
+        for client in CLIENTS {
+            let tmp = tempdir().unwrap();
+            let home = tmp.path();
+            let bin = home.join("scar");
+            let scope = MountScope::Global;
+            assert!(!client.uninstall(&scope, home).unwrap());
+            let report = client.mount(&bin, &scope, MountMode::Shadow, home).unwrap();
+            assert_eq!(report.backup_path, None);
+            assert!(client
+                .mount(&bin, &scope, MountMode::Enforce, home)
+                .unwrap()
+                .backup_path
+                .is_none());
+            let file = report.config_path;
+            let mut config = read_config(&file);
+            let action = json!({"type":"command","command":"after mount"});
+            config["hooks"]["PreToolUse"][0]["hooks"]
+                .as_array_mut()
+                .unwrap()
+                .push(action.clone());
+            config["other"] = json!(true);
+            fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+            assert!(client.uninstall(&scope, home).unwrap());
+            assert_eq!(
+                read_config(&file),
+                json!({"other":true,"hooks":{"PreToolUse":[{"hooks":[action]}]}})
+            );
+        }
+    }
+
+    #[test]
+    fn uninstall_prunes_empty_groups_and_never_replaces_the_first_backup() {
+        for client in CLIENTS {
+            let tmp = tempdir().unwrap();
+            let home = tmp.path();
+            let bin = home.join("scar");
+            let path = client.config_path(&MountScope::Global, home);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"{}\n").unwrap();
+            let install = || {
+                client
+                    .mount(&bin, &MountScope::Global, MountMode::Enforce, home)
+                    .unwrap()
+            };
+            let first = install().backup_path.unwrap();
+            assert!(client.uninstall(&MountScope::Global, home).unwrap());
+            assert_eq!(read_config(&path), json!({}));
+            fs::write(&path, br#"{"new":true}"#).unwrap();
+            assert_eq!(install().backup_path, Some(first.clone()));
+            assert_eq!(fs::read(&first).unwrap(), b"{}\n");
+            assert!(client.uninstall(&MountScope::Global, home).unwrap());
+            assert_eq!(read_config(&path), json!({"new":true}));
+        }
+    }
+
+    #[test]
+    fn broken_config_never_gets_replaced_on_install_or_removal() {
+        for client in CLIENTS {
+            let tmp = tempdir().unwrap();
+            let home = tmp.path();
+            let scope = MountScope::Global;
+            let path = client.config_path(&scope, home);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            for bad in [
+                "{",
+                "[]",
+                r#"{"hooks": null}"#,
+                r#"{"hooks": []}"#,
+                r#"{"hooks": "corrupt"}"#,
+                r#"{"hooks":{"Stop":{}}}"#,
+            ] {
+                fs::write(&path, bad).unwrap();
+                assert!(matches!(
+                    client.mount(&home.join("scar"), &scope, MountMode::Enforce, home),
+                    Err(AdapterError::InvalidConfig { .. })
+                ));
+                assert!(matches!(
+                    client.uninstall(&scope, home),
+                    Err(AdapterError::InvalidConfig { .. })
+                ));
+                assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+                assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn anonymous_sessions_are_stable_per_cwd_and_explicit_ids_take_precedence() {
+        for client in CLIENTS {
+            let normalize = |cwd: &str, id: &str| {
+                client
+                    .normalize_hook_payload(
+                        "UserPromptSubmit",
+                        &json!({"cwd":cwd,"session_id":id,"prompt":"hello"}),
+                    )
+                    .unwrap()
+            };
+            let a = normalize("/repo/a", "");
+            assert!(a.session_id.starts_with("anon-"));
+            assert_eq!(a.session_id, normalize("/repo/a", "   ").session_id);
+            assert_ne!(a.session_id, normalize("/repo/b", "").session_id);
+            assert_eq!(normalize("/repo/b", "session-42").session_id, "session-42");
+            assert_eq!(a.kind, EventKind::UserPromptSubmit);
+            assert!(a.tool.is_none());
+            assert!(matches!(
+                client.normalize_hook_payload("Unknown", &json!({})),
+                Err(AdapterError::UnsupportedEvent(_))
+            ));
+            assert!(matches!(
+                client.normalize_hook_payload("Stop", &Value::Null),
+                Err(AdapterError::InvalidPayload)
+            ));
+        }
+    }
+
+    #[test]
+    fn workspace_identity_survives_subdirectory_changes() {
+        let root = tempdir().unwrap();
+        fs::create_dir(root.path().join(".git")).unwrap();
+        let sub = root.path().join("tests");
+        fs::create_dir(&sub).unwrap();
+        let make = |dir: &Path| {
+            ClaudeAdapter.normalize_hook_payload("PreToolUse",
+            &json!({"cwd":dir,"session_id":"id","tool_name":"Bash","tool_input":{"command":"pytest"}})).unwrap()
+        };
+        assert_eq!(make(root.path()).workspace_root, make(&sub).workspace_root);
+        assert_eq!(Path::new(&make(&sub).cwd), sub);
+    }
+
+    #[test]
+    fn stop_continuation_is_emitted_only_once() {
+        let policy: Policy = serde_json::from_value(json!({"gates":[{
+            "id":"continue","trigger":{"kind":"stop"},"condition":{"type":"match"},
+            "decision":"deny","message":"run tests","on_parse_error":"deny"
+        }]}))
+        .unwrap();
+        for client in CLIENTS {
+            for active in [false, true] {
+                let event = client
+                    .normalize_hook_payload("Stop", &json!({"stop_hook_active":active}))
+                    .unwrap();
+                assert_eq!(event.stop_hook_active, active);
+                let report = evaluate_policy(&policy, &client.capabilities(), &event, &[], None);
+                let output =
+                    client.emit_hook_output("Stop", report.decision, Some("run tests"), None);
+                if active {
+                    assert_eq!(output, HookOutput::default());
+                } else {
+                    assert_eq!(output.exit_code, 2);
+                    assert!(output.stdout.is_empty() && output.stderr.contains("run tests"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_allow_deny_and_hint_envelopes_are_exact() {
+        for client in CLIENTS {
+            let msg = Some("[scargate:avoid-push] do not push");
+            let recovery = Some("[recovery:test]\n1. Run tests");
+            assert_eq!(
+                client.emit_hook_output("PreToolUse", Decision::Allow, msg, recovery),
+                HookOutput::default()
+            );
+            assert_eq!(
+                client.emit_hook_output("PreToolUse", Decision::Deny, msg, recovery),
+                HookOutput {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: "[scargate:avoid-push] do not push\n[recovery:test]\n1. Run tests"
+                        .into()
+                }
+            );
+            for event in ["PreToolUse", "UserPromptSubmit"] {
+                let output =
+                    client.emit_hook_output(event, Decision::Hint, Some("use \"check\""), None);
+                assert_eq!(output.exit_code, 0);
+                assert!(output.stderr.is_empty());
+                assert_eq!(
+                    serde_json::from_str::<Value>(&output.stdout).unwrap(),
+                    json!({
+                        "hookSpecificOutput":{"hookEventName":event,"additionalContext":"use \"check\""}
+                    })
+                );
+            }
+        }
+    }
+}

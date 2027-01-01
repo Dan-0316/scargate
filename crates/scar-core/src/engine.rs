@@ -199,6 +199,16 @@ pub fn evaluate_policy(
     history: &[RuntimeEvent],
     resolver: Option<&PathResolver>,
 ) -> EvaluationReport {
+    // A continuation requested by a Stop hook must not request another one.
+    if event.kind == EventKind::Stop && event.stop_hook_active {
+        return EvaluationReport {
+            decision: Decision::Allow,
+            winning_gate: None,
+            gate_content_sha256: None,
+            evaluations: Vec::new(),
+            has_loop: false,
+        };
+    }
     let scoped = OnceCell::new();
     let mut evaluations = Vec::new();
     let mut winner = None;

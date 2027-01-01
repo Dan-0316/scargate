@@ -20,8 +20,13 @@ pub struct RuntimeEvent {
     pub workspace_root: String,
     pub cwd: String,
     pub kind: EventKind,
+    #[serde(default)]
+    pub stop_hook_active: bool,
     #[serde(default, deserialize_with = "deserialize_tool")]
     pub tool: Option<String>,
+    /// A single code-mode invocation can contain both commands and edits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_tools: Vec<String>,
     pub raw_command: Option<String>,
     pub parsed_shell: Option<ParsedShell>,
     pub write_targets: Vec<String>,
@@ -215,11 +220,18 @@ impl<'a> EventMatcher<'a> {
     }
 
     fn content(&self, event: &RuntimeEvent, resolver: Option<&PathResolver>) -> TriState {
+        if self.whole_event
+            && !event.additional_tools.is_empty()
+            && (self.tool.is_some() || self.spec.command_regex.is_some())
+        {
+            return NotMatched;
+        }
         if let Some(tool) = &self.tool {
             if !event
                 .tool
-                .as_deref()
-                .is_some_and(|name| name == tool || canonical_tool(name) == *tool)
+                .iter()
+                .chain(&event.additional_tools)
+                .any(|name| name == tool || canonical_tool(name) == *tool)
             {
                 return NotMatched;
             }
@@ -346,7 +358,9 @@ pub(crate) mod fixtures {
             workspace_root: "/repo".into(),
             cwd: "/repo".into(),
             kind,
+            stop_hook_active: false,
             tool: (!tool.is_empty()).then(|| canonical_tool(tool)),
+            additional_tools: vec![],
             raw_command: None,
             parsed_shell: None,
             write_targets: Vec::new(),

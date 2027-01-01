@@ -16,6 +16,10 @@ pub mod shell;
 // Gate and Playbook contain ordered fields and vectors, never unordered maps.
 fn snapshot_sha256(snapshot: &impl serde::Serialize) -> String {
     let bytes = serde_json::to_vec(snapshot).expect("policy snapshots are JSON data");
+    sha256_hex(&bytes)
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
         write!(hex, "{byte:02x}").unwrap();
