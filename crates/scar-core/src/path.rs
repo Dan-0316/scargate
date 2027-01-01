@@ -305,7 +305,8 @@ mod tests {
         let outside = paths.resolve("../repo-other/.env").unwrap();
         assert_eq!(outside.relative(), None);
         assert!(!PathMatcher::new(&[".env"], &[]).unwrap().is_match(&outside));
-        assert!(PathMatcher::new(&[outside.absolute()], &[]).unwrap().is_match(&outside));
+        let absolute = globset::escape(outside.absolute());
+        assert!(PathMatcher::new(&[absolute], &[]).unwrap().is_match(&outside));
     }
 
     #[test]
@@ -331,9 +332,9 @@ mod tests {
             let sample = paths.resolve(format!("{dir}.env.example")).unwrap();
             assert!(!secrets.is_match(&sample));
             let relative = sample.relative().unwrap();
-            let absolute = sample.absolute();
-            assert!(!PathMatcher::new(&[absolute], &[relative]).unwrap().is_match(&sample));
-            assert!(!PathMatcher::new(&[relative], &[absolute]).unwrap().is_match(&sample));
+            let absolute = globset::escape(sample.absolute());
+            assert!(!PathMatcher::new(&[absolute.as_str()], &[relative]).unwrap().is_match(&sample));
+            assert!(!PathMatcher::new(&[relative], &[absolute.as_str()]).unwrap().is_match(&sample));
         }
     }
 
