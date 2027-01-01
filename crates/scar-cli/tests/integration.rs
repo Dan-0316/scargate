@@ -1,0 +1,707 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use tempfile::{tempdir, TempDir};
+
+const SCAR: &str = env!("CARGO_BIN_EXE_scar");
+
+struct Sandbox {
+    _temp: TempDir,
+    state: PathBuf,
+    project: PathBuf,
+    home: PathBuf,
+}
+
+fn rule(id: &str) -> Value {
+    json!({"id":id,"decision":"deny","on_parse_error":"deny","message":"Private file",
+        "trigger":{"kind":"pre_tool","tool":"edit","path_globs":["**/.env*"]},
+        "condition":{"type":"match"},
+        "must_allow":[{"event":{"kind":"pre_tool","tool":"edit","path_globs":["**/.env.example"]},
+            "reason":"Template only"}]})
+}
+
+fn book(id: &str) -> Value {
+    json!({"id":id,"trigger":{"kind":"pre_tool","tool":"edit"},"steps":["Edit the example instead"]})
+}
+
+fn write(root: &Path, path: &str, value: Value) {
+    let file = root.join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+}
+
+fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap()
+}
+
+fn success(out: Output) -> Output {
+    assert!(out.status.success(), "{out:?}");
+    out
+}
+
+fn data(out: Output) -> Value {
+    serde_json::from_slice(&success(out).stdout).unwrap()
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let tmp = tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let home = tmp.path().join("user home");
+        let project = tmp.path().join("project");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(project.join(".git")).unwrap();
+        Self {
+            _temp: tmp,
+            state,
+            project,
+            home,
+        }
+    }
+
+    fn scar(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SCAR);
+        cmd.current_dir(&self.project)
+            .env("USERPROFILE", &self.home)
+            .env("HOME", &self.home)
+            .env("SCARGATE_HOME", &self.state)
+            .env("SCARGATE_DISABLE", "1")
+            .args(args);
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.scar(args).output().unwrap()
+    }
+
+    fn hook(&self, client: &str, event: &str, mode: &str, payload: Value) -> Output {
+        let mut child = self
+            .scar(&[
+                "hook",
+                "--client",
+                client,
+                "--event",
+                event,
+                "--mode",
+                mode,
+                "--scargate-managed",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn edit(&self, target: &str, mode: &str) -> Output {
+        self.hook(
+            "claude",
+            "PreToolUse",
+            mode,
+            json!({"cwd":self.project,"session_id":"session",
+            "tool_name":"Edit","tool_input":{"file_path":target}}),
+        )
+    }
+
+    fn status(&self) -> Value {
+        data(self.run(&["status", "--project", ".", "--json"]))
+    }
+
+    fn db(&self) -> Connection {
+        Connection::open(self.state.join("state.db")).unwrap()
+    }
+}
+
+#[test]
+fn lifecycle_preserves_snapshots_exceptions_shadow_and_pause() {
+    let s = Sandbox::new();
+    write(&s.project, ".scargate/gates/secrets.json", rule("private"));
+    write(
+        &s.project,
+        ".scargate/playbooks/repair.json",
+        book("repair"),
+    );
+    success(s.run(&["validate", "--project", "."]));
+    assert_eq!(s.status()["project_trust"], "untrusted");
+    success(s.edit(".env", "enforce"));
+    let trusted = success(s.run(&["trust", "."]));
+    assert!(text(&trusted.stdout).contains("bundle_sha256="));
+    assert_eq!(s.status()["project_trust"], "trusted");
+    let deny = s.edit(".env", "enforce");
+    assert_eq!(deny.status.code(), Some(2), "{deny:?}");
+    assert!(deny.stdout.is_empty());
+    assert!(text(&deny.stderr).contains("[scargate:private] Private file\n[recovery:repair]"));
+    let allow = success(s.edit(".env.example", "enforce"));
+    assert!(allow.stderr.is_empty() && allow.stdout.is_empty());
+    let shadow = success(s.edit(".env", "shadow"));
+    assert!(shadow.stderr.is_empty() && shadow.stdout.is_empty());
+    let status = s.status();
+    assert_eq!(status["project_gates"], 1);
+    assert_eq!(status["recent_intervention_count"], 3);
+    let items = &status["recent_interventions"];
+    assert_eq!(items[0]["shadow"], true);
+    assert_eq!(items[0]["decision"], "deny");
+    assert_eq!(status["playbooks"][0]["stats"]["total"], 1);
+    assert_eq!(items[1]["outcome_kind"], "allowed_by_exception");
+    let simulated = data(s.run(&["explain", "3", "--json"]));
+    assert_eq!(simulated["event"]["outcome"], "unobserved");
+    let explanation = data(s.run(&["explain", "1", "--json"]));
+    assert_eq!(explanation["gate_snapshot"]["id"], "private");
+    assert_eq!(explanation["playbook_snapshot"]["id"], "repair");
+    assert_eq!(explanation["event"]["outcome"], "blocked");
+    assert!(explanation["elapsed_us"].as_u64().unwrap() > 0);
+    let feedback = data(s.run(&[
+        "feedback",
+        "1",
+        "false-positive",
+        "--note",
+        "TOKEN=example-secret",
+    ]));
+    assert_eq!(feedback["false_positives"], 1);
+    assert_eq!(feedback["fp_rate"], 1.0);
+    assert_eq!(s.status()["gates"][0]["fp_rate"], 1.0);
+    success(s.run(&["pause"]));
+    assert_eq!(s.status()["paused"], true);
+    success(s.edit(".env", "enforce"));
+    success(s.run(&["resume"]));
+    assert_eq!(s.edit(".env", "enforce").status.code(), Some(2));
+    let mut updated = rule("private");
+    updated["message"] = json!("Different rule");
+    write(&s.project, ".scargate/gates/secrets.json", updated);
+    assert_eq!(s.status()["project_trust"], "untrusted_modified");
+    success(s.run(&["trust", "."]));
+    assert_eq!(s.status()["gates"][0]["accounting"]["interventions"], 0);
+    assert_eq!(data(s.run(&["explain", "1", "--json"])), explanation);
+}
+
+#[test]
+fn existing_ledger_migrates_without_relabeling_enforced_interventions() {
+    let s = Sandbox::new();
+    write(&s.state, "gates/private.json", rule("private"));
+    assert_eq!(s.edit(".env", "enforce").status.code(), Some(2));
+    let original = data(s.run(&["explain", "1", "--json"]));
+    assert_eq!(original["shadow"], false);
+    s.db()
+        .execute_batch(
+            "ALTER TABLE interventions DROP COLUMN shadow;
+         UPDATE schema_version SET version=1;",
+        )
+        .unwrap();
+
+    success(s.edit(".env", "shadow"));
+    assert_eq!(data(s.run(&["explain", "1", "--json"])), original);
+    assert_eq!(data(s.run(&["explain", "2", "--json"]))["shadow"], true);
+    assert_eq!(
+        s.db()
+            .query_row("SELECT version FROM schema_version", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn latest_check_uses_only_observed_results_from_the_same_session() {
+    let s = Sandbox::new();
+    let mut gate = rule("check-first");
+    gate["condition"] = json!({"type":"require_latest",
+        "event":{"kind":"post_tool","tool":"shell","command_regex":"^cargo test$","outcome":"ok"}});
+    write(&s.state, "gates/check.json", gate);
+    let check = |session: &str, code: i32| {
+        success(s.hook(
+            "claude",
+            "PostToolUse",
+            "enforce",
+            json!({
+                "cwd":s.project,"session_id":session,"tool_name":"Bash",
+                "tool_input":{"command":"cargo test"},"tool_response":{"exit_code":code}
+            }),
+        ));
+    };
+    check("other", 0);
+    assert_eq!(s.edit(".env", "enforce").status.code(), Some(2));
+    check("session", 0);
+    success(s.edit(".env", "enforce"));
+    check("session", 1);
+    assert_eq!(s.edit(".env", "enforce").status.code(), Some(2));
+}
+
+#[test]
+fn invalid_policy_and_client_incompatibilities_are_visible() {
+    let s = Sandbox::new();
+    let mut invalid = rule("bad");
+    invalid["typo"] = json!(true);
+    write(&s.project, ".scargate/gates/bad.json", invalid);
+    for args in [&["trust", "."][..], &["validate", "--project", "."]] {
+        let out = s.run(args);
+        assert!(!out.status.success());
+        assert!(text(&out.stderr).contains("typo"), "{out:?}");
+    }
+    let mut ask = rule("permission");
+    ask["decision"] = json!("ask");
+    write(&s.project, ".scargate/gates/bad.json", ask);
+    write(
+        &s.project,
+        ".scargate/gates/check.json",
+        json!({
+            "id":"check","trigger":{"kind":"pre_tool","tool":"edit"},
+            "condition":{"type":"require_latest","event":{"kind":"post_tool","outcome":"ok"}},
+            "decision":"deny","message":"test","on_parse_error":"deny"
+        }),
+    );
+    let out = s.run(&["validate", "--project", ".", "--client", "codex"]);
+    assert!(!out.status.success());
+    for capability in ["pre_ask", "post_exit_code"] {
+        assert!(text(&out.stderr).contains(capability), "{out:?}");
+    }
+    success(s.run(&["validate", "--project", ".", "--client", "claude"]));
+    assert_eq!(s.status()["project_trust"], "untrusted");
+    let override_dir = s.home.join("other");
+    success(
+        s.scar(&["pause", "--state-dir"])
+            .arg(&override_dir)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(s.status()["paused"], false);
+    assert!(override_dir.join("state.db").is_file());
+}
+
+#[test]
+#[cfg(any(windows, unix))]
+fn linked_policy_directory_is_untrustable_but_edit_targets_resolve_through_it() {
+    let s = Sandbox::new();
+    let outside = s.home.join("outside-policy");
+    let link = s.project.join(".scargate").join("gates");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    fs::write(outside.join(".env"), "").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // A directory junction exercises the reparse-point check without Developer Mode.
+        success(
+            Command::new("cmd.exe")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .creation_flags(0x08000000)
+                .output()
+                .unwrap(),
+        );
+    }
+    let trust = s.run(&["trust", "."]);
+    assert!(!trust.status.success());
+    assert!(text(&trust.stderr).contains("symbolic links"), "{trust:?}");
+    let mut gate = rule("outside");
+    gate["trigger"]["path_globs"] = json!(["**/outside-policy/**/.env"]);
+    write(&s.state, "gates/private.json", gate);
+    for target in [".scargate/gates/.env", ".scargate/gates/missing/deep/.env"] {
+        let out = s.edit(target, "enforce");
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(text(&out.stderr).trim(), "[scargate:outside] Private file");
+    }
+}
+
+#[test]
+fn hook_parse_policy_and_stop_guard_reach_the_real_binary() {
+    let s = Sandbox::new();
+    write(
+        &s.state,
+        "gates/global.json",
+        json!([rule("secret"),{
+            "id":"finish","trigger":{"kind":"stop"},"decision":"deny","condition":{"type":"match"},
+            "on_parse_error":"deny","message":"Continue"
+        }]),
+    );
+    let out = s.hook(
+        "codex",
+        "PreToolUse",
+        "enforce",
+        json!({"cwd":s.project,"tool_name":"exec",
+        "tool_input":"tools.apply_patch(dynamic)"}),
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(text(&out.stderr).contains("parse error"));
+    assert_eq!(
+        data(s.run(&["explain", "1", "--json"]))["outcome_kind"],
+        "parse_error"
+    );
+    for active in [false, true] {
+        let out = s.hook(
+            "claude",
+            "Stop",
+            "enforce",
+            json!({"cwd":s.project,"stop_hook_active":active}),
+        );
+        assert_eq!(out.status.code(), Some(if active { 0 } else { 2 }));
+    }
+    fs::write(s.state.join("gates/global.json"), "{").unwrap();
+    let failed = s.edit(".env", "enforce");
+    assert_eq!(failed.status.code(), Some(2));
+    assert!(text(&failed.stderr).contains("scargate:internal"));
+    assert!(!success(s.edit(".env", "shadow")).stderr.is_empty());
+}
+
+#[test]
+fn sixteen_processes_write_one_cold_session_without_loss() {
+    let s = Sandbox::new();
+    let mut children = Vec::new();
+    for _ in 0..16 {
+        children.push(
+            s.scar(&[
+                "hook",
+                "--mode",
+                "enforce",
+                "--client",
+                "codex",
+                "--event",
+                "PreToolUse",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        );
+    }
+    // All 16 child processes are alive before the first payload is released.
+    for (i, child) in children.iter_mut().enumerate() {
+        let payload = json!({"cwd":s.project,"session_id":"parallel","tool_name":"exec_command",
+            "tool_input":{"cmd":format!("echo {i}")}});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+    }
+    let results: Vec<_> = children
+        .into_iter()
+        .map(|c| c.wait_with_output().unwrap())
+        .collect();
+    for out in results {
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    }
+    let db = s.db();
+    let mut query = db
+        .prepare("SELECT seq, session_id, outcome, event_json FROM events ORDER BY id")
+        .unwrap();
+    let mut rows = query.query([]).unwrap();
+    let mut commands = std::collections::HashSet::new();
+    for seq in 1..=16 {
+        let row = rows.next().unwrap().expect("missing event");
+        assert_eq!(row.get::<_, i64>(0).unwrap(), seq);
+        assert_eq!(row.get::<_, String>(1).unwrap(), "parallel");
+        assert_eq!(row.get::<_, String>(2).unwrap(), "unobserved");
+        let event: Value = serde_json::from_str(&row.get::<_, String>(3).unwrap()).unwrap();
+        assert_eq!(event["seq"], seq);
+        assert_eq!(event["session_id"], "parallel");
+        commands.insert(event["raw_command"].as_str().unwrap().to_owned());
+    }
+    assert!(rows.next().unwrap().is_none());
+    assert_eq!(commands, (0..16).map(|i| format!("echo {i}")).collect());
+    assert_eq!(
+        db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+}
+
+#[test]
+fn doctor_checks_mounted_binary_isolation_and_wall_clock() {
+    let s = Sandbox::new();
+    success(s.run(&["init", "--client", "claude", "--project", "."]));
+    success(s.run(&[
+        "init",
+        "--client",
+        "codex",
+        "--mode",
+        "enforce",
+        "--project",
+        ".",
+    ]));
+    let config = s.project.join(".claude/settings.json");
+    assert!(fs::read_to_string(&config)
+        .unwrap()
+        .contains("--mode shadow"));
+    let report = data(s.run(&["doctor", "--project", ".", "--json"]));
+    assert_eq!(report["ok"], true);
+    let clients = report["clients"].as_array().unwrap();
+    assert_eq!(clients.len(), 2);
+    for c in clients {
+        assert_eq!(c["latency"]["samples"], 10);
+        assert!(c["latency"]["p50_ms"].as_f64().unwrap() > 0.0);
+        assert!(
+            c["latency"]["p95_ms"].as_f64().unwrap() >= c["latency"]["p50_ms"].as_f64().unwrap()
+        );
+        for check in ["deny_ok", "allow_ok", "recovery_ok"] {
+            assert_eq!(c[check], true);
+        }
+    }
+    assert_eq!(clients[0]["shadow_verified"], true);
+    assert_eq!(clients[1]["enforce_mounted"], true);
+    assert_eq!(clients[0]["shadow_latency"]["samples"], 10);
+    assert!(clients[0]["shadow_latency"]["p50_ms"].as_f64().unwrap() > 0.0);
+    assert!(!s.state.join("state.db").exists());
+    let stale = fs::read_to_string(&config)
+        .unwrap()
+        .replace("scar.exe", "old-scar.exe")
+        .replace("scar\\\" hook", "old-scar\\\" hook");
+    fs::write(&config, stale).unwrap();
+    let result = s.run(&["doctor", "--client", "claude", "--project", ".", "--json"]);
+    assert!(!result.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["clients"][0]["stale"],
+        true
+    );
+    success(s.run(&["uninstall", "--client", "claude", "--project", "."]));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(config).unwrap()).unwrap(),
+        json!({})
+    );
+}
+
+// The child must also be reaped when an assertion fails.
+struct Console {
+    child: Child,
+    host: String,
+    cookie: String,
+    csrf: String,
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Console {
+    fn start(s: &Sandbox) -> Self {
+        let mut child = s
+            .scar(&["ui", "--port", "0", "--project", "."])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let mut ui = Console {
+            child,
+            host: String::new(),
+            cookie: String::new(),
+            csrf: String::new(),
+        };
+        let url = line.trim().strip_prefix("http://").unwrap();
+        let (host, query) = url.split_once('/').unwrap();
+        assert!(host.starts_with("127.0.0.1:") && query.starts_with("?token="));
+        ui.host = host.to_owned();
+        ui.request("/api/state", None, 401);
+        ui.request("/?token=wrong", None, 403);
+        let auth = format!("/{query}");
+        let (headers, _) = ui.request(&auth, None, 303);
+        let cookie = headers
+            .lines()
+            .find_map(|s| s.strip_prefix("Set-Cookie: "))
+            .unwrap();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        ui.cookie = cookie.split(';').next().unwrap().into();
+        ui.request(&auth, None, 403);
+        let (headers, html) = ui.request("/", None, 200);
+        assert!(headers.contains("Content-Security-Policy: default-src 'none'"));
+        assert!(!headers.contains("unsafe-inline"));
+        assert!(html.contains("Scargate") && !html.contains("__NONCE__") && html.len() < 12_000);
+        assert_eq!(ui.state()["paused"], false);
+        ui.request("/api/pause", Some(json!({"paused":true})), 403);
+        let data = ui.state();
+        assert_eq!(data["paused"], false);
+        ui.csrf = data["csrf_token"].as_str().unwrap().into();
+        assert!(!ui.csrf.is_empty());
+        ui
+    }
+
+    fn request(&self, path: &str, body: Option<Value>, expected: u16) -> (String, String) {
+        let mut stream = TcpStream::connect(&self.host).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let body = body.map(|v| v.to_string()).unwrap_or_default();
+        let mut heads = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            self.host
+        );
+        if !self.cookie.is_empty() {
+            heads.push_str(&format!("Cookie: {}\r\n", self.cookie));
+        }
+        if !self.csrf.is_empty() {
+            heads.push_str(&format!("X-CSRF-Token: {}\r\n", self.csrf));
+        }
+        write!(
+            stream,
+            "{heads}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let (headers, data) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {expected} ")),
+            "{method} {path}: {raw}"
+        );
+        assert!(headers.contains("Cache-Control: no-store"));
+        (headers.into(), data.into())
+    }
+
+    fn state(&self) -> Value {
+        serde_json::from_str(&self.request("/api/state", None, 200).1).unwrap()
+    }
+
+    fn post(&self, path: &str, body: Value) -> Value {
+        serde_json::from_str(&self.request(path, Some(body), 200).1).unwrap()
+    }
+}
+
+#[test]
+fn ui_one_time_auth_fresh_reads_full_crud_and_controlled_project_trust() {
+    let s = Sandbox::new();
+    let ui = Console::start(&s);
+    for scope in ["global", "project"] {
+        let gate = rule("private");
+        let play = book("guide");
+        let result = ui.post(
+            "/api/gate",
+            json!({"action":"create","scope":scope,"gate":gate}),
+        );
+        assert_eq!(result["retrusted"], scope == "project");
+        ui.post("/api/playbook", json!({"scope":scope,"playbook":play}));
+        let state = ui.state();
+        assert_eq!(state["gates"][0]["scope"], scope);
+        assert_eq!(state["playbooks"][0]["stats"]["verified"], 0);
+        if scope == "project" {
+            assert_eq!(state["project_trust"], "trusted");
+        }
+        let out = s.edit(".env", "enforce");
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(text(&out.stderr).contains("[recovery:guide]"));
+        let id = ui.state()["recent_interventions"][0]["id"]
+            .as_i64()
+            .unwrap();
+        ui.post(
+            "/api/feedback",
+            json!({"intervention_id":id,"label":"false_positive","note":"needs review"}),
+        );
+        assert_eq!(ui.state()["gates"][0]["fp_rate"], 1.0);
+        let mut changed = gate;
+        changed["message"] = json!("Updated via UI");
+        ui.post("/api/gate",json!({"action":"update","scope":scope,"gate":changed,"expected_sha256":state["gates"][0]["sha256"]}));
+        ui.request(
+            "/api/gate",
+            Some(json!({"action":"update","scope":scope,"gate":changed,"expected_sha256":"stale"})),
+            400,
+        );
+        let mut updated = play;
+        updated["steps"] = json!(["Use the template"]);
+        ui.post(
+            "/api/playbook",
+            json!({"action":"update","scope":scope,"playbook":updated}),
+        );
+        let out = s.edit(".env", "enforce");
+        assert!(
+            text(&out.stderr).contains("Updated via UI")
+                && text(&out.stderr).contains("Use the template")
+        );
+        ui.post(
+            "/api/playbook",
+            json!({"action":"delete","id":"guide","scope":scope}),
+        );
+        assert!(ui.state()["playbooks"].as_array().unwrap().is_empty());
+        ui.post(
+            "/api/gate",
+            json!({"action":"delete","id":"private","scope":scope}),
+        );
+        assert!(ui.state()["gates"].as_array().unwrap().is_empty());
+        success(s.edit(".env", "enforce"));
+    }
+    ui.post("/api/pause", json!({"paused":true}));
+    assert_eq!(s.status()["paused"], true);
+    success(s.run(&["resume"]));
+    assert_eq!(ui.state()["paused"], false);
+    write(&s.state, "gates/disk.json", rule("external"));
+    assert_eq!(ui.state()["gates"][0]["id"], "external");
+    ui.request(
+        "/api/gate",
+        Some(json!({"scope":"global","gate":rule("../escape")})),
+        400,
+    );
+    assert!(!s.state.join("escape.json").exists());
+    write(
+        &s.project,
+        ".scargate/gates/surprise.json",
+        rule("unreviewed"),
+    );
+    assert_eq!(ui.state()["project_trust"], "untrusted_modified");
+    ui.request(
+        "/api/playbook",
+        Some(json!({"scope":"project","playbook":book("cannot-adopt")})),
+        400,
+    );
+    assert_eq!(ui.state()["project_trust"], "untrusted_modified");
+    assert!(!s
+        .project
+        .join(".scargate/playbooks/cannot-adopt.json")
+        .exists());
+}
+
+#[test]
+fn ui_edits_an_existing_toml_collection_without_losing_neighbors() {
+    let s = Sandbox::new();
+    let ui = Console::start(&s);
+    fs::create_dir_all(s.state.join("gates")).unwrap();
+    let toml = r#"[[gates]]
+id="a"
+message="first"
+decision="deny"
+trigger={kind="stop"}
+condition={type="match"}
+[[gates]]
+id="b"
+message="second"
+decision="hint"
+trigger={kind="stop"}
+condition={type="match"}
+"#;
+    fs::write(s.state.join("gates/collection.toml"), toml).unwrap();
+    let mut gate = ui.state()["gates"][0]["gate"].clone();
+    gate["message"] = json!("refined");
+    ui.post(
+        "/api/gate",
+        json!({"action":"update","scope":"global","gate":gate}),
+    );
+    let state = ui.state();
+    assert_eq!(state["gates"][0]["gate"]["message"], "refined");
+    assert_eq!(state["gates"][1]["gate"]["message"], "second");
+    ui.post(
+        "/api/gate",
+        json!({"action":"delete","scope":"global","id":"a"}),
+    );
+    assert_eq!(ui.state()["gates"][0]["id"], "b");
+}

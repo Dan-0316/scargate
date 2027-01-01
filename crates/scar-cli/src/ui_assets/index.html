@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scargate · Local console</title>
+<style nonce="__NONCE__">
+*{box-sizing:border-box}body{margin:0;background:#f3f6fa;color:#162942;font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+header{background:white;border-bottom:1px solid #d7e0eb}.wrap{width:min(1160px,94%);margin:auto}
+.bar,nav,.row,.tools{display:flex;align-items:center;gap:12px}.bar{height:72px}.brand{display:flex;align-items:center;gap:10px;font-size:21px;font-weight:700;letter-spacing:-.7px}
+svg{width:33px;height:36px;fill:#2456bd}.push{margin-left:auto}button,select,input{font:inherit;color:inherit;border:1px solid #c5d0df;background:white;border-radius:7px;padding:8px 14px}
+button{cursor:pointer;font-weight:600}button:hover{border-color:#2456bd;color:#2456bd}button:disabled{opacity:.5;cursor:default}:focus-visible{outline:3px solid #75b5ff;outline-offset:2px}
+nav{gap:18px;margin-left:6%}nav button{padding:23px 5px;border:0;border-bottom:3px solid transparent;border-radius:0;color:#546781}nav [aria-pressed=true]{border-color:#2456bd;color:#2456bd}
+#status{color:#076d63;font-weight:600}#status:before{content:"";display:inline-block;width:9px;height:9px;margin-right:7px;border-radius:50%;background:currentColor}
+#status.off,.bad,#remove{color:#a02946}.tools{margin:34px 0 20px}h1{font-size:31px;letter-spacing:-1px;line-height:1.2;margin:0 0 6px}small,p{color:#546781;font-size:14px;margin:0;overflow-wrap:anywhere}
+.tools div{min-width:0}.tools button{flex:none}.primary{background:#2456bd;color:white;border-color:#2456bd}.primary:hover{background:#184397;color:white}
+main{display:grid;grid-template-columns:1fr 1.1fr;gap:20px;padding-bottom:30px;align-items:start}
+section{min-width:0;background:white;border:1px solid #d7e0eb;border-radius:11px;overflow:hidden}
+.row{padding:16px 19px;flex-wrap:wrap}h2{font-size:17px;margin:0;overflow-wrap:anywhere}.head{background:#e8eef7;color:#415673;font-size:14px;font-weight:600;padding:12px 18px}
+#list button{display:flex;align-items:center;gap:12px;width:100%;padding:18px;text-align:left;border:0;border-top:1px solid #e0e6ed;border-radius:0;overflow-wrap:anywhere}
+#list [aria-pressed=true]{background:#edf4ff;box-shadow:inset 4px 0 #2456bd;color:#204aa0}
+#list button:hover{background:#f2f7ff}#list small{font-weight:400;display:block;margin-top:3px}
+.tag{padding:3px 9px;border-radius:5px;background:#e2f5ee;color:#076d63;font-size:13px}.tag.deny{background:#ffe7ec;color:#962747}.tag.ask{background:#fff0ca;color:#815600}
+textarea,pre{font:14px/1.65 Consolas,"Liberation Mono",monospace;tab-size:2;display:block;background:#152944;color:#e5efff;padding:20px;margin:0;border:0;width:100%;min-height:360px;max-height:62vh;overflow:auto;resize:vertical;white-space:pre-wrap;overflow-wrap:anywhere}
+textarea{height:49vh}textarea:focus-visible{outline-offset:-3px}#notice{margin-bottom:14px;color:#076d63}#notice.bad{color:#a02946}input{min-width:0;flex:1 1 100%}
+[hidden],#notice:empty{display:none!important}
+@media(max-width:800px){main{grid-template-columns:1fr}.bar,.tools{height:auto;flex-wrap:wrap}.bar{padding-top:12px;gap:8px}nav{margin:0;width:100%;order:4}nav button{padding:12px 2px}.tools{margin-top:22px}.tools div{width:100%}button,select{font-size:14px;padding:7px 10px}#list{max-height:33vh;overflow:auto}.brand{font-size:18px}}
+</style>
+<header><div class="wrap bar">
+<div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><path d="M2 4h22v6H8v12H2zM34 32H12v-6h16V14h6zM12 14h12v8H12z"/></svg>Scargate</div>
+<nav><button>Gates</button><button>Playbooks</button><button>Activity</button></nav>
+<span class="push" id="status"></span><button id="pause">Pause</button>
+</div></header>
+<div class="wrap">
+<div class="tools"><div><h1 id="title">Gates</h1><p id="project"></p></div>
+<button class="push" id="refresh">Refresh</button><button class="primary" id="create">+ New gate</button></div>
+<p role="status" id="notice"></p>
+<main><section><div class="head row"><span id="count"></span><small class="push" id="metric"></small></div><div id="list"></div></section>
+<section id="detail">
+<div class="row"><h2 id="name">Select a gate</h2><select id="scope" class="push" aria-label="Scope"><option value="global">Global</option><option value="project">Project</option></select></div>
+<textarea id="editor" spellcheck="false" aria-label="Policy JSON"></textarea>
+<div class="row" id="actions"><button id="remove">Delete</button><button id="save" class="primary push">Save gate</button></div>
+<pre id="snapshot" hidden></pre>
+<div class="row" id="feedback" hidden><input id="note" placeholder="Optional feedback note" aria-label="Feedback note"><button id="fp">False positive</button><button id="tp">True positive</button></div>
+</section></main></div>
+<script nonce="__NONCE__">
+const $=id=>document.getElementById(id), tabs=[...document.querySelectorAll('nav button')], types=['gate','playbook','activity'];
+let state,tab=0,current=null,dirty=false;
+function say(s='',bad=false){$('notice').textContent=s;$('notice').classList.toggle('bad',bad)}
+async function api(path,body){
+ const res=await fetch('/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':state.csrf_token},body:JSON.stringify(body)}:{cache:'no-store'});
+ const data=await res.json();if(!res.ok)throw Error(data.error);return data
+}
+const rows=()=>[state.gates,state.playbooks,state.recent_interventions][tab];
+const key=x=>x&&x.scope+'#'+x.id;
+function blank(){
+ const trigger={kind:'pre_tool',tool:'shell'};
+ return tab?{id:'new-playbook',trigger,steps:['Review the command and retry.']}:{id:'new-gate',trigger:{...trigger,path_globs:['**/.env']},condition:{type:'match'},decision:'deny',on_parse_error:'deny',message:'Use .env.example instead.'}
+}
+function compact(k,v){
+ if(v==null||Array.isArray(v)&&!v.length)return;
+ if(k==='applies_when'&&Object.values(v).every(a=>!a.length))return;
+ return v
+}
+function select(x){
+ current=x;dirty=false;
+ const a=tab===2,t=types[tab];
+ $('detail').hidden=a&&!x;
+ for(const id of ['scope','editor','actions'])$(id).hidden=a;
+ $('snapshot').hidden=$('feedback').hidden=!a;
+ $('name').textContent=a?(x?'Intervention #'+x.id:'Activity'):x?x.id:'New '+t;
+ if(a&&x){
+  const {gate_snapshot_json,playbook_snapshot_json,...rest}=x;
+  $('snapshot').textContent=JSON.stringify({...rest,gate:JSON.parse(gate_snapshot_json),playbook:JSON.parse(playbook_snapshot_json)},null,2);
+  $('note').value='';
+ }else if(!a){
+  $('editor').value=JSON.stringify(x?x[t]:blank(),compact,2);
+  $('scope').value=x?x.scope:'global';$('scope').disabled=!!x;
+  $('scope').options[1].disabled=!state.project;
+  $('remove').hidden=!x;$('save').textContent='Save '+t;
+ }
+ for(const [i,b] of [...$('list').children].entries())b.setAttribute('aria-pressed',String(rows()[i]===x))
+}
+function draw(preferred){
+ const a=tab===2,t=types[tab],items=rows();
+ tabs.forEach((b,i)=>b.setAttribute('aria-pressed',String(tab===i)));
+ $('title').textContent=tabs[tab].textContent;
+ $('project').textContent=state.project?state.project+' · '+state.project_trust.replaceAll('_',' '):'Global policies';
+ $('status').textContent=state.paused?'Paused':'Active';$('status').classList.toggle('off',state.paused);
+ $('pause').textContent=state.paused?'Resume':'Pause';$('create').hidden=a;$('create').textContent='+ New '+t;
+ $('count').textContent=items.length+' '+(a?'recent interventions':t+(items.length===1?'':'s'));
+ $('metric').textContent=['False positive rate','Verified / total','Decision'][tab];
+ $('list').replaceChildren();
+ for(const x of items){
+  const b=document.createElement('button'),s=document.createElement('span'),m=document.createElement('small'),v=document.createElement('span');
+  s.textContent=a?x.gate_id:x.id;
+  m.textContent=a?new Date(x.created_at_ms).toLocaleString()+' · '+(x.shadow?'Shadow':x.outcome_kind.replaceAll('_',' ')):x.scope+' · '+(tab?'Wilson '+x.score.toFixed(3):x.gate.decision);
+  v.className='push tag '+(a?x.decision:'');
+  v.textContent=a?x.decision:tab?x.stats.verified+' / '+x.stats.total:x.fp_rate==null?'Unrated':(x.fp_rate*100).toFixed(1)+'%';
+  s.append(m);b.append(s,v);b.onclick=()=>{if(discard())select(x)};$('list').append(b)
+ }
+ if(!items.length){const p=document.createElement('p');p.className='row';p.textContent=a?'No interventions recorded.':'Create your first '+t+' in the editor.';$('list').append(p)}
+ select(items.find(x=>key(x)===preferred)||items[0])
+}
+const discard=()=>!dirty||confirm('Discard unsaved changes?');
+async function load(preferred){state=await api('state');draw(preferred)}
+function act(id,fn){$(id).onclick=async()=>{say();try{await fn()}catch(e){say(e.message,true)}}}
+tabs.forEach((b,i)=>b.onclick=()=>{if(state&&discard()){tab=i;say();draw()}});
+$('editor').oninput=()=>dirty=true;
+act('refresh',async()=>{if(discard())await load(key(current))});
+act('create',()=>{if(discard()){select(null);$('editor').focus()}});
+act('pause',async()=>{if(!discard())return;await api('pause',{paused:!state.paused});await load(key(current))});
+for(const id of ['remove','save'])act(id,async()=>{
+ const del=id==='remove',t=types[tab],scope=$('scope').value;
+ if(del&&!confirm('Delete '+current.id+'?'))return;
+ const item=del?null:JSON.parse($('editor').value);
+ await api(t,{action:del?'delete':current?'update':'create',scope,id:current?.id,expected_sha256:current?.sha256,[t]:item});
+ await load(key(item&&{id:item.id,scope}));say(del?'Deleted.':scope==='project'?'Saved and re-trusted.':'Saved.')
+});
+for(const id of ['fp','tp'])act(id,async()=>{
+ await api('feedback',{intervention_id:current.id,label:id==='fp'?'false_positive':'true_positive',note:$('note').value});
+ await load(key(current));say('Feedback saved.')
+});
+load().catch(e=>say(e.message,true))
+</script>
+</html>

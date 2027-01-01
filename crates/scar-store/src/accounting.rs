@@ -173,7 +173,7 @@ pub fn evaluate_turn_recoveries(
                 COALESCE(json_extract(i.playbook_snapshot_json,'$.resolved_by'),
                          json_extract(i.gate_snapshot_json,'$.resolved_by'))
          FROM events e LEFT JOIN interventions i ON i.event_id=e.id
-            AND i.decision IN ('deny','ask') AND i.outcome_kind!='allowed_by_exception'
+            AND i.shadow=0 AND i.decision IN ('deny','ask') AND i.outcome_kind!='allowed_by_exception'
          WHERE e.session_id=?1 AND e.workspace_root=?2 ORDER BY e.seq",
     )?;
     let mut rows = stmt.query(params![session_id, workspace_root])?;
@@ -218,7 +218,7 @@ pub fn playbook_stats_map(
     let mut stats = HashMap::new();
     let mut stmt = store.conn.prepare_cached(
         "SELECT DISTINCT session_id,workspace_root FROM interventions
-         WHERE playbook_id=?1 AND playbook_sha256=?2 AND decision IN ('ask','deny')",
+         WHERE playbook_id=?1 AND playbook_sha256=?2 AND shadow=0 AND decision IN ('ask','deny')",
     )?;
     for book in current_playbooks {
         let digest = book.snapshot_sha256();

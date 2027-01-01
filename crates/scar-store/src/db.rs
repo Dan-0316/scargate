@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS trusted_projects (
 CREATE TABLE IF NOT EXISTS control_state (
     key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at_ms INTEGER NOT NULL
 );
-INSERT OR IGNORE INTO schema_version(version) VALUES(1);";
+INSERT INTO schema_version(version) SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM schema_version);";
 
 pub struct Store {
     pub(crate) conn: Connection,
@@ -84,6 +84,7 @@ pub struct Intervention {
     pub gate_sha256: String,
     pub gate_snapshot_json: String,
     pub decision: String,
+    pub shadow: bool,
     pub outcome_kind: String,
     pub playbook_id: Option<String>,
     pub playbook_sha256: Option<String>,
@@ -103,6 +104,7 @@ impl Intervention {
             gate_sha256: row.get("gate_sha256")?,
             gate_snapshot_json: row.get("gate_snapshot_json")?,
             decision: row.get("decision")?,
+            shadow: row.get("shadow")?,
             outcome_kind: row.get("outcome_kind")?,
             playbook_id: row.get("playbook_id")?,
             playbook_sha256: row.get("playbook_sha256")?,
@@ -238,15 +240,29 @@ impl Store {
         let installed: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_version')",
             [], |r| r.get(0))?;
-        if !installed {
+        let version = |db: &Connection| {
+            db.query_row("SELECT MAX(version) FROM schema_version", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        };
+        let mut current = if installed { version(&conn)? } else { 0 };
+        if current < 2 {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute_batch(SCHEMA)?;
+            // Another hook may have migrated the database while we waited for the lock.
+            if !installed {
+                tx.execute_batch(SCHEMA)?;
+            }
+            if version(&tx)? == 1 {
+                tx.execute_batch(
+                    "ALTER TABLE interventions ADD COLUMN shadow INTEGER NOT NULL DEFAULT 0;
+                    UPDATE schema_version SET version=2 WHERE version=1;",
+                )?;
+            }
+            current = version(&tx)?;
             tx.commit()?;
         }
-        let version: i64 =
-            conn.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))?;
-        if version != 1 {
-            return Err(StoreError::SchemaVersion(version));
+        if current != 2 {
+            return Err(StoreError::SchemaVersion(current));
         }
         Ok(Self { conn })
     }
@@ -256,6 +272,16 @@ impl Store {
         client: ClientId,
         event: &RuntimeEvent,
         intervention: Option<InterventionInput<'_>>,
+    ) -> Result<RecordedEvent, StoreError> {
+        self.record_hook(client, event, intervention, false)
+    }
+
+    pub fn record_hook(
+        &mut self,
+        client: ClientId,
+        event: &RuntimeEvent,
+        intervention: Option<InterventionInput<'_>>,
+        shadow: bool,
     ) -> Result<RecordedEvent, StoreError> {
         let mut event = sanitized_event(event);
         // Keep hashing and policy redaction outside the serialized write transaction.
@@ -275,7 +301,7 @@ impl Store {
             if input.gate.id != input.evaluation.gate_id {
                 return Err(StoreError::GateMismatch);
             }
-            if matches!(input.evaluation.decision, Decision::Ask | Decision::Deny) {
+            if !shadow && matches!(input.evaluation.decision, Decision::Ask | Decision::Deny) {
                 event.outcome = Outcome::Blocked;
             }
         }
@@ -309,11 +335,11 @@ impl Store {
             Some(tx.prepare_cached(
                 "INSERT INTO interventions(event_id,session_id,workspace_root,gate_id,gate_sha256,
                   gate_snapshot_json,decision,outcome_kind,playbook_id,playbook_sha256,
-                  playbook_snapshot_json,elapsed_us,created_at_ms)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")?.insert(params![
+                  playbook_snapshot_json,elapsed_us,created_at_ms,shadow)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)")?.insert(params![
                 event_id, event.session_id, event.workspace_root, gate.id, gate_sha256,
                 gate_json, tag(evaluation.decision), kind,
-                playbook.map(|b| &b.id), book_sha256, book_json, elapsed_us, now
+                playbook.map(|b| &b.id), book_sha256, book_json, elapsed_us, now, shadow
             ])?)
         } else {
             None
@@ -343,6 +369,15 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         history.reverse();
         Ok(history)
+    }
+
+    pub fn get_event(&self, id: i64) -> Result<RuntimeEvent, StoreError> {
+        let json: String =
+            self.conn
+                .query_row("SELECT event_json FROM events WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+        Ok(serde_json::from_str(&json)?)
     }
 
     pub fn get_intervention(&self, id: i64) -> Result<Option<Intervention>, StoreError> {

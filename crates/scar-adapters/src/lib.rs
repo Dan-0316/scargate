@@ -49,7 +49,7 @@ pub enum MountMode {
 }
 
 impl MountMode {
-    fn argument(self) -> &'static str {
+    pub fn argument(self) -> &'static str {
         match self {
             Self::Shadow => "shadow",
             Self::Enforce => "enforce",
@@ -138,7 +138,7 @@ pub trait ClientAdapter {
     }
 }
 
-const EVENTS: [&str; 5] = [
+pub const EVENTS: [&str; 5] = [
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
@@ -197,12 +197,34 @@ fn quoted_executable(path: &Path) -> Result<String, AdapterError> {
     Ok(quoted)
 }
 
-fn hook_args(id: ClientId, event: &str, mode: MountMode) -> String {
-    format!(
-        " hook --client {} --event {event} --mode {} --scargate-managed",
+pub fn hook_argv(id: ClientId, event: &str, mode: MountMode) -> [&str; 8] {
+    [
+        "hook",
+        "--client",
         client_name(id),
-        mode.argument()
-    )
+        "--event",
+        event,
+        "--mode",
+        mode.argument(),
+        "--scargate-managed",
+    ]
+}
+
+fn hook_args(id: ClientId, event: &str, mode: MountMode) -> String {
+    format!(" {}", hook_argv(id, event, mode).join(" "))
+}
+
+pub fn hook_command(
+    path: &Path,
+    id: ClientId,
+    event: &str,
+    mode: MountMode,
+) -> Result<String, AdapterError> {
+    Ok(format!(
+        "{}{}",
+        quoted_executable(path)?,
+        hook_args(id, event, mode)
+    ))
 }
 
 fn replace_file(path: &Path, bytes: &[u8], backup: bool) -> io::Result<()> {

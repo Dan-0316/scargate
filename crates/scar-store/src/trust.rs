@@ -1,6 +1,6 @@
 //! Only an explicit trust operation can replace an approved bundle digest.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read};
@@ -199,16 +199,16 @@ fn hex(hash: Sha256) -> String {
 }
 
 // Lengths make the tuple boundaries unambiguous even for binary content.
-fn hash_header(hash: &mut Sha256, file: &Entry) {
-    hash.update((file.name.len() as u64).to_be_bytes());
-    hash.update(file.name.as_bytes());
-    hash.update(file.size.to_be_bytes());
+fn hash_header(hash: &mut Sha256, name: &str, size: u64) {
+    hash.update((name.len() as u64).to_be_bytes());
+    hash.update(name.as_bytes());
+    hash.update(size.to_be_bytes());
 }
 
 fn fingerprint(files: &[Entry]) -> String {
     let mut hash = Sha256::new();
     for file in files {
-        hash_header(&mut hash, file);
+        hash_header(&mut hash, &file.name, file.size);
         hash.update(file.modified.to_be_bytes());
     }
     hex(hash)
@@ -218,7 +218,7 @@ fn bundle(files: &[Entry]) -> Result<(String, Vec<Vec<u8>>), StoreError> {
     let mut hash = Sha256::new();
     let mut contents = Vec::with_capacity(files.len());
     for file in files {
-        hash_header(&mut hash, file);
+        hash_header(&mut hash, &file.name, file.size);
         let bytes = file.read()?;
         hash.update(&bytes);
         contents.push(bytes);
@@ -241,19 +241,87 @@ pub fn compute_project_bundle_digest(project_root: &Path) -> Result<ProjectDiges
 pub fn trust_project(store: &Store, project_root: &Path) -> Result<TrustStatus, StoreError> {
     let root = fs::canonicalize(project_root)?;
     let d = digest(&root)?;
+    save_trust(store, &root, &d)?;
+    Ok(TrustStatus::Trusted)
+}
+
+fn save_trust(store: &Store, root: &Path, d: &ProjectDigest) -> Result<(), StoreError> {
     store.conn.execute(
         "INSERT INTO trusted_projects(workspace_root,bundle_sha256,fast_fingerprint,trusted_at_ms)
          VALUES(?1,?2,?3,?4) ON CONFLICT(workspace_root) DO UPDATE SET
          bundle_sha256=excluded.bundle_sha256,fast_fingerprint=excluded.fast_fingerprint,
          trusted_at_ms=excluded.trusted_at_ms,policy_json=NULL",
         params![
-            path_text(&root)?,
+            path_text(root)?,
             d.bundle_sha256,
             d.fast_fingerprint,
             now_ms()
         ],
     )?;
-    Ok(TrustStatus::Trusted)
+    Ok(())
+}
+
+/// Management commands need the actual files, including rules not yet trusted.
+/// Hooks continue to use verified_project and its metadata cache.
+#[derive(Default)]
+pub struct PolicyFiles(pub BTreeMap<String, Vec<u8>>);
+
+impl PolicyFiles {
+    pub fn read(dir: &Path) -> Result<Self, StoreError> {
+        let mut files = BTreeMap::new();
+        for entry in scan(dir)? {
+            let bytes = entry.read()?;
+            files.insert(entry.name, bytes);
+        }
+        Ok(Self(files))
+    }
+
+    pub fn policy(&self) -> Result<Policy, StoreError> {
+        parse_items(
+            self.0
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+        )
+    }
+
+    fn sha256(&self) -> String {
+        let mut hash = Sha256::new();
+        for (name, bytes) in &self.0 {
+            hash_header(&mut hash, name, bytes.len() as u64);
+            hash.update(bytes);
+        }
+        hex(hash)
+    }
+
+    pub fn trust_status(&self, store: &Store, root: &Path) -> Result<TrustStatus, StoreError> {
+        let root = fs::canonicalize(root)?;
+        let approved: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT bundle_sha256 FROM trusted_projects WHERE workspace_root=?1",
+                [path_text(&root)?],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match approved {
+            None => TrustStatus::Untrusted,
+            Some(hash) if hash == self.sha256() => TrustStatus::Trusted,
+            Some(_) => TrustStatus::UntrustedModified,
+        })
+    }
+
+    /// Approve exactly the validated bytes. A concurrent change in a different
+    /// file must never become trusted as a side effect of a console edit.
+    pub fn approve(&self, store: &Store, root: &Path) -> Result<ProjectDigest, StoreError> {
+        self.policy()?;
+        let root = fs::canonicalize(root)?;
+        let actual = digest(&root)?;
+        if actual.bundle_sha256 != self.sha256() {
+            return Err(StoreError::FileChanged(root));
+        }
+        save_trust(store, &root, &actual)?;
+        Ok(actual)
+    }
 }
 
 pub fn verify_project_trust(store: &Store, project_root: &Path) -> Result<TrustStatus, StoreError> {
@@ -322,36 +390,52 @@ fn verified_project(
 }
 
 fn parse_policy(files: &[Entry], contents: Vec<Vec<u8>>) -> Result<Policy, StoreError> {
+    parse_items(
+        files
+            .iter()
+            .zip(&contents)
+            .map(|(e, bytes)| (e.name.as_str(), bytes.as_slice())),
+    )
+}
+
+pub fn document_items(name: &str, bytes: &[u8]) -> Result<Vec<Value>, StoreError> {
+    let error = |reason| StoreError::Policy {
+        path: name.into(),
+        reason,
+    };
+    let mut value: Value = if name.ends_with(".toml") {
+        let text = std::str::from_utf8(bytes).map_err(|e| error(e.to_string()))?;
+        toml::from_str(text).map_err(|e| error(e.to_string()))?
+    } else {
+        serde_json::from_slice(bytes).map_err(|e| error(e.to_string()))?
+    };
+    let category = name.split('/').next().unwrap();
+    if let Value::Object(fields) = &mut value {
+        if fields.len() == 1 {
+            if let Some(list) = fields.remove(category) {
+                value = list;
+            }
+        }
+    }
+    Ok(match value {
+        Value::Array(items) => items,
+        single => vec![single],
+    })
+}
+
+fn parse_items<'a>(files: impl Iterator<Item = (&'a str, &'a [u8])>) -> Result<Policy, StoreError> {
     let mut policy = Policy {
         gates: Vec::new(),
         playbooks: Vec::new(),
     };
-    for (file, bytes) in files.iter().zip(contents) {
+    for (name, bytes) in files {
         let error = |reason| StoreError::Policy {
-            path: file.path.clone(),
+            path: name.into(),
             reason,
         };
-        let mut value: Value = if file.name.ends_with(".toml") {
-            let text = std::str::from_utf8(&bytes).map_err(|e| error(e.to_string()))?;
-            toml::from_str(text).map_err(|e| error(e.to_string()))?
-        } else {
-            serde_json::from_slice(&bytes).map_err(|e| error(e.to_string()))?
-        };
-        let category = file.name.split_once('/').unwrap().0;
-        if let Value::Object(fields) = &mut value {
-            if fields.len() == 1 {
-                if let Some(list) = fields.remove(category) {
-                    value = list;
-                }
-            }
-        }
-        let items = match value {
-            Value::Array(items) => items,
-            single => vec![single],
-        };
-        for item in items {
+        for item in document_items(name, bytes)? {
             let invalid = |e: serde_json::Error| error(e.to_string());
-            if category == "gates" {
+            if name.starts_with("gates/") {
                 policy
                     .gates
                     .push(serde_json::from_value(item).map_err(invalid)?);
