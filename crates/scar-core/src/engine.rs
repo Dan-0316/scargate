@@ -75,7 +75,9 @@ fn scoped_history<'a>(
     events
 }
 
-fn trustworthy(event: &RuntimeEvent) -> bool {
+/// Parsing and command structure must not obscure the result of a check.
+/// Callers check the required outcome separately.
+pub fn is_valid_evidence(event: &RuntimeEvent) -> bool {
     event.parse_ok
         && event
             .shell()
@@ -123,7 +125,7 @@ fn condition_fires(
                 // Invalid proof is a failed prerequisite, never a trigger parse error.
                 let passed = attempt == Matched
                     && check.status(past) == Matched
-                    && trustworthy(past)
+                    && is_valid_evidence(past)
                     && (past.kind != EventKind::PostTool || past.outcome == Outcome::Ok);
                 if passed || latest {
                     return !passed;
@@ -168,7 +170,7 @@ fn condition_fires(
                 if arm.matches(past, resolver) == Matched {
                     return true;
                 }
-                if release.matches(past, resolver) == Matched && trustworthy(past) {
+                if release.matches(past, resolver) == Matched && is_valid_evidence(past) {
                     return false;
                 }
             }

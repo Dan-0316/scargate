@@ -158,6 +158,9 @@ pub struct Gate {
     pub applies_when: AppliesWhen,
     #[serde(default)]
     pub must_allow: Vec<MustAllow>,
+    // Preserve existing snapshot hashes for gates without a recovery predicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<EventSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +397,9 @@ impl Gate {
         }
         for exception in &self.must_allow {
             exception.validate(&self.trigger)?;
+        }
+        if let Some(event) = &self.resolved_by {
+            event.validate()?;
         }
         Ok(())
     }

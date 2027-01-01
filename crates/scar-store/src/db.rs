@@ -1,0 +1,640 @@
+//! One connection per hook. SQLite serializes writers across processes.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior};
+use scar_core::engine::{GateEvaluation, GateOutcome};
+use scar_core::matcher::RuntimeEvent;
+use scar_core::redact::redact;
+use scar_core::schema::{ClientId, Decision, Gate, Outcome, Playbook};
+use scar_core::shell::parse_shell;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::StoreError;
+
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL, workspace_root TEXT NOT NULL, seq INTEGER NOT NULL,
+    client TEXT NOT NULL, kind TEXT NOT NULL, tool TEXT, signature TEXT NOT NULL,
+    outcome TEXT NOT NULL, exit_code INTEGER, event_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL, UNIQUE(session_id, seq)
+);
+CREATE INDEX IF NOT EXISTS events_history ON events(session_id, workspace_root, seq);
+CREATE INDEX IF NOT EXISTS events_signature ON events(session_id, workspace_root, kind, signature);
+CREATE TABLE IF NOT EXISTS interventions (
+    id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL REFERENCES events(id),
+    session_id TEXT NOT NULL, workspace_root TEXT NOT NULL,
+    gate_id TEXT NOT NULL, gate_sha256 TEXT NOT NULL, gate_snapshot_json TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    outcome_kind TEXT NOT NULL CHECK(outcome_kind IN ('triggered','allowed_by_exception','parse_error')),
+    playbook_id TEXT, playbook_sha256 TEXT, playbook_snapshot_json TEXT,
+    elapsed_us INTEGER NOT NULL, created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS interventions_event ON interventions(event_id);
+CREATE INDEX IF NOT EXISTS interventions_gate ON interventions(gate_id, gate_sha256, created_at_ms);
+CREATE INDEX IF NOT EXISTS interventions_book ON interventions(playbook_id, playbook_sha256, created_at_ms);
+CREATE TABLE IF NOT EXISTS feedback (
+    id INTEGER PRIMARY KEY, intervention_id INTEGER NOT NULL REFERENCES interventions(id),
+    gate_id TEXT NOT NULL, gate_sha256 TEXT NOT NULL,
+    label TEXT NOT NULL CHECK(label IN ('false_positive','true_positive')),
+    note TEXT, created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS feedback_intervention ON feedback(intervention_id, id);
+CREATE TABLE IF NOT EXISTS trusted_projects (
+    workspace_root TEXT PRIMARY KEY, bundle_sha256 TEXT NOT NULL,
+    fast_fingerprint TEXT NOT NULL, trusted_at_ms INTEGER NOT NULL, policy_json TEXT
+);
+CREATE TABLE IF NOT EXISTS control_state (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at_ms INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO schema_version(version) VALUES(1);";
+
+pub struct Store {
+    pub(crate) conn: Connection,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct InterventionInput<'a> {
+    pub gate: &'a Gate,
+    pub evaluation: &'a GateEvaluation,
+    pub playbook: Option<&'a Playbook>,
+    pub elapsed_us: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RecordedEvent {
+    pub event_id: i64,
+    pub seq: u64,
+    pub intervention_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Intervention {
+    pub id: i64,
+    pub event_id: i64,
+    pub session_id: String,
+    pub workspace_root: String,
+    pub gate_id: String,
+    pub gate_sha256: String,
+    pub gate_snapshot_json: String,
+    pub decision: String,
+    pub outcome_kind: String,
+    pub playbook_id: Option<String>,
+    pub playbook_sha256: Option<String>,
+    pub playbook_snapshot_json: Option<String>,
+    pub elapsed_us: u64,
+    pub created_at_ms: i64,
+}
+
+impl Intervention {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            event_id: row.get("event_id")?,
+            session_id: row.get("session_id")?,
+            workspace_root: row.get("workspace_root")?,
+            gate_id: row.get("gate_id")?,
+            gate_sha256: row.get("gate_sha256")?,
+            gate_snapshot_json: row.get("gate_snapshot_json")?,
+            decision: row.get("decision")?,
+            outcome_kind: row.get("outcome_kind")?,
+            playbook_id: row.get("playbook_id")?,
+            playbook_sha256: row.get("playbook_sha256")?,
+            playbook_snapshot_json: row.get("playbook_snapshot_json")?,
+            elapsed_us: row.get("elapsed_us")?,
+            created_at_ms: row.get("created_at_ms")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackLabel {
+    FalsePositive,
+    TruePositive,
+}
+
+pub(crate) fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+fn tag(value: impl Serialize) -> String {
+    serde_json::to_value(value)
+        .expect("enum tag")
+        .as_str()
+        .expect("unit variant")
+        .into()
+}
+
+/// Redact decoded values before JSON escaping. Never edit the serialized
+/// document with a regex, which could consume quotes or split an escape.
+pub(crate) fn sanitized_snapshot(snapshot: &impl Serialize) -> Result<(String, bool), StoreError> {
+    fn scrub(value: &mut Value, changed: &mut bool) {
+        match value {
+            Value::String(text) => {
+                let clean = redact(text);
+                if clean != *text {
+                    *changed = true;
+                    *text = clean;
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| scrub(v, changed)),
+            Value::Object(fields) => fields.values_mut().for_each(|v| scrub(v, changed)),
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(snapshot)?;
+    let mut changed = false;
+    scrub(&mut value, &mut changed);
+    let json = if changed {
+        serde_json::to_string(&value)?
+    } else {
+        serde_json::to_string(snapshot)?
+    };
+    Ok((json, changed))
+}
+
+fn sanitized_event(event: &RuntimeEvent) -> RuntimeEvent {
+    let mut clean = event.clone();
+    clean.raw_command = event.raw_command.as_deref().map(redact);
+    clean.output_text = event.output_text.as_deref().map(redact);
+    clean.parse_error = event.parse_error.as_deref().map(redact);
+    clean.signature = redact(&event.signature);
+    clean.exact_fingerprint = redact(&event.exact_fingerprint);
+    clean.tool = event.tool.as_deref().map(redact);
+    for path in &mut clean.write_targets {
+        *path = redact(path);
+    }
+    if let Some(parsed) = &mut clean.parsed_shell {
+        // A credential may span several argv entries. Never persist the original
+        // tokens beside a sanitized command. Keep the original safety flags.
+        if clean.raw_command != event.raw_command {
+            parsed.segments = parse_shell(clean.raw_command.as_deref().unwrap()).segments;
+        }
+        parsed.primary_signature = redact(&parsed.primary_signature);
+        parsed.parse_error = parsed.parse_error.as_deref().map(redact);
+        for segment in &mut parsed.segments {
+            segment.program = redact(&segment.program);
+            if event.raw_command.is_none()
+                && [&segment.raw_tokens, &segment.args].iter().any(|parts| {
+                    let joined = parts.join(" ");
+                    redact(&joined) != joined
+                })
+            {
+                segment.raw_tokens.clear();
+                segment.args = vec!["[REDACTED]".into()];
+            }
+            for arg in segment
+                .args
+                .iter_mut()
+                .chain(&mut segment.raw_tokens)
+                .chain(&mut segment.write_targets)
+            {
+                *arg = redact(arg);
+            }
+            for redirect in &mut segment.redirections {
+                redirect.target = redact(&redirect.target);
+            }
+        }
+    }
+    clean
+}
+
+impl Store {
+    pub fn open(db_path: &Path) -> Result<Self, StoreError> {
+        Self::initialize(Connection::open(db_path)?, false)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::initialize(Connection::open_in_memory()?, true)
+    }
+
+    fn initialize(mut conn: Connection, memory: bool) -> Result<Self, StoreError> {
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        // On simultaneous first opens, a journal-mode upgrade can return BUSY
+        // without invoking SQLite's busy handler.
+        let start = Instant::now();
+        let mode: String = loop {
+            match conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)) {
+                Err(e)
+                    if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                        && start.elapsed() < BUSY_TIMEOUT =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                result => break result?,
+            }
+        };
+        if !memory && mode != "wal" {
+            return Err(StoreError::JournalMode(mode));
+        }
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+        let installed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_version')",
+            [], |r| r.get(0))?;
+        if !installed {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(SCHEMA)?;
+            tx.commit()?;
+        }
+        let version: i64 =
+            conn.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))?;
+        if version != 1 {
+            return Err(StoreError::SchemaVersion(version));
+        }
+        Ok(Self { conn })
+    }
+
+    pub fn record_event_and_intervention(
+        &mut self,
+        client: ClientId,
+        event: &RuntimeEvent,
+        intervention: Option<InterventionInput<'_>>,
+    ) -> Result<RecordedEvent, StoreError> {
+        let mut event = sanitized_event(event);
+        // Keep hashing and policy redaction outside the serialized write transaction.
+        let gate = intervention.map(|i| i.gate);
+        let book = intervention.and_then(|i| i.playbook);
+        let gate_json = gate
+            .map(sanitized_snapshot)
+            .transpose()?
+            .map(|(json, _)| json);
+        let book_json = book
+            .map(sanitized_snapshot)
+            .transpose()?
+            .map(|(json, _)| json);
+        let gate_sha256 = gate.map(Gate::snapshot_sha256);
+        let book_sha256 = book.map(Playbook::snapshot_sha256);
+        if let Some(input) = intervention {
+            if input.gate.id != input.evaluation.gate_id {
+                return Err(StoreError::GateMismatch);
+            }
+            if matches!(input.evaluation.decision, Decision::Ask | Decision::Deny) {
+                event.outcome = Outcome::Blocked;
+            }
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        event.seq = tx.query_row(
+            "SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE session_id=?1",
+            [&event.session_id],
+            |r| r.get(0),
+        )?;
+        let event_id = tx.prepare_cached(
+            "INSERT INTO events(session_id,workspace_root,seq,client,kind,tool,signature,outcome,exit_code,event_json,created_at_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)")?.insert(params![
+            event.session_id, event.workspace_root, event.seq, tag(client), tag(event.kind),
+            event.tool, event.signature, tag(event.outcome), event.exit_code, serde_json::to_string(&event)?, now
+        ])?;
+        let intervention_id = if let Some(input) = intervention {
+            let InterventionInput {
+                gate,
+                evaluation,
+                playbook,
+                elapsed_us,
+            } = input;
+            let kind = match evaluation.outcome {
+                GateOutcome::Triggered => "triggered",
+                GateOutcome::AllowedByException { .. } => "allowed_by_exception",
+                GateOutcome::ParseError { .. } => "parse_error",
+            };
+            Some(tx.prepare_cached(
+                "INSERT INTO interventions(event_id,session_id,workspace_root,gate_id,gate_sha256,
+                  gate_snapshot_json,decision,outcome_kind,playbook_id,playbook_sha256,
+                  playbook_snapshot_json,elapsed_us,created_at_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")?.insert(params![
+                event_id, event.session_id, event.workspace_root, gate.id, gate_sha256,
+                gate_json, tag(evaluation.decision), kind,
+                playbook.map(|b| &b.id), book_sha256, book_json, elapsed_us, now
+            ])?)
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(RecordedEvent {
+            event_id,
+            seq: event.seq,
+            intervention_id,
+        })
+    }
+
+    pub fn load_recent_history(
+        &self,
+        session_id: &str,
+        workspace_root: &str,
+        limit: usize,
+    ) -> Result<Vec<RuntimeEvent>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT event_json FROM events WHERE session_id=?1 AND workspace_root=?2
+             ORDER BY seq DESC LIMIT ?3",
+        )?;
+        let mut history = stmt
+            .query_and_then(params![session_id, workspace_root, limit], |row| {
+                Ok::<_, StoreError>(serde_json::from_str(&row.get::<_, String>(0)?)?)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        history.reverse();
+        Ok(history)
+    }
+
+    pub fn get_intervention(&self, id: i64) -> Result<Option<Intervention>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT * FROM interventions WHERE id=?1",
+                [id],
+                Intervention::read,
+            )
+            .optional()?)
+    }
+
+    pub fn list_interventions(&self, limit: usize) -> Result<Vec<Intervention>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT * FROM interventions ORDER BY id DESC LIMIT ?1")?;
+        let rows = stmt.query_map([limit], Intervention::read)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn record_feedback(
+        &self,
+        intervention_id: i64,
+        label: FeedbackLabel,
+        note: Option<&str>,
+    ) -> Result<i64, StoreError> {
+        Ok(self.conn.query_row(
+            "INSERT INTO feedback(intervention_id,gate_id,gate_sha256,label,note,created_at_ms)
+             SELECT id, gate_id, gate_sha256, ?2, ?3, ?4 FROM interventions WHERE id=?1 RETURNING id",
+            params![intervention_id,tag(label),note.map(redact),now_ms()], |r| r.get(0))?)
+    }
+
+    pub fn is_paused(&self) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM control_state WHERE key='paused' AND value='1')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO control_state(key,value,updated_at_ms) VALUES('paused',?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at_ms=excluded.updated_at_ms",
+             params![if paused { "1" } else { "0" }, now_ms()])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use scar_core::schema::EventKind;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::fixtures::*;
+
+    #[test]
+    fn wal_concurrent_writers_keep_every_session_sequence_and_intervention() {
+        const THREADS: usize = 16;
+        const PER_THREAD: usize = 64;
+        const TOTAL: usize = THREADS * PER_THREAD;
+        let tmp = tempdir().unwrap();
+        let db = tmp.path().join("state.db");
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|worker| {
+                let db = db.clone();
+                let start = Arc::clone(&barrier);
+                thread::spawn(move || -> Result<Vec<u64>, StoreError> {
+                    let gate = gate("guard");
+                    let evaluation = evaluation(&gate);
+                    let input = InterventionInput {
+                        gate: &gate,
+                        evaluation: &evaluation,
+                        playbook: None,
+                        elapsed_us: 4,
+                    };
+                    let mut e = event(EventKind::PreTool);
+                    start.wait();
+                    let mut store = Store::open(&db)?;
+                    let mut seqs = Vec::new();
+                    for i in 0..PER_THREAD {
+                        e.signature = format!("worker-{worker}-{i}");
+                        let recorded = store.record_event_and_intervention(
+                            ClientId::Codex,
+                            &e,
+                            Some(input),
+                        )?;
+                        assert!(recorded.intervention_id.is_some());
+                        seqs.push(recorded.seq);
+                    }
+                    assert!(seqs.windows(2).all(|s| s[0] < s[1]));
+                    Ok(seqs)
+                })
+            })
+            .collect();
+        let mut seqs: Vec<_> = workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap().unwrap())
+            .collect();
+        seqs.sort_unstable();
+        assert!(seqs.iter().copied().eq(1..=TOTAL as u64));
+        let store = Store::open(&db).unwrap();
+        let events = store.load_recent_history("s", "/repo", TOTAL + 1).unwrap();
+        assert!(events.iter().map(|e| e.seq).eq(1..=TOTAL as u64));
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| &e.signature)
+                .collect::<HashSet<_>>()
+                .len(),
+            TOTAL
+        );
+        assert!(events.iter().all(|e| e.outcome == Outcome::Blocked));
+        let ids: usize = store.conn.query_row(
+            "SELECT COUNT(DISTINCT event_id) FROM interventions JOIN events ON event_id=events.id", [], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(ids, TOTAL);
+        let check: String = store
+            .conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+    }
+
+    #[test]
+    fn disk_pragmas_schema_and_pause_survive_reopening() {
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("state.db");
+        {
+            let store = Store::open(&file).unwrap();
+            let db = &store.conn;
+            assert_eq!(
+                db.pragma_query_one::<String>(None, "journal_mode").unwrap(),
+                "wal"
+            );
+            for (name, value) in [
+                ("busy_timeout", 5000),
+                ("foreign_keys", 1),
+                ("synchronous", 1),
+            ] {
+                assert_eq!(db.pragma_query_one::<i32>(None, name).unwrap(), value);
+            }
+            assert!(!store.is_paused().unwrap());
+            store.set_paused(true).unwrap();
+        }
+        let store = Store::open(&file).unwrap();
+        assert!(store.is_paused().unwrap());
+        store.set_paused(false).unwrap();
+        assert!(!store.is_paused().unwrap());
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM schema_version", [], |r| r
+                    .get::<_, i32>(0))
+                .unwrap(),
+            1
+        );
+        assert!(store
+            .record_feedback(99, FeedbackLabel::TruePositive, None)
+            .is_err());
+    }
+
+    #[test]
+    fn failed_intervention_rolls_back_the_event_and_its_sequence() {
+        let mut store = Store::open_in_memory().unwrap();
+        let e = event(EventKind::PreTool);
+        let g = gate("guard");
+        let input = InterventionInput {
+            gate: &g,
+            evaluation: &evaluation(&g),
+            playbook: None,
+            elapsed_us: u64::MAX,
+        };
+        assert!(store
+            .record_event_and_intervention(ClientId::Claude, &e, Some(input))
+            .is_err());
+        assert!(store
+            .load_recent_history("s", "/repo", 10)
+            .unwrap()
+            .is_empty());
+        assert!(store.list_interventions(10).unwrap().is_empty());
+        let next = store
+            .record_event_and_intervention(ClientId::Claude, &e, None)
+            .unwrap();
+        assert_eq!(next.seq, 1);
+        assert!(next.intervention_id.is_none());
+    }
+
+    #[test]
+    fn indexed_history_is_session_sequenced_and_workspace_filtered() {
+        let mut store = Store::open_in_memory().unwrap();
+        for (session, root, expected) in [
+            ("s", "/repo", 1),
+            ("s", "/else", 2),
+            ("t", "/repo", 1),
+            ("s", "/repo", 3),
+            ("s", "/repo", 4),
+        ] {
+            let mut e = event(EventKind::PreTool);
+            e.seq = 77;
+            e.session_id = session.into();
+            e.workspace_root = root.into();
+            assert_eq!(
+                store
+                    .record_event_and_intervention(ClientId::Claude, &e, None)
+                    .unwrap()
+                    .seq,
+                expected
+            );
+        }
+        let history = store.load_recent_history("s", "/repo", 2).unwrap();
+        assert_eq!(history.iter().map(|e| e.seq).collect::<Vec<_>>(), [3, 4]);
+        assert!(store
+            .load_recent_history("s", "/repo", 0)
+            .unwrap()
+            .is_empty());
+        let plan: String = store.conn.query_row(
+            "EXPLAIN QUERY PLAN SELECT event_json FROM events WHERE session_id='s' AND workspace_root='/repo' ORDER BY seq DESC LIMIT 2",
+            [], |r| r.get(3)).unwrap();
+        assert!(plan.contains("events_history"), "{plan}");
+    }
+
+    #[test]
+    fn stored_text_tokens_snapshots_and_feedback_do_not_leak_secrets() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut e = event(EventKind::PreTool);
+        let cmd = "TOKEN='fake secret' curl -H 'Bearer fakeSecret123+/='";
+        e.raw_command = Some(cmd.into());
+        e.parsed_shell = Some(parse_shell(cmd));
+        e.output_text = Some("PASSWORD='fake secret'".into());
+        let mut g = gate("guard");
+        g.message = "SECRET=fakeSecret123".into();
+        g.trigger.command_regex = Some("TOKEN=fakeSecret123".into());
+        let mut p = book("fix");
+        p.steps.push("API_KEY='fake secret'".into());
+        let mut action = evaluation(&g);
+        action.decision = Decision::Ask;
+        action.outcome = GateOutcome::ParseError {
+            policy: scar_core::schema::OnParseError::Ask,
+            reason: "unknown".into(),
+        };
+        let input = InterventionInput {
+            gate: &g,
+            evaluation: &action,
+            playbook: Some(&p),
+            elapsed_us: 8,
+        };
+        let id = store
+            .record_event_and_intervention(ClientId::Claude, &e, Some(input))
+            .unwrap()
+            .intervention_id
+            .unwrap();
+        let row = store.get_intervention(id).unwrap().unwrap();
+        assert_eq!(
+            store.list_interventions(1).unwrap(),
+            std::slice::from_ref(&row)
+        );
+        assert_eq!(row.gate_sha256, g.snapshot_sha256());
+        assert_eq!(row.playbook_sha256, Some(p.snapshot_sha256()));
+        assert_eq!(row.outcome_kind, "parse_error");
+        assert_eq!(row.decision, "ask");
+        store
+            .record_feedback(id, FeedbackLabel::TruePositive, Some(cmd))
+            .unwrap();
+        let text: String = store.conn.query_row(
+            "SELECT event_json || gate_snapshot_json || playbook_snapshot_json || note
+             FROM events JOIN interventions ON events.id=event_id JOIN feedback ON interventions.id=intervention_id",
+            [], |r| r.get(0)).unwrap();
+        assert!(text.contains("[REDACTED]"));
+        assert!(!text.contains("fake"), "{text}");
+        assert_eq!(
+            store.load_recent_history("s", "/repo", 1).unwrap()[0].outcome,
+            Outcome::Blocked
+        );
+        assert_eq!(e.raw_command.as_deref(), Some(cmd));
+        e.raw_command = None;
+        e.parsed_shell = Some(parse_shell("echo Bearer fakeSecret123"));
+        store
+            .record_event_and_intervention(ClientId::Codex, &e, None)
+            .unwrap();
+        let shell = store
+            .load_recent_history("s", "/repo", 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(!serde_json::to_string(&shell).unwrap().contains("fake"));
+    }
+}
