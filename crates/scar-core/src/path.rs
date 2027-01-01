@@ -38,6 +38,40 @@ impl CanonicalPath {
     pub fn relative(&self) -> Option<&str> {
         self.relative.as_deref()
     }
+
+    fn from_root(root: &str, absolute: String) -> Self {
+        let relative = absolute
+            .strip_prefix(root.trim_end_matches('/'))
+            .and_then(|tail| match tail {
+                "" | "/" => Some("."),
+                _ => tail.strip_prefix('/'),
+            })
+            .map(str::to_owned);
+        Self { absolute, relative }
+    }
+
+    /// Offline transcripts can contain paths for a different OS or a deleted workspace.
+    pub(crate) fn lexical(root: &str, cwd: &str, target: &str) -> Result<Self, PathError> {
+        fn join(base: &str, child: &str) -> String {
+            let child = slash_key(child);
+            if base.is_empty()
+                || child.starts_with('/')
+                || child.as_bytes().get(1..3) == Some(b":/")
+            {
+                child
+            } else {
+                format!("{}/{child}", base.trim_end_matches('/'))
+            }
+        }
+        if target.is_empty() || target.contains('\0') {
+            return Err(PathError::InvalidPath(target.into()));
+        }
+        let root = slash_key(root);
+        let cwd = join(&root, cwd);
+        let absolute = normalize_glob(&join(&cwd, target))?;
+        let base = if root.is_empty() { &cwd } else { &root };
+        Ok(Self::from_root(base, absolute))
+    }
 }
 
 /// Filesystem access is confined to resolution. Matching only needs the resulting keys.
@@ -62,17 +96,21 @@ impl PathResolver {
     }
 
     pub fn resolve(&self, target: impl AsRef<Path>) -> Result<CanonicalPath, PathError> {
-        let target = native_path(target.as_ref())?;
-        let path = self.cwd.join(target);
+        self.resolve_from("", target.as_ref())
+    }
+
+    /// Historical events can have a different cwd from the current invocation.
+    pub(crate) fn resolve_from(&self, cwd: &str, target: &Path) -> Result<CanonicalPath, PathError> {
+        let target = native_path(target)?;
+        let path = if cwd.is_empty() {
+            self.cwd.join(target)
+        } else {
+            Path::new(&self.root)
+                .join(native_path(Path::new(cwd))?)
+                .join(target)
+        };
         let absolute = path_key(&resolve_target(&path)?)?;
-        let relative = absolute
-            .strip_prefix(self.root.trim_end_matches('/'))
-            .and_then(|tail| match tail {
-                "" | "/" => Some("."),
-                _ => tail.strip_prefix('/'),
-            })
-            .map(str::to_owned);
-        Ok(CanonicalPath { absolute, relative })
+        Ok(CanonicalPath::from_root(&self.root, absolute))
     }
 }
 

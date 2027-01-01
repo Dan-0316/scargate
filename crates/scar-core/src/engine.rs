@@ -1,0 +1,832 @@
+//! Evaluate one event without mutating policy or history.
+
+use std::cell::OnceCell;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::matcher::{matches_applies_when, matches_event_spec, EventMatcher, RuntimeEvent};
+use crate::path::PathResolver;
+use crate::schema::TriState::{Matched, NotMatched, Unknown};
+use crate::schema::{
+    ClientCapabilities, Condition, CountBy, Decision, EventKind, Gate, MustAllow, OnParseError,
+    Outcome, Policy,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvaluationReport {
+    pub decision: Decision,
+    pub winning_gate: Option<Gate>,
+    pub gate_content_sha256: Option<String>,
+    pub evaluations: Vec<GateEvaluation>,
+    /// Count is per invocation. The parser can detect a loop, not its iteration count.
+    pub has_loop: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateEvaluation {
+    pub gate_id: String,
+    pub decision: Decision,
+    pub outcome: GateOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateOutcome {
+    Triggered,
+    AllowedByException {
+        exceptions: Vec<MustAllow>,
+    },
+    ParseError {
+        policy: OnParseError,
+        reason: String,
+    },
+}
+
+impl Gate {
+    pub fn snapshot_sha256(&self) -> String {
+        crate::snapshot_sha256(self)
+    }
+}
+
+fn priority(decision: Decision) -> u8 {
+    match decision {
+        Decision::Deny => 3,
+        Decision::Ask => 2,
+        Decision::Hint => 1,
+        Decision::Allow => 0,
+    }
+}
+
+fn scoped_history<'a>(
+    history: &'a [RuntimeEvent],
+    current: &RuntimeEvent,
+) -> Vec<&'a RuntimeEvent> {
+    let mut events: Vec<_> = history
+        .iter()
+        .filter(|h| {
+            h.session_id == current.session_id
+                && h.workspace_root == current.workspace_root
+                && h.outcome != Outcome::Blocked
+                && (current.seq == 0 || h.seq < current.seq)
+        })
+        .collect();
+    events.sort_by_key(|h| h.seq);
+    events
+}
+
+fn trustworthy(event: &RuntimeEvent) -> bool {
+    event.parse_ok
+        && event
+            .shell()
+            .is_none_or(|s| s.parse_ok && !s.has_compound_or_semi)
+}
+
+fn same_bucket(by: CountBy, current: &RuntimeEvent, past: &RuntimeEvent) -> bool {
+    match by {
+        CountBy::All => true,
+        CountBy::SameSignature => current.signature == past.signature,
+        CountBy::ExactCommand => current.exact_fingerprint == past.exact_fingerprint,
+    }
+}
+
+fn condition_fires(
+    condition: &Condition,
+    current: &RuntimeEvent,
+    history: &[&RuntimeEvent],
+    resolver: Option<&PathResolver>,
+) -> bool {
+    match condition {
+        Condition::Match {} => true,
+        Condition::RequirePrior {
+            event,
+            invalidate_on,
+        }
+        | Condition::RequireLatest {
+            event,
+            invalidate_on,
+        } => {
+            let latest = matches!(condition, Condition::RequireLatest { .. });
+            let check = EventMatcher::new(event);
+            let invalidate = invalidate_on.as_ref().map(EventMatcher::new);
+            for &past in history.iter().rev() {
+                if invalidate
+                    .as_ref()
+                    .is_some_and(|m| m.matches(past, resolver) != NotMatched)
+                {
+                    return true;
+                }
+                let attempt = check.attempt(past, resolver);
+                if attempt == NotMatched {
+                    continue;
+                }
+                // Invalid proof is a failed prerequisite, never a trigger parse error.
+                let passed = attempt == Matched
+                    && check.status(past) == Matched
+                    && trustworthy(past)
+                    && (past.kind != EventKind::PostTool || past.outcome == Outcome::Ok);
+                if passed || latest {
+                    return !passed;
+                }
+            }
+            true
+        }
+        Condition::Count {
+            event,
+            threshold,
+            by,
+            reset_event,
+        } => {
+            let counted = EventMatcher::new(event);
+            let reset = reset_event.as_ref().map(EventMatcher::new);
+            // Include the current attempt only if the counted event itself matches.
+            let mut count = u32::from(
+                current.outcome != Outcome::Blocked
+                    && counted.matches(current, resolver) == Matched,
+            );
+            for &past in history.iter().rev() {
+                if count >= *threshold
+                    || reset
+                        .as_ref()
+                        .is_some_and(|m| m.matches(past, resolver) == Matched)
+                {
+                    break;
+                }
+                if same_bucket(*by, current, past) && counted.matches(past, resolver) == Matched {
+                    count += 1;
+                }
+            }
+            count >= *threshold
+        }
+        Condition::ForbidUntil {
+            arm_event,
+            release_event,
+        } => {
+            let arm = EventMatcher::new(arm_event);
+            let release = EventMatcher::new(release_event);
+            for &past in history.iter().rev() {
+                if arm.matches(past, resolver) == Matched {
+                    return true;
+                }
+                if release.matches(past, resolver) == Matched && trustworthy(past) {
+                    return false;
+                }
+            }
+            false
+        }
+        Condition::Sequence { events } => {
+            // Ordered subsequence. Each event can advance the sequence at most once.
+            let mut stream = history
+                .iter()
+                .copied()
+                .chain((current.outcome != Outcome::Blocked).then_some(current));
+            events.iter().all(|spec| {
+                let step = EventMatcher::new(spec);
+                stream.any(|e| step.matches(e, resolver) == Matched)
+            })
+        }
+    }
+}
+
+/// Equal-priority gates retain policy order. A client unable to ask must
+/// deny at runtime even if its caller skipped Gate::validate_for.
+pub fn evaluate_policy(
+    policy: &Policy,
+    caps: &ClientCapabilities,
+    event: &RuntimeEvent,
+    history: &[RuntimeEvent],
+    resolver: Option<&PathResolver>,
+) -> EvaluationReport {
+    let scoped = OnceCell::new();
+    let mut evaluations = Vec::new();
+    let mut winner = None;
+    let mut decision = Decision::Allow;
+    for gate in &policy.gates {
+        let trigger = matches_event_spec(&gate.trigger, event, resolver);
+        if trigger == NotMatched {
+            continue;
+        }
+        let scope = if gate.applies_when.is_global() {
+            Matched
+        } else if event.cwd.is_empty() {
+            Unknown
+        } else {
+            let cwd = Path::new(&event.workspace_root).join(&event.cwd);
+            matches_applies_when(&gate.applies_when, &cwd).unwrap_or(Unknown)
+        };
+        if scope == NotMatched {
+            continue;
+        }
+
+        let exceptions: Vec<_> = gate
+            .must_allow
+            .iter()
+            .filter(|ex| EventMatcher::exception(&ex.event).matches(event, resolver) == Matched)
+            .cloned()
+            .collect();
+        if !exceptions.is_empty() {
+            evaluations.push(GateEvaluation {
+                gate_id: gate.id.clone(),
+                decision: Decision::Allow,
+                outcome: GateOutcome::AllowedByException { exceptions },
+            });
+            continue;
+        }
+
+        let (requested, outcome) = if trigger == Unknown || scope == Unknown {
+            let requested = match gate.on_parse_error {
+                OnParseError::Allow => Decision::Allow,
+                OnParseError::Ask => Decision::Ask,
+                OnParseError::Deny => Decision::Deny,
+            };
+            let reason = if scope == Unknown {
+                "workspace scope is unresolved"
+            } else {
+                event
+                    .parse_error
+                    .as_deref()
+                    .or_else(|| event.parsed_shell.as_ref()?.parse_error.as_deref())
+                    .unwrap_or("event matching is unresolved")
+            };
+            (
+                requested,
+                GateOutcome::ParseError {
+                    policy: gate.on_parse_error,
+                    reason: reason.into(),
+                },
+            )
+        } else {
+            if !matches!(gate.condition, Condition::Match {})
+                && !condition_fires(
+                    &gate.condition,
+                    event,
+                    scoped.get_or_init(|| scoped_history(history, event)),
+                    resolver,
+                )
+            {
+                continue;
+            }
+            (gate.decision, GateOutcome::Triggered)
+        };
+        let effective =
+            if requested == Decision::Ask && (!caps.pre_ask || event.kind != EventKind::PreTool) {
+                Decision::Deny
+            } else {
+                requested
+            };
+        evaluations.push(GateEvaluation {
+            gate_id: gate.id.clone(),
+            decision: effective,
+            outcome,
+        });
+        if winner.is_none() || priority(effective) > priority(decision) {
+            decision = effective;
+            winner = Some(gate);
+        }
+    }
+    EvaluationReport {
+        decision,
+        winning_gate: winner.cloned(),
+        gate_content_sha256: winner.map(Gate::snapshot_sha256),
+        evaluations,
+        has_loop: event.shell().is_some_and(|s| s.has_loop),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matcher::fixtures::{event, shell};
+    use crate::schema::ClientId;
+    use serde_json::{from_value, json, Value};
+
+    const CLAUDE: ClientCapabilities = ClientCapabilities {
+        client: ClientId::Claude,
+        pre_ask: true,
+        post_exit_code: true,
+        post_stderr: true,
+        post_tool_failure: true,
+    };
+    const CODEX: ClientCapabilities = ClientCapabilities {
+        client: ClientId::Codex,
+        pre_ask: false,
+        post_exit_code: false,
+        post_stderr: false,
+        post_tool_failure: false,
+    };
+
+    fn gate(condition: Value) -> Gate {
+        from_value(json!({
+            "id":"push", "trigger":{"kind":"pre_tool","tool":"shell","command_regex":"^git push"},
+            "condition":condition, "decision":"deny", "message":"run checks","on_parse_error":"allow"
+        })).unwrap()
+    }
+
+    fn post(seq: u64, cmd: &str, outcome: Outcome) -> RuntimeEvent {
+        let mut h = shell(seq, cmd);
+        h.kind = EventKind::PostTool;
+        h.outcome = outcome;
+        h.exit_code = match outcome {
+            Outcome::Ok => Some(0),
+            Outcome::Fail => Some(1),
+            _ => None,
+        };
+        h
+    }
+
+    fn edit(seq: u64, file: &str) -> RuntimeEvent {
+        let mut h = event(seq, EventKind::PreTool, "edit");
+        h.write_targets.push(file.into());
+        h
+    }
+
+    fn evaluate(gate: &Gate, current: &RuntimeEvent, history: &[RuntimeEvent]) -> EvaluationReport {
+        gate.validate().unwrap();
+        let policy = Policy {
+            gates: vec![gate.clone()],
+            playbooks: vec![],
+        };
+        evaluate_policy(&policy, &CLAUDE, current, history, None)
+    }
+
+    fn push(gate: &Gate, history: &[RuntimeEvent]) -> Decision {
+        evaluate(gate, &shell(10, "git push"), history).decision
+    }
+
+    #[test]
+    fn exceptions_precede_enforcement_and_parse_errors_but_only_for_their_gate() {
+        let mut rule = gate(json!({"type":"match"}));
+        rule.must_allow = vec![from_value(json!({
+            "event":{"kind":"pre_tool","tool":"shell","command_regex":"^git push --dry-run$"},
+            "reason":"no changes"
+        }))
+        .unwrap()];
+        for decision in [Decision::Ask, Decision::Deny, Decision::Hint] {
+            rule.decision = decision;
+            let report = evaluate(&rule, &shell(1, "git push --dry-run"), &[]);
+            assert_eq!(report.decision, Decision::Allow);
+            assert_eq!(
+                report.evaluations[0].outcome,
+                GateOutcome::AllowedByException {
+                    exceptions: rule.must_allow.clone()
+                }
+            );
+            assert_eq!(push(&rule, &[]), decision);
+        }
+        let other = gate(json!({"type":"match"}));
+        rule.id = "dry-run".into();
+        let policy = Policy {
+            gates: vec![rule.clone(), other],
+            playbooks: vec![],
+        };
+        let report = evaluate_policy(&policy, &CLAUDE, &shell(1, "git push --dry-run"), &[], None);
+        assert_eq!(report.winning_gate.unwrap().id, "push");
+        assert_eq!(report.evaluations.len(), 2);
+
+        rule.on_parse_error = OnParseError::Deny;
+        rule.must_allow[0].event.command_regex = None;
+        let report = evaluate(&rule, &shell(1, "echo 'bad"), &[]);
+        assert_eq!(report.decision, Decision::Allow);
+        assert!(matches!(
+            report.evaluations[0].outcome,
+            GateOutcome::AllowedByException { .. }
+        ));
+    }
+
+    #[test]
+    fn a_dry_run_exception_cannot_authorize_a_second_command() {
+        let mut rule = gate(json!({"type":"match"}));
+        rule.must_allow = vec![from_value(json!({
+            "event":{"kind":"pre_tool","tool":"shell","command_regex":"^git push --dry-run$"},
+            "reason":"dry run"
+        }))
+        .unwrap()];
+        for raw in [
+            "git push --dry-run; git push --force",
+            "git push --force && git push --dry-run",
+        ] {
+            assert_eq!(
+                evaluate(&rule, &shell(1, raw), &[]).decision,
+                Decision::Deny,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_exception_does_not_exempt_other_or_unparsed_targets() {
+        let mut rule = gate(json!({"type":"match"}));
+        rule.trigger = from_value(json!({"kind":"pre_tool","path_globs":["**/.env*"]})).unwrap();
+        rule.must_allow = vec![from_value(json!({
+            "event":{"kind":"pre_tool","path_globs":["**/.env.example"]},
+            "reason":"example credentials"
+        }))
+        .unwrap()];
+        let mut current = edit(1, ".env.example");
+        assert_eq!(evaluate(&rule, &current, &[]).decision, Decision::Allow);
+        current.write_targets.push(".env".into());
+        assert_eq!(evaluate(&rule, &current, &[]).decision, Decision::Deny);
+        current.write_targets.pop();
+        current.parse_ok = false;
+        assert_eq!(evaluate(&rule, &current, &[]).decision, Decision::Deny);
+    }
+
+    #[test]
+    fn a_historical_edit_uses_its_own_working_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let resolver = PathResolver::new(tmp.path(), ".").unwrap();
+        let rule = gate(json!({
+            "type":"require_latest", "event":{"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"},
+            "invalidate_on":{"kind":"pre_tool","tool":"edit","path_globs":["src/*.rs"]}
+        }));
+        let policy = Policy {
+            gates: vec![rule],
+            playbooks: vec![],
+        };
+        let mut current = shell(3, "git push");
+        let mut history = [post(1, "pytest", Outcome::Ok), edit(2, "lib.rs")];
+        for e in history.iter_mut().chain([&mut current]) {
+            e.workspace_root = tmp.path().to_str().unwrap().into();
+            e.cwd = e.workspace_root.clone();
+        }
+        history[1].cwd = src.to_str().unwrap().into();
+        for resolver in [None, Some(&resolver)] {
+            assert_eq!(
+                evaluate_policy(&policy, &CLAUDE, &current, &history, resolver).decision,
+                Decision::Deny
+            );
+        }
+    }
+
+    #[test]
+    fn parse_error_actions_are_recorded_and_unsupported_asks_deny() {
+        let mut rule = gate(json!({"type":"match"}));
+        for (policy, expected) in [
+            (OnParseError::Allow, Decision::Allow),
+            (OnParseError::Ask, Decision::Ask),
+            (OnParseError::Deny, Decision::Deny),
+        ] {
+            rule.on_parse_error = policy;
+            for raw in ["echo 'bad", &"x".repeat(65_537)] {
+                let e = shell(1, raw);
+                let report = evaluate(&rule, &e, &[]);
+                assert_eq!(report.decision, expected);
+                assert_eq!(
+                    report.evaluations[0].outcome,
+                    GateOutcome::ParseError {
+                        policy,
+                        reason: e.parse_error.unwrap()
+                    }
+                );
+            }
+        }
+        rule.on_parse_error = OnParseError::Ask;
+        assert!(rule.validate_for(&CODEX).is_err());
+        let policy = Policy {
+            gates: vec![rule],
+            playbooks: vec![],
+        };
+        let report = evaluate_policy(&policy, &CODEX, &shell(1, "git push 'bad"), &[], None);
+        assert_eq!(report.decision, Decision::Deny);
+        assert!(matches!(
+            report.evaluations[0].outcome,
+            GateOutcome::ParseError {
+                policy: OnParseError::Ask,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn dynamic_code_mode_and_damaged_patches_keep_known_denials() {
+        let mut rule = gate(json!({"type":"match"}));
+        rule.trigger = from_value(json!({"kind":"pre_tool","path_globs":["**/.env*"],
+            "exclude_globs":["**/.env.example"]}))
+        .unwrap();
+        rule.on_parse_error = OnParseError::Ask;
+        for (name, input, expected) in [
+            ("exec", "tools.exec_command({cmd: dynamic})", Decision::Ask),
+            (
+                "exec",
+                "tools.exec_command({cmd:'rm .env'}); tools.apply_patch(x)",
+                Decision::Deny,
+            ),
+            (
+                "apply_patch",
+                "*** Begin Patch\n*** Update File: .env.example\n*** End Patch",
+                Decision::Ask,
+            ),
+            (
+                "apply_patch",
+                "*** Begin Patch\n*** Delete File: .env\nbad",
+                Decision::Deny,
+            ),
+        ] {
+            let targets = crate::patch::extract_edit_targets(name, &json!(input));
+            let mut e = event(1, EventKind::PreTool, name);
+            e.write_targets = targets.paths;
+            e.parse_ok = targets.parse_ok;
+            e.parse_error = targets.parse_error;
+            assert_eq!(evaluate(&rule, &e, &[]).decision, expected, "{input}");
+        }
+        assert_eq!(
+            evaluate(&rule, &shell(1, "rm .env; echo 'bad"), &[]).decision,
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn relative_tool_directories_are_scoped_to_the_event_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("tests")).unwrap();
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), "").unwrap();
+        let mut rule = gate(json!({"type":"match"}));
+        rule.applies_when.workspace_types.push("rust".into());
+        rule.applies_when
+            .workspace_markers_none
+            .push("disabled".into());
+        let mut e = shell(1, "git push");
+        e.workspace_root = root.path().to_str().unwrap().into();
+        e.cwd = "tests".into();
+        assert_eq!(evaluate(&rule, &e, &[]).decision, Decision::Deny);
+        std::fs::write(root.path().join("disabled"), "").unwrap();
+        assert_eq!(evaluate(&rule, &e, &[]).decision, Decision::Allow);
+    }
+
+    #[test]
+    fn missing_scope_information_uses_the_gates_explicit_error_policy() {
+        let mut rule = gate(json!({"type":"match"}));
+        rule.applies_when
+            .workspace_markers_none
+            .push("disabled".into());
+        rule.on_parse_error = OnParseError::Ask;
+        let mut e = shell(1, "git push");
+        e.cwd.clear();
+        let report = evaluate(&rule, &e, &[]);
+        assert_eq!(report.decision, Decision::Ask);
+        assert!(matches!(
+            report.evaluations[0].outcome,
+            GateOutcome::ParseError { .. }
+        ));
+    }
+
+    #[test]
+    fn prerequisites_never_convert_masked_or_malformed_checks_into_parse_error_allows() {
+        for kind in ["require_prior", "require_latest"] {
+            let rule = gate(json!({"type":kind, "event":{
+                "kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"
+            }}));
+            assert_eq!(push(&rule, &[]), Decision::Deny);
+            for raw in [
+                "pytest || true",
+                "pytest; echo ok",
+                "pytest 'bad",
+                "echo hi # don't",
+                "echo 'bad",
+            ] {
+                let h = post(1, raw, Outcome::Ok);
+                let report = evaluate(&rule, &shell(2, "git push"), &[h]);
+                assert_eq!(report.decision, Decision::Deny, "{kind}: {raw}");
+                assert_eq!(report.evaluations[0].outcome, GateOutcome::Triggered);
+            }
+            let mut unparsed = post(1, "pytest || true", Outcome::Ok);
+            unparsed.parsed_shell = None;
+            assert_eq!(push(&rule, &[unparsed]), Decision::Deny);
+            assert_eq!(
+                push(&rule, &[post(1, "pytest # don't", Outcome::Ok)]),
+                Decision::Allow
+            );
+            for outcome in [Outcome::Fail, Outcome::Unobserved, Outcome::Blocked] {
+                assert_eq!(push(&rule, &[post(1, "pytest", outcome)]), Decision::Deny);
+            }
+        }
+    }
+
+    #[test]
+    fn edits_invalidate_both_requirements_but_blocked_and_foreign_events_do_not() {
+        for kind in ["require_prior", "require_latest"] {
+            let rule = gate(json!({"type":kind,
+                "event":{"kind":"post_tool","tool":"shell","command_regex":"^pytest","exit_code":0},
+                "invalidate_on":{"kind":"pre_tool","tool":"edit","path_globs":["**/*.py"]}
+            }));
+            let pass = post(2, "pytest", Outcome::Ok);
+            let mut change = edit(3, "app.py");
+            assert_eq!(push(&rule, &[change.clone(), pass.clone()]), Decision::Deny);
+            change.outcome = Outcome::Blocked;
+            assert_eq!(
+                push(&rule, &[pass.clone(), change.clone()]),
+                Decision::Allow
+            );
+            change.outcome = Outcome::Unobserved;
+            change.workspace_root = "/other".into();
+            assert_eq!(push(&rule, &[pass.clone(), change]), Decision::Allow);
+            assert_eq!(
+                push(&rule, &[pass.clone(), edit(1, "app.py")]),
+                Decision::Allow
+            );
+            let mut foreign = pass.clone();
+            foreign.workspace_root = "/other".into();
+            let mut session = pass;
+            session.session_id = "s2".into();
+            assert_eq!(
+                push(&rule, &[foreign, session, post(11, "pytest", Outcome::Ok)]),
+                Decision::Deny
+            );
+        }
+    }
+
+    #[test]
+    fn latest_uses_the_attempt_identity_before_its_status_filters() {
+        let rule = gate(json!({"type":"require_latest","event":{
+            "kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok","exit_code":0
+        }}));
+        let pass = post(1, "pytest", Outcome::Ok);
+        let mut failure = post(2, "pytest", Outcome::Fail);
+        failure.kind = EventKind::PostToolFailure;
+        for newer in [
+            failure,
+            post(2, "pytest -q", Outcome::Fail),
+            post(2, "pytest", Outcome::Unobserved),
+            post(2, "pytest || true", Outcome::Ok),
+            post(2, "pytest 'bad", Outcome::Ok),
+        ] {
+            assert_eq!(push(&rule, &[pass.clone(), newer]), Decision::Deny);
+        }
+        assert_eq!(
+            push(&rule, &[pass.clone(), post(2, "pytest", Outcome::Blocked)]),
+            Decision::Allow
+        );
+        assert_eq!(
+            push(&rule, &[pass, post(2, "other", Outcome::Fail)]),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn resets_precede_both_retry_bucket_filters() {
+        for by in ["same_signature", "exact_command"] {
+            let mut rule = gate(json!({"type":"count","threshold":2,"by":by,
+                "event":{"kind":"post_tool","tool":"shell","outcome":"fail"},
+                "reset_event":{"kind":"pre_tool","tool":"edit","path_globs":["**/*.py","**/*.rs"]}
+            }));
+            rule.trigger.command_regex = Some("^pytest".into());
+            let current = shell(10, "pytest -q");
+            let earlier = post(1, "pytest -q", Outcome::Fail);
+            let later = post(3, "pytest -q", Outcome::Fail);
+            let outcome = |middle: RuntimeEvent| {
+                evaluate(&rule, &current, &[earlier.clone(), middle, later.clone()]).decision
+            };
+            for file in ["src/main.rs", "tests/test_app.py"] {
+                assert_eq!(outcome(edit(2, file)), Decision::Allow, "{by}");
+            }
+            assert_eq!(outcome(edit(2, "README.md")), Decision::Deny);
+            let mut blocked = edit(2, "app.py");
+            blocked.outcome = Outcome::Blocked;
+            assert_eq!(outcome(blocked), Decision::Deny);
+            let mut other = edit(2, "app.py");
+            other.workspace_root = "/elsewhere".into();
+            assert_eq!(outcome(other), Decision::Deny);
+            let mut foreign = earlier.clone();
+            foreign.workspace_root = "/elsewhere".into();
+            assert_eq!(
+                evaluate(&rule, &current, &[foreign, later.clone()]).decision,
+                Decision::Allow
+            );
+            let changed = post(1, "pytest -v", Outcome::Fail);
+            let expected = if by == "same_signature" {
+                Decision::Deny
+            } else {
+                Decision::Allow
+            };
+            assert_eq!(
+                evaluate(&rule, &current, &[changed, later.clone()]).decision,
+                expected
+            );
+
+            if let Condition::Count { reset_event, .. } = &mut rule.condition {
+                *reset_event = Some(from_value(json!({"kind":"user_prompt_submit"})).unwrap());
+            }
+            let prompt = event(2, EventKind::UserPromptSubmit, "");
+            assert_eq!(
+                evaluate(&rule, &current, &[earlier, prompt, later]).decision,
+                Decision::Allow
+            );
+        }
+    }
+
+    #[test]
+    fn count_includes_a_matching_current_attempt_and_exposes_loops() {
+        let mut rule = gate(json!({"type":"count","threshold":2,
+            "event":{"kind":"pre_tool","tool":"shell","command_regex":"^python sync"}}));
+        rule.trigger.command_regex = Some("^python sync".into());
+        let current = shell(2, "1..5 | %{python sync.py}");
+        let first = evaluate(&rule, &current, &[]);
+        assert!(first.has_loop);
+        assert_eq!(first.decision, Decision::Allow);
+        let second = evaluate(&rule, &current, &[shell(1, "python sync.py")]);
+        assert!(second.has_loop);
+        assert_eq!(second.decision, Decision::Deny);
+    }
+
+    #[test]
+    fn forbid_until_only_releases_on_a_real_in_scope_event() {
+        let rule = gate(json!({"type":"forbid_until",
+            "arm_event":{"kind":"pre_tool","tool":"edit"},
+            "release_event":{"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"}
+        }));
+        let arm = edit(1, "src/lib.rs");
+        let release = post(2, "pytest", Outcome::Ok);
+        let mut blocked = arm.clone();
+        blocked.outcome = Outcome::Blocked;
+        let mut other = arm.clone();
+        other.workspace_root = "/elsewhere".into();
+        assert_eq!(push(&rule, &[blocked, other]), Decision::Allow);
+        let mut foreign = release.clone();
+        foreign.workspace_root = "/elsewhere".into();
+        for h in [
+            foreign,
+            post(2, "pytest", Outcome::Blocked),
+            post(2, "pytest || true", Outcome::Ok),
+            post(2, "echo hi # don't", Outcome::Ok),
+            post(2, "echo 'bad", Outcome::Ok),
+            post(2, "pytest 'bad", Outcome::Ok),
+        ] {
+            assert_eq!(push(&rule, &[arm.clone(), h]), Decision::Deny);
+        }
+        assert_eq!(
+            push(&rule, &[arm.clone(), release.clone()]),
+            Decision::Allow
+        );
+        assert_eq!(
+            push(&rule, &[arm, release, edit(3, "x.rs")]),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn sequence_requires_order_distinct_events_and_the_same_workspace() {
+        let rule = gate(json!({"type":"sequence","events":[
+            {"kind":"pre_tool","tool":"edit"}, {"kind":"post_tool","tool":"shell","outcome":"fail"}
+        ]}));
+        let failed = post(2, "pytest", Outcome::Fail);
+        assert_eq!(
+            push(&rule, &[failed.clone(), shell(1, "ls"), edit(1, "a")]),
+            Decision::Deny
+        );
+        assert_eq!(
+            push(&rule, &[failed.clone(), edit(3, "a")]),
+            Decision::Allow
+        );
+        let mut blocked = edit(1, "a");
+        blocked.outcome = Outcome::Blocked;
+        let mut foreign = edit(1, "a");
+        foreign.workspace_root = "/elsewhere".into();
+        assert_eq!(push(&rule, &[blocked, foreign, failed]), Decision::Allow);
+        let repeated = gate(json!({"type":"sequence","events":[
+            {"kind":"pre_tool","tool":"shell"}, {"kind":"pre_tool","tool":"shell"}
+        ]}));
+        assert_eq!(push(&repeated, &[]), Decision::Allow);
+        assert_eq!(push(&repeated, &[shell(1, "ls")]), Decision::Deny);
+    }
+
+    #[test]
+    fn multi_gate_priority_is_stable_and_snapshots_are_independent_of_later_edits() {
+        let mut policy = Policy {
+            gates: vec![],
+            playbooks: vec![],
+        };
+        let e = shell(1, "git push");
+        for decision in [
+            Decision::Allow,
+            Decision::Hint,
+            Decision::Ask,
+            Decision::Deny,
+        ] {
+            let mut rule = gate(json!({"type":"match"}));
+            rule.decision = decision;
+            if decision != Decision::Deny {
+                rule.id = format!("{decision:?}");
+            }
+            policy.gates.push(rule);
+            let report = evaluate_policy(&policy, &CLAUDE, &e, &[], None);
+            assert_eq!(report.decision, decision);
+            assert_eq!(report.winning_gate.as_ref(), policy.gates.last());
+        }
+        let mut tie = gate(json!({"type":"match"}));
+        tie.id = "another".into();
+        policy.gates.push(tie);
+        let report = evaluate_policy(&policy, &CLAUDE, &e, &[], None);
+        assert_eq!(report.winning_gate.as_ref().unwrap().id, "push");
+        let digest = report.gate_content_sha256.unwrap();
+        assert_eq!(
+            digest,
+            "b7223b7ee1c0d8c5e052c1a9169ca0d4bc7decc4075af964216e533989531abd"
+        );
+        policy.gates[3].message.push('!');
+        assert_ne!(digest, policy.gates[3].snapshot_sha256());
+        assert_eq!(digest, report.winning_gate.unwrap().snapshot_sha256());
+    }
+}

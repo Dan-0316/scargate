@@ -1,9 +1,12 @@
 //! Static command analysis. The lexer never expands variables or executes a shell.
 
+use serde::{Deserialize, Serialize};
+
 const MAX_CHARS: usize = 65_536;
 const MAX_SHELL_DEPTH: usize = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Connector {
     And,
     Or,
@@ -13,13 +16,13 @@ pub enum Connector {
     Newline,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Redirection {
     pub operator: String,
     pub target: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSegment {
     pub program: String,
     pub args: Vec<String>,
@@ -31,7 +34,7 @@ pub struct CommandSegment {
     pub is_nested: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedShell {
     pub parse_ok: bool,
     pub parse_error: Option<String>,
@@ -256,7 +259,7 @@ impl Parser {
                     self.error.get_or_insert("unsupported shell heredoc");
                 }
                 let before = *s;
-                let target = self.word(s, depth, &mut cmd).text;
+                let target = self.word(s, end, depth, &mut cmd).text;
                 if before.len() == s.len() || target.is_empty() {
                     self.error.get_or_insert("missing redirection target");
                 }
@@ -265,7 +268,7 @@ impl Parser {
                     target,
                 });
             } else {
-                let word = self.word(s, depth, &mut cmd);
+                let word = self.word(s, end, depth, &mut cmd);
                 cmd.words.push(word);
             }
             cmd.raw.push(start[..start.len() - s.len()].to_owned());
@@ -273,14 +276,30 @@ impl Parser {
         segments
     }
 
-    fn word(&mut self, s: &mut &str, depth: usize, cmd: &mut Command) -> Word {
+    fn word(&mut self, s: &mut &str, end: Option<char>, depth: usize, cmd: &mut Command) -> Word {
         let mut value = String::new();
         let mut expansions = Vec::new();
         let mut quote = None;
         let mut windows = false;
+        let mut braces = 0usize;
         while let Some(c) = s.chars().next() {
-            if quote.is_none() && (" \t\r\n;&|<>()".contains(c) || (cmd.file_call && c == ',')) {
-                break;
+            if quote.is_none() {
+                if " \t\r\n;&|<>()".contains(c) || (cmd.file_call && c == ',') {
+                    break;
+                }
+                // A compact PowerShell block can touch both the alias and its last argument.
+                match c {
+                    '{' if value == "%"
+                        || value.eq_ignore_ascii_case("foreach-object")
+                        || value.eq_ignore_ascii_case("foreach") =>
+                    {
+                        break
+                    }
+                    '{' => braces += 1,
+                    '}' if end == Some('}') && braces == 0 => break,
+                    '}' => braces = braces.saturating_sub(1),
+                    _ => {}
+                }
             }
             if quote == Some(c) {
                 quote = None;
@@ -451,7 +470,7 @@ impl Parser {
                     let mut extra = Command::default();
                     while !rest.is_empty() {
                         let before = rest.len();
-                        let arg = self.word(&mut rest, depth, &mut extra);
+                        let arg = self.word(&mut rest, None, depth, &mut extra);
                         if rest.len() == before || !extra.children.is_empty() {
                             self.error.get_or_insert("unsupported env split string");
                             break;
@@ -880,6 +899,22 @@ mod tests {
         }
         check_targets(&raw, &[".env"]);
         assert!(!parse_shell(&format!("sh -c '{}'", raw.replace('\'', "'\\''"))).parse_ok);
+    }
+
+    #[test]
+    fn compact_powershell_blocks_end_at_the_unquoted_closing_brace() {
+        let p = parsed("1..5 | %{python sync.py}");
+        assert!(p.has_loop);
+        let inner = p.segments.last().unwrap();
+        assert!(inner.is_nested);
+        assert_eq!(inner.program, "python");
+        assert_eq!(inner.args, ["sync.py"]);
+        check_targets("1..5 | %{echo ${name} {} '}' > .env}", &[".env"]);
+        assert_eq!(
+            parsed("%{echo ${name} {}}").segments[1].args,
+            ["${name}", "{}"]
+        );
+        assert!(!parse_shell("1..5 | %{python sync.py").parse_ok);
     }
 
     #[test]

@@ -471,7 +471,7 @@ pub fn extract_edit_targets(tool_name: &str, tool_input: &Value) -> ExtractedTar
             Some(text) => out.patch(text),
             None => out.fail("missing patch"),
         },
-        "code_mode" => match payload(&["code", "js_code", "input"]) {
+        "exec" | "code_mode" => match payload(&["code", "js_code", "input"]) {
             Some(text) => {
                 let unwrapped = unwrap_codex_code_mode(text);
                 if unwrapped.has_dynamic_calls {
@@ -654,6 +654,17 @@ mod tests {
         let bad = extract_edit_targets("Edit", &json!({"files": [{"path": 1}, "valid"]}));
         assert!(!bad.parse_ok);
         assert_eq!(bad.paths, ["valid"]);
+    }
+
+    #[test]
+    fn live_exec_unwraps_the_same_commands_and_patches_as_code_mode() {
+        let js =
+            format!("await tools.exec_command({{cmd:'rm .env'}}); tools.apply_patch(`{PATCH}`)");
+        let offline = extract_edit_targets("code_mode", &json!({"code":js}));
+        assert!(offline.parse_ok && offline.paths.contains(&".env".to_owned()));
+        assert_eq!(extract_edit_targets("exec", &json!(js)), offline);
+        assert_eq!(extract_edit_targets("exec", &json!({"input":js})), offline);
+        assert!(!extract_edit_targets("exec", &json!("tools.apply_patch(dynamic)")).parse_ok);
     }
 
     #[test]
