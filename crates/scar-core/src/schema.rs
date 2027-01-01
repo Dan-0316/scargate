@@ -449,9 +449,14 @@ impl Playbook {
 }
 
 impl Policy {
-    pub fn validate(&self) -> Result<(), ValidationError> {
+    /// Combining two validated policies only introduces new ID collisions.
+    pub fn validate_ids(&self) -> Result<(), ValidationError> {
         distinct("gate.id", self.gates.iter().map(|gate| &gate.id))?;
-        distinct("playbook.id", self.playbooks.iter().map(|book| &book.id))?;
+        distinct("playbook.id", self.playbooks.iter().map(|book| &book.id))
+    }
+
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.validate_ids()?;
         self.gates.iter().try_for_each(Gate::validate)?;
         self.playbooks.iter().try_for_each(Playbook::validate)
     }

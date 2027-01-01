@@ -1,0 +1,19 @@
+[[playbooks]]
+id = "env-template"
+trigger = { kind = "pre_tool", path_globs = ["**/.env*"] }
+steps = ["Change application defaults in source or document placeholders in .env.example."]
+
+[[playbooks]]
+id = "source-change"
+trigger = { kind = "pre_tool", path_globs = ["**/generated/**", "**/dist/**"] }
+steps = ["Locate the generator input and update it.", "Preview the generated output."]
+
+[[playbooks]]
+id = "fix-contract"
+trigger = { kind = "pre_tool", path_globs = ["**/tests/contract/**", "**/tests/contracts/**"] }
+steps = ["Use the failing assertion to find the implementation error.", "Rerun the contract tests."]
+
+[[playbooks]]
+id = "git-review"
+trigger = { kind = "pre_tool", tool = "shell", command_regex = '^git\s' }
+steps = ["Review git status and git diff.", "Make a normal follow-up commit with checks enabled."]

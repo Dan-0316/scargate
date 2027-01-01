@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::StoreError;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS events (
@@ -219,6 +220,17 @@ impl Store {
 
     fn initialize(mut conn: Connection, memory: bool) -> Result<Self, StoreError> {
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        // WAL and user_version persist. Connection settings must be applied on every open.
+        match conn.pragma_query_one::<i64>(None, "user_version")? {
+            SCHEMA_VERSION => {}
+            0 | 1 => Self::migrate(&mut conn, memory)?,
+            other => return Err(StoreError::SchemaVersion(other)),
+        }
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+        Ok(Self { conn })
+    }
+
+    fn migrate(conn: &mut Connection, memory: bool) -> Result<(), StoreError> {
         // On simultaneous first opens, a journal-mode upgrade can return BUSY
         // without invoking SQLite's busy handler.
         let start = Instant::now();
@@ -236,35 +248,23 @@ impl Store {
         if !memory && mode != "wal" {
             return Err(StoreError::JournalMode(mode));
         }
-        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
-        let installed: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_version')",
-            [], |r| r.get(0))?;
-        let version = |db: &Connection| {
-            db.query_row("SELECT MAX(version) FROM schema_version", [], |r| {
-                r.get::<_, i64>(0)
-            })
-        };
-        let mut current = if installed { version(&conn)? } else { 0 };
-        if current < 2 {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            // Another hook may have migrated the database while we waited for the lock.
-            if !installed {
-                tx.execute_batch(SCHEMA)?;
-            }
-            if version(&tx)? == 1 {
-                tx.execute_batch(
-                    "ALTER TABLE interventions ADD COLUMN shadow INTEGER NOT NULL DEFAULT 0;
-                    UPDATE schema_version SET version=2 WHERE version=1;",
-                )?;
-            }
-            current = version(&tx)?;
-            tx.commit()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Legacy v1 and v2 files both have user_version=0. Inspect the ledger
+        // under the write lock, after any concurrent first opener has finished.
+        tx.execute_batch(SCHEMA)?;
+        match tx.query_row("SELECT MAX(version) FROM schema_version", [], |r| {
+            r.get::<_, i64>(0)
+        })? {
+            1 => tx.execute_batch(
+                "ALTER TABLE interventions ADD COLUMN shadow INTEGER NOT NULL DEFAULT 0;
+                 UPDATE schema_version SET version=2 WHERE version=1;",
+            )?,
+            SCHEMA_VERSION => {}
+            other => return Err(StoreError::SchemaVersion(other)),
         }
-        if current != 2 {
-            return Err(StoreError::SchemaVersion(current));
-        }
-        Ok(Self { conn })
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn record_event_and_intervention(
@@ -522,6 +522,7 @@ mod tests {
             );
             for (name, value) in [
                 ("busy_timeout", 5000),
+                ("user_version", 2),
                 ("foreign_keys", 1),
                 ("synchronous", 1),
             ] {
@@ -531,6 +532,16 @@ mod tests {
             store.set_paused(true).unwrap();
         }
         let store = Store::open(&file).unwrap();
+        for (key, value) in [
+            ("busy_timeout", 5000),
+            ("synchronous", 1),
+            ("foreign_keys", 1),
+        ] {
+            assert_eq!(
+                store.conn.pragma_query_one::<i32>(None, key).unwrap(),
+                value
+            );
+        }
         assert!(store.is_paused().unwrap());
         store.set_paused(false).unwrap();
         assert!(!store.is_paused().unwrap());
@@ -545,6 +556,31 @@ mod tests {
         assert!(store
             .record_feedback(99, FeedbackLabel::TruePositive, None)
             .is_err());
+    }
+
+    #[test]
+    fn legacy_v2_is_stamped_once_and_future_versions_are_refused() {
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("state.db");
+        let old = Store::open(&file).unwrap();
+        old.set_paused(true).unwrap();
+        old.conn.pragma_update(None, "user_version", 0).unwrap();
+        drop(old);
+        let current = Store::open(&file).unwrap();
+        assert!(current.is_paused().unwrap());
+        assert_eq!(
+            current
+                .conn
+                .pragma_query_one::<i64>(None, "user_version")
+                .unwrap(),
+            2
+        );
+        current.conn.pragma_update(None, "user_version", 3).unwrap();
+        drop(current);
+        assert!(matches!(
+            Store::open(&file),
+            Err(StoreError::SchemaVersion(3))
+        ));
     }
 
     #[test]

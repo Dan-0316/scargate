@@ -7,6 +7,11 @@ members = [
 ]
 resolver = "3"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"

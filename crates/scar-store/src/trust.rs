@@ -450,14 +450,69 @@ fn parse_items<'a>(files: impl Iterator<Item = (&'a str, &'a [u8])>) -> Result<P
     Ok(policy)
 }
 
+#[derive(Serialize, Deserialize)]
+struct GlobalCache {
+    fast_fingerprint: String,
+    policy: Policy,
+}
+
+fn global_policy(dir: &Path, store: &Store) -> Result<Policy, StoreError> {
+    let files = scan(dir)?;
+    if files.is_empty() {
+        return Ok(Policy {
+            gates: Vec::new(),
+            playbooks: Vec::new(),
+        });
+    }
+    // Bind the single cache slot to its source, even when a caller reuses a
+    // Store with another policy directory. Keep home paths out of the ledger.
+    let mut hash = Sha256::new();
+    hash.update(path_text(&std::path::absolute(dir)?)?.as_bytes());
+    hash.update(fingerprint(&files));
+    let fast_fingerprint = hex(hash);
+    let cached: Option<String> = store
+        .conn
+        .query_row(
+            "SELECT value FROM control_state WHERE key='global_policy'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(hit) = cached
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<GlobalCache>(s).ok())
+    {
+        if hit.fast_fingerprint == fast_fingerprint {
+            return Ok(hit.policy);
+        }
+    }
+    let bytes = files.iter().map(Entry::read).collect::<Result<_, _>>()?;
+    let cache = GlobalCache {
+        fast_fingerprint,
+        policy: parse_policy(&files, bytes)?,
+    };
+    // Never persist secrets or substitute redacted text into executable policy.
+    let (json, changed) = sanitized_snapshot(&cache)?;
+    if !changed {
+        store.conn.execute(
+            "INSERT INTO control_state(key,value,updated_at_ms) VALUES('global_policy',?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at_ms=excluded.updated_at_ms",
+            params![json, now_ms()],
+        )?;
+    } else if cached.is_some() {
+        store
+            .conn
+            .execute("DELETE FROM control_state WHERE key='global_policy'", [])?;
+    }
+    Ok(cache.policy)
+}
+
 pub fn load_effective_policy(
     global_dir: &Path,
     project_root: Option<&Path>,
     store: &Store,
 ) -> Result<EffectivePolicy, StoreError> {
-    let files = scan(global_dir)?;
-    let bytes = files.iter().map(Entry::read).collect::<Result<_, _>>()?;
-    let mut policy = parse_policy(&files, bytes)?;
+    let mut policy = global_policy(global_dir, store)?;
     let global_gates = policy.gates.len();
     let global_playbooks = policy.playbooks.len();
     let mut project_trust = None;
@@ -469,7 +524,7 @@ pub fn load_effective_policy(
             // win ties and project exceptions remain local to their own gate.
             policy.gates.extend(project.gates);
             policy.playbooks.extend(project.playbooks);
-            policy.validate()?;
+            policy.validate_ids()?;
         }
     }
     let scope = |i, n| if i < n { Scope::Global } else { Scope::Project };
@@ -583,6 +638,64 @@ mod tests {
         assert_eq!(verify(), TrustStatus::UntrustedModified);
         assert_eq!(verify(), TrustStatus::UntrustedModified);
         assert_eq!(refreshed, fingerprint());
+    }
+
+    #[test]
+    fn global_cache_uses_verified_bytes_and_refreshes_changed_sources() {
+        let global = tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let path = write(
+            global.path(),
+            "gates/a.json",
+            serde_json::to_vec(&gate("a")).unwrap(),
+        );
+        let load = || global_policy(global.path(), &store);
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(load().unwrap().gates[0].id, "a");
+        let changes = store.conn.total_changes();
+        fs::write(&path, serde_json::to_vec(&gate("b")).unwrap()).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(mtime).unwrap();
+        assert_eq!(load().unwrap().gates[0].id, "a");
+        assert_eq!(store.conn.total_changes(), changes);
+        file.set_modified(mtime + Duration::from_secs(5)).unwrap();
+        assert_eq!(load().unwrap().gates[0].id, "b");
+        drop(file);
+        let book = write(
+            global.path(),
+            "playbooks/help.toml",
+            "id='fix'\nsteps=['Retry']\ntrigger={kind='pre_tool',tool='shell'}",
+        );
+        assert_eq!(load().unwrap().playbooks.len(), 1);
+        fs::remove_file(book).unwrap();
+        assert!(load().unwrap().playbooks.is_empty());
+        fs::write(&path, "{}").unwrap();
+        assert!(load().is_err());
+        fs::remove_file(path).unwrap();
+        assert!(load().unwrap().gates.is_empty());
+    }
+
+    #[test]
+    fn sensitive_global_policy_is_neither_cached_nor_rewritten() {
+        let global = tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let mut g = gate("a");
+        g.message = "TOKEN=private-example".into();
+        write(
+            global.path(),
+            "gates/a.json",
+            serde_json::to_vec(&g).unwrap(),
+        );
+        assert_eq!(global_policy(global.path(), &store).unwrap().gates[0], g);
+        let rows: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM control_state WHERE key='global_policy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     #[test]

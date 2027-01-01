@@ -199,17 +199,38 @@ pub fn evaluate_policy(
     history: &[RuntimeEvent],
     resolver: Option<&PathResolver>,
 ) -> EvaluationReport {
+    try_evaluate_policy(
+        policy,
+        caps,
+        event,
+        || Ok::<_, std::convert::Infallible>(history),
+        resolver,
+    )
+    .unwrap()
+}
+
+/// Fetch history once, only if a matching, non-exempt gate needs evidence.
+/// A failed read must propagate instead of looking like an empty session.
+pub fn try_evaluate_policy<H: AsRef<[RuntimeEvent]>, E>(
+    policy: &Policy,
+    caps: &ClientCapabilities,
+    event: &RuntimeEvent,
+    load_history: impl FnOnce() -> Result<H, E>,
+    resolver: Option<&PathResolver>,
+) -> Result<EvaluationReport, E> {
     // A continuation requested by a Stop hook must not request another one.
     if event.kind == EventKind::Stop && event.stop_hook_active {
-        return EvaluationReport {
+        return Ok(EvaluationReport {
             decision: Decision::Allow,
             winning_gate: None,
             gate_content_sha256: None,
             evaluations: Vec::new(),
             has_loop: false,
-        };
+        });
     }
-    let scoped = OnceCell::new();
+    let history = OnceCell::new();
+    let mut load_history = Some(load_history);
+    let mut scoped = Vec::new();
     let mut evaluations = Vec::new();
     let mut winner = None;
     let mut decision = Decision::Allow;
@@ -268,15 +289,14 @@ pub fn evaluate_policy(
                 },
             )
         } else {
-            if !matches!(gate.condition, Condition::Match {})
-                && !condition_fires(
-                    &gate.condition,
-                    event,
-                    scoped.get_or_init(|| scoped_history(history, event)),
-                    resolver,
-                )
-            {
-                continue;
+            if !matches!(gate.condition, Condition::Match {}) {
+                if let Some(load) = load_history.take() {
+                    let events = load()?;
+                    scoped = scoped_history(history.get_or_init(|| events).as_ref(), event);
+                }
+                if !condition_fires(&gate.condition, event, &scoped, resolver) {
+                    continue;
+                }
             }
             (gate.decision, GateOutcome::Triggered)
         };
@@ -296,13 +316,13 @@ pub fn evaluate_policy(
             winner = Some(gate);
         }
     }
-    EvaluationReport {
+    Ok(EvaluationReport {
         decision,
         winning_gate: winner.cloned(),
         gate_content_sha256: winner.map(Gate::snapshot_sha256),
         evaluations,
         has_loop: event.shell().is_some_and(|s| s.has_loop),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -363,6 +383,22 @@ mod tests {
 
     fn push(gate: &Gate, history: &[RuntimeEvent]) -> Decision {
         evaluate(gate, &shell(10, "git push"), history).decision
+    }
+
+    #[test]
+    fn history_reads_are_lazy_and_errors_propagate_only_when_evidence_is_needed() {
+        let rule = gate(json!({"type":"require_latest",
+            "event":{"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"}}));
+        let policy = Policy {
+            gates: vec![rule],
+            playbooks: vec![],
+        };
+        let unavailable = || Err::<Vec<RuntimeEvent>, _>("read failed");
+        let status =
+            try_evaluate_policy(&policy, &CLAUDE, &shell(1, "git status"), unavailable, None);
+        assert_eq!(status.unwrap().decision, Decision::Allow);
+        let push = try_evaluate_policy(&policy, &CLAUDE, &shell(1, "git push"), unavailable, None);
+        assert_eq!(push.unwrap_err(), "read failed");
     }
 
     #[test]

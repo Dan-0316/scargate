@@ -14,11 +14,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use scar_adapters::{
     ClaudeAdapter, ClientAdapter, CodexAdapter, HookOutput, MountMode, MountScope,
 };
-use scar_core::engine::{evaluate_policy, GateOutcome};
+use scar_core::engine::{try_evaluate_policy, GateOutcome};
 use scar_core::path::PathResolver;
 use scar_core::playbook::format_recovery_message;
 use scar_core::redact::redact;
-use scar_core::schema::{Condition, Decision, Policy};
+use scar_core::schema::{Decision, Policy};
 use scar_store::accounting::{gate_accounting, playbook_stats_map};
 use scar_store::db::{FeedbackLabel, InterventionInput};
 use scar_store::trust::{load_effective_policy, PolicyFiles, Scope};
@@ -200,27 +200,18 @@ fn hook(
     let project = root.is_dir().then_some(root);
     let effective = load_effective_policy(state, project, &store)?;
     let policy = effective.policy();
-    let history = if policy
-        .gates
-        .iter()
-        .any(|g| !matches!(g.condition, Condition::Match {}))
-    {
-        store.load_recent_history(&event.session_id, &event.workspace_root, 500)?
-    } else {
-        Vec::new()
-    };
     let resolver = if project.is_some() && cwd.is_dir() {
         Some(PathResolver::new(root, &cwd)?)
     } else {
         None
     };
-    let report = evaluate_policy(
+    let report = try_evaluate_policy(
         policy,
         &adapter.capabilities(),
         &event,
-        &history,
+        || store.load_recent_history(&event.session_id, &event.workspace_root, 500),
         resolver.as_ref(),
-    );
+    )?;
     let shadow = matches!(mode, Mode::Shadow);
     let gate = report.winning_gate.as_ref();
     let selected = if let Some(gate) = gate.filter(|_| {

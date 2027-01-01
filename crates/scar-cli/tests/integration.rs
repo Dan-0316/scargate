@@ -197,7 +197,8 @@ fn existing_ledger_migrates_without_relabeling_enforced_interventions() {
     s.db()
         .execute_batch(
             "ALTER TABLE interventions DROP COLUMN shadow;
-         UPDATE schema_version SET version=1;",
+         UPDATE schema_version SET version=1;
+         PRAGMA user_version=0;",
         )
         .unwrap();
 
