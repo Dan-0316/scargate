@@ -1,0 +1,9 @@
+[package]
+name = "scar-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+scar-core.workspace = true
