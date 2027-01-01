@@ -1,14 +1,18 @@
 //! One connection per hook. SQLite serializes writers across processes.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{
+    params, Connection, ErrorCode, FileControl, OptionalExtension, Row, TransactionBehavior,
+    MAIN_DB,
+};
 use scar_core::engine::{GateEvaluation, GateOutcome};
-use scar_core::matcher::RuntimeEvent;
-use scar_core::redact::redact;
-use scar_core::schema::{ClientId, Decision, Gate, Outcome, Playbook};
+use scar_core::matcher::{canonical_tool, RuntimeEvent};
+use scar_core::redact::{redact, redact_cow};
+use scar_core::schema::{ClientId, Decision, Gate, Outcome, Playbook, Policy};
 use scar_core::shell::parse_shell;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -135,18 +139,22 @@ fn tag(value: impl Serialize) -> String {
         .into()
 }
 
+fn scrub_string(text: &mut String) -> bool {
+    if let Cow::Owned(clean) = redact_cow(text) {
+        if clean != *text {
+            *text = clean;
+            return true;
+        }
+    }
+    false
+}
+
 /// Redact decoded values before JSON escaping. Never edit the serialized
 /// document with a regex, which could consume quotes or split an escape.
 pub(crate) fn sanitized_snapshot(snapshot: &impl Serialize) -> Result<(String, bool), StoreError> {
     fn scrub(value: &mut Value, changed: &mut bool) {
         match value {
-            Value::String(text) => {
-                let clean = redact(text);
-                if clean != *text {
-                    *changed = true;
-                    *text = clean;
-                }
-            }
+            Value::String(text) => *changed |= scrub_string(text),
             Value::Array(items) => items.iter_mut().for_each(|v| scrub(v, changed)),
             Value::Object(fields) => fields.values_mut().for_each(|v| scrub(v, changed)),
             _ => {}
@@ -165,14 +173,21 @@ pub(crate) fn sanitized_snapshot(snapshot: &impl Serialize) -> Result<(String, b
 
 fn sanitized_event(event: &RuntimeEvent) -> RuntimeEvent {
     let mut clean = event.clone();
-    clean.raw_command = event.raw_command.as_deref().map(redact);
-    clean.output_text = event.output_text.as_deref().map(redact);
-    clean.parse_error = event.parse_error.as_deref().map(redact);
-    clean.signature = redact(&event.signature);
-    clean.exact_fingerprint = redact(&event.exact_fingerprint);
-    clean.tool = event.tool.as_deref().map(redact);
+    for text in [
+        &mut clean.raw_command,
+        &mut clean.output_text,
+        &mut clean.parse_error,
+        &mut clean.tool,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        scrub_string(text);
+    }
+    scrub_string(&mut clean.signature);
+    scrub_string(&mut clean.exact_fingerprint);
     for path in &mut clean.write_targets {
-        *path = redact(path);
+        scrub_string(path);
     }
     if let Some(parsed) = &mut clean.parsed_shell {
         // A credential may span several argv entries. Never persist the original
@@ -180,14 +195,16 @@ fn sanitized_event(event: &RuntimeEvent) -> RuntimeEvent {
         if clean.raw_command != event.raw_command {
             parsed.segments = parse_shell(clean.raw_command.as_deref().unwrap()).segments;
         }
-        parsed.primary_signature = redact(&parsed.primary_signature);
-        parsed.parse_error = parsed.parse_error.as_deref().map(redact);
+        scrub_string(&mut parsed.primary_signature);
+        if let Some(error) = &mut parsed.parse_error {
+            scrub_string(error);
+        }
         for segment in &mut parsed.segments {
-            segment.program = redact(&segment.program);
+            scrub_string(&mut segment.program);
             if event.raw_command.is_none()
                 && [&segment.raw_tokens, &segment.args].iter().any(|parts| {
                     let joined = parts.join(" ");
-                    redact(&joined) != joined
+                    redact_cow(&joined) != joined
                 })
             {
                 segment.raw_tokens.clear();
@@ -199,10 +216,10 @@ fn sanitized_event(event: &RuntimeEvent) -> RuntimeEvent {
                 .chain(&mut segment.raw_tokens)
                 .chain(&mut segment.write_targets)
             {
-                *arg = redact(arg);
+                scrub_string(arg);
             }
             for redirect in &mut segment.redirections {
-                redirect.target = redact(&redirect.target);
+                scrub_string(&mut redirect.target);
             }
         }
     }
@@ -220,6 +237,10 @@ impl Store {
 
     fn initialize(mut conn: Connection, memory: bool) -> Result<Self, StoreError> {
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        if !memory {
+            // Keep WAL sidecars between short-lived hook processes.
+            conn.file_control(Some(MAIN_DB), FileControl::PersistWal(&mut 1))?;
+        }
         // WAL and user_version persist. Connection settings must be applied on every open.
         match conn.pragma_query_one::<i64>(None, "user_version")? {
             SCHEMA_VERSION => {}
@@ -318,7 +339,7 @@ impl Store {
             "INSERT INTO events(session_id,workspace_root,seq,client,kind,tool,signature,outcome,exit_code,event_json,created_at_ms)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)")?.insert(params![
             event.session_id, event.workspace_root, event.seq, tag(client), tag(event.kind),
-            event.tool, event.signature, tag(event.outcome), event.exit_code, serde_json::to_string(&event)?, now
+            event.tool.as_deref().map(canonical_tool), event.signature, tag(event.outcome), event.exit_code, serde_json::to_string(&event)?, now
         ])?;
         let intervention_id = if let Some(input) = intervention {
             let InterventionInput {
@@ -369,6 +390,36 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         history.reverse();
         Ok(history)
+    }
+
+    /// Limit first. Filtering must not pull older evidence back into the window.
+    pub fn load_policy_history(
+        &self,
+        session_id: &str,
+        workspace_root: &str,
+        limit: usize,
+        policy: &Policy,
+    ) -> Result<Vec<RuntimeEvent>, StoreError> {
+        let filter = serde_json::to_string(&policy.history_filter())?;
+        let mut stmt = self.conn.prepare_cached(
+            "WITH recent AS (
+                SELECT seq, kind, tool, outcome, event_json FROM events
+                WHERE session_id=?1 AND workspace_root=?2 ORDER BY seq DESC LIMIT ?3
+             ), wanted(kind, tool) AS MATERIALIZED (
+                SELECT DISTINCT value ->> 0, value ->> 1 FROM json_each(?4)
+             )
+             SELECT event_json FROM recent WHERE outcome!='blocked' AND EXISTS (
+                SELECT 1 FROM wanted WHERE wanted.kind=recent.kind AND (
+                    wanted.tool IS NULL OR wanted.tool=recent.tool
+                    OR instr(recent.event_json, '\"additional_tools\"')>0
+                )
+             ) ORDER BY seq ASC",
+        )?;
+        let rows = stmt
+            .query_and_then(params![session_id, workspace_root, limit, filter], |row| {
+                Ok::<_, StoreError>(serde_json::from_str(&row.get::<_, String>(0)?)?)
+            })?;
+        rows.collect()
     }
 
     pub fn get_event(&self, id: i64) -> Result<RuntimeEvent, StoreError> {
@@ -531,6 +582,8 @@ mod tests {
             assert!(!store.is_paused().unwrap());
             store.set_paused(true).unwrap();
         }
+        assert!(tmp.path().join("state.db-wal").is_file());
+        assert!(tmp.path().join("state.db-shm").is_file());
         let store = Store::open(&file).unwrap();
         for (key, value) in [
             ("busy_timeout", 5000),
@@ -641,6 +694,81 @@ mod tests {
             "EXPLAIN QUERY PLAN SELECT event_json FROM events WHERE session_id='s' AND workspace_root='/repo' ORDER BY seq DESC LIMIT 2",
             [], |r| r.get(3)).unwrap();
         assert!(plan.contains("events_history"), "{plan}");
+    }
+
+    #[test]
+    fn sql_history_preserves_stateful_decisions_and_the_original_window() {
+        use scar_core::engine::evaluate_policy;
+        use scar_core::schema::ClientCapabilities;
+        use serde_json::json;
+        let caps = ClientCapabilities {
+            client: ClientId::Claude,
+            pre_ask: true,
+            post_exit_code: true,
+            post_stderr: true,
+            post_tool_failure: true,
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let success = json!({"kind":"post_tool","tool":"Bash","outcome":"ok"});
+        let edit = json!({"kind":"pre_tool","tool":"edit"});
+        let reset = json!({"kind":"user_prompt_submit"});
+        let current = event(EventKind::PreTool);
+        for (kind, outcome, tool, mixed) in [
+            (EventKind::PostTool, Outcome::Ok, "Bash", false),
+            (EventKind::PreTool, Outcome::Unobserved, "read", false),
+            (EventKind::PreTool, Outcome::Blocked, "edit", false),
+            (EventKind::PostToolFailure, Outcome::Fail, "shell", false),
+            (EventKind::PreTool, Outcome::Unobserved, "shell", true),
+            (
+                EventKind::UserPromptSubmit,
+                Outcome::Unobserved,
+                "other",
+                false,
+            ),
+            (EventKind::PostTool, Outcome::Ok, "shell", false),
+        ] {
+            let mut row = event(kind);
+            row.tool = Some(tool.into());
+            row.outcome = outcome;
+            if mixed {
+                row.additional_tools.push("edit".into());
+            }
+            store
+                .record_event_and_intervention(ClientId::Codex, &row, None)
+                .unwrap();
+            for condition in [
+                json!({"type":"require_latest","event":success,"invalidate_on":edit}),
+                json!({"type":"require_prior","event":success,"invalidate_on":edit}),
+                json!({"type":"count","event":edit,"threshold":1,"reset_event":reset}),
+                json!({"type":"forbid_until","arm_event":edit,"release_event":success}),
+                json!({"type":"sequence","events":[success,edit]}),
+            ] {
+                let mut rule = gate("push");
+                rule.condition = serde_json::from_value(condition.clone()).unwrap();
+                let policy = Policy {
+                    gates: vec![rule],
+                    playbooks: vec![],
+                };
+                policy.validate().unwrap();
+                for limit in [2, 500] {
+                    let full = store.load_recent_history("s", "/repo", limit).unwrap();
+                    let filtered = store
+                        .load_policy_history("s", "/repo", limit, &policy)
+                        .unwrap();
+                    let evaluate = |events: &[RuntimeEvent]| {
+                        evaluate_policy(&policy, &caps, &current, events, None)
+                    };
+                    assert_eq!(
+                        evaluate(&full),
+                        evaluate(&filtered),
+                        "{condition}, limit {limit}, {kind:?}"
+                    );
+                    assert!(filtered
+                        .iter()
+                        .all(|e| e.outcome != Outcome::Blocked && full.contains(e)));
+                }
+            }
+        }
     }
 
     #[test]

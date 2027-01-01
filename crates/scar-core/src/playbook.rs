@@ -54,31 +54,69 @@ pub fn select_playbook(
     winning_gate_scope: &AppliesWhen,
     cwd: &Path,
 ) -> Option<SelectedPlaybook> {
-    let global = winning_gate_scope.is_global();
-    let (book, stats, score) = playbooks
-        .iter()
-        .filter(|book| {
-            matches_event_spec(&book.trigger, trigger_event, None) == TriState::Matched
-                && matches_applies_when(&book.applies_when, cwd)
-                    .is_ok_and(|m| m == TriState::Matched)
-        })
-        .map(|book| {
-            let stats = stats_map.get(&book.id).copied().unwrap_or_default();
-            (book, stats, stats.score())
-        })
-        .max_by(|(a, sa, score_a), (b, sb, score_b)| {
-            (global && a.applies_when.is_global())
-                .cmp(&(global && b.applies_when.is_global()))
-                .then_with(|| score_a.total_cmp(score_b))
-                .then_with(|| sa.total.cmp(&sb.total))
-                .then_with(|| b.id.cmp(&a.id))
-        })?;
+    let books = candidates(playbooks, trigger_event, winning_gate_scope, cwd);
+    let (book, stats, score) = rank(&books, stats_map)?;
     Some(SelectedPlaybook {
         playbook: book.clone(),
         playbook_content_sha256: book.snapshot_sha256(),
         stats,
         score,
     })
+}
+
+/// Hooks need only the winner. Avoid inventing statistics for an uncontested book.
+pub fn select_playbook_with<'a, E>(
+    playbooks: &'a [Playbook],
+    trigger_event: &RuntimeEvent,
+    winning_gate_scope: &AppliesWhen,
+    cwd: &Path,
+    load_stats: impl FnOnce(&[&Playbook]) -> Result<HashMap<String, PlaybookStats>, E>,
+) -> Result<Option<&'a Playbook>, E> {
+    let books = candidates(playbooks, trigger_event, winning_gate_scope, cwd);
+    Ok(match books.as_slice() {
+        [] => None,
+        [only] => Some(*only),
+        _ => rank(&books, &load_stats(&books)?).map(|(book, _, _)| book),
+    })
+}
+
+fn candidates<'a>(
+    playbooks: &'a [Playbook],
+    trigger_event: &RuntimeEvent,
+    winning_gate_scope: &AppliesWhen,
+    cwd: &Path,
+) -> Vec<&'a Playbook> {
+    let mut books: Vec<_> = playbooks
+        .iter()
+        .filter(|book| {
+            matches_event_spec(&book.trigger, trigger_event, None) == TriState::Matched
+                && matches_applies_when(&book.applies_when, cwd)
+                    .is_ok_and(|m| m == TriState::Matched)
+        })
+        .collect();
+    if winning_gate_scope.is_global() && books.iter().any(|b| b.applies_when.is_global()) {
+        books.retain(|b| b.applies_when.is_global());
+    }
+    books
+}
+
+fn rank<'a>(
+    books: &[&'a Playbook],
+    stats_map: &HashMap<String, PlaybookStats>,
+) -> Option<(&'a Playbook, PlaybookStats, f64)> {
+    books
+        .iter()
+        .copied()
+        .map(|book| {
+            let stats = stats_map.get(&book.id).copied().unwrap_or_default();
+            (book, stats, stats.score())
+        })
+        .max_by(|(a, sa, score_a), (b, sb, score_b)| {
+            score_a
+                .total_cmp(score_b)
+                .then_with(|| sa.total.cmp(&sb.total))
+                .then_with(|| b.id.cmp(&a.id))
+        })
 }
 
 /// Omit the suggestion if even its identifying prefix cannot fit intact.
@@ -117,6 +155,48 @@ mod tests {
             "steps":["run tests"]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn lazy_stats_only_see_matching_books_in_the_winning_tier() {
+        let cwd = tempdir().unwrap();
+        fs::write(cwd.path().join("marker"), "").unwrap();
+        let mut scoped = book("scoped");
+        scoped
+            .applies_when
+            .workspace_markers_any
+            .push("marker".into());
+        let mut other = book("other");
+        other.trigger.command_regex = Some("^npm".into());
+        let books = [other, scoped, book("a"), book("b")];
+        let global = AppliesWhen::default();
+        let e = shell(1, "git push");
+        let unused = |_: &[&Playbook]| -> Result<_, ()> { panic!("unneeded lookup") };
+        assert!(
+            select_playbook_with(&books[..1], &e, &global, cwd.path(), unused)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            select_playbook_with(&books[..3], &e, &global, cwd.path(), unused)
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+        let winner = select_playbook_with(&books, &e, &global, cwd.path(), |competing| {
+            assert_eq!(competing, &[&books[2], &books[3]]);
+            Ok::<_, ()>(HashMap::from([(
+                "b".into(),
+                PlaybookStats {
+                    verified: 10,
+                    total: 10,
+                },
+            )]))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(winner.id, "b");
     }
 
     #[test]

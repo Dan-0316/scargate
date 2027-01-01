@@ -6,7 +6,7 @@ use rusqlite::params;
 use scar_core::engine::is_valid_evidence;
 use scar_core::matcher::{matches_event_spec, RuntimeEvent};
 use scar_core::playbook::PlaybookStats;
-use scar_core::schema::{EventKind, EventSpec, Outcome, Playbook, TriState};
+use scar_core::schema::{EventSpec, Playbook, TriState};
 use serde::{Deserialize, Serialize};
 
 use crate::{Store, StoreError};
@@ -128,17 +128,8 @@ impl Turn {
         Ok(())
     }
 
-    fn observe(&mut self, event: &RuntimeEvent, results: &mut [Recovery]) {
-        if event.outcome == Outcome::Blocked {
-            return;
-        }
-        if matches!(
-            event.kind,
-            EventKind::PreTool | EventKind::PostTool | EventKind::PostToolFailure
-        ) {
-            self.blocks_before_last_action = results.len();
-        }
-        if self.checks.is_empty() || event.outcome != Outcome::Ok || !is_valid_evidence(event) {
+    fn check_evidence(&mut self, event: &RuntimeEvent, results: &mut [Recovery]) {
+        if !is_valid_evidence(event) {
             return;
         }
         self.checks.retain(|_, pending| {
@@ -169,7 +160,7 @@ pub fn evaluate_turn_recoveries(
     workspace_root: &str,
 ) -> Result<Vec<Recovery>, StoreError> {
     let mut stmt = store.conn.prepare_cached(
-        "SELECT e.event_json, i.id, i.gate_id, i.gate_sha256, i.playbook_id, i.playbook_sha256,
+        "SELECT e.kind, e.outcome, e.event_json, i.id, i.gate_id, i.gate_sha256, i.playbook_id, i.playbook_sha256,
                 COALESCE(json_extract(i.playbook_snapshot_json,'$.resolved_by'),
                          json_extract(i.gate_snapshot_json,'$.resolved_by'))
          FROM events e LEFT JOIN interventions i ON i.event_id=e.id
@@ -180,27 +171,37 @@ pub fn evaluate_turn_recoveries(
     let mut results = Vec::new();
     let mut turn = Turn::default();
     while let Some(row) = rows.next()? {
-        let event: RuntimeEvent = serde_json::from_str(&row.get::<_, String>(0)?)?;
-        if event.kind == EventKind::UserPromptSubmit {
+        let kind = row.get::<_, String>(0)?;
+        let outcome = row.get::<_, String>(1)?;
+        if kind == "user_prompt_submit" {
             turn = Turn::default();
         }
-        if let Some(id) = row.get::<_, Option<i64>>(1)? {
+        if let Some(id) = row.get::<_, Option<i64>>(3)? {
             let block = Recovery {
                 intervention_id: id,
-                gate_id: row.get(2)?,
-                gate_sha256: row.get(3)?,
-                playbook_id: row.get(4)?,
-                playbook_sha256: row.get(5)?,
+                gate_id: row.get(4)?,
+                gate_sha256: row.get(5)?,
+                playbook_id: row.get(6)?,
+                playbook_sha256: row.get(7)?,
                 verified: false,
                 playbook_tainted: false,
                 recovery_source: RecoverySource::Organic,
             };
-            turn.block(block, row.get(6)?, &mut results)?;
-        } else {
-            turn.observe(&event, &mut results);
+            turn.block(block, row.get(8)?, &mut results)?;
+        } else if outcome != "blocked" {
+            if matches!(
+                kind.as_str(),
+                "pre_tool" | "post_tool" | "post_tool_failure"
+            ) {
+                turn.blocks_before_last_action = results.len();
+            }
+            if outcome == "ok" && !turn.checks.is_empty() {
+                let event = serde_json::from_str(&row.get::<_, String>(2)?)?;
+                turn.check_evidence(&event, &mut results);
+            }
         }
-        if event.kind == EventKind::Stop {
-            if !matches!(event.outcome, Outcome::Fail | Outcome::Blocked) {
+        if kind == "stop" {
+            if !matches!(outcome.as_str(), "fail" | "blocked") {
                 turn.finish(&mut results);
             }
             turn = Turn::default();
@@ -209,9 +210,9 @@ pub fn evaluate_turn_recoveries(
     Ok(results)
 }
 
-pub fn playbook_stats_map(
+pub fn playbook_stats_map<'a>(
     store: &Store,
-    current_playbooks: &[Playbook],
+    current_playbooks: impl IntoIterator<Item = &'a Playbook>,
 ) -> Result<HashMap<String, PlaybookStats>, StoreError> {
     let mut sessions = HashSet::new();
     let mut versions = HashMap::new();
@@ -247,7 +248,7 @@ pub fn playbook_stats_map(
 #[cfg(test)]
 mod tests {
     use scar_core::engine::GateOutcome;
-    use scar_core::schema::{ClientId, Decision, Gate};
+    use scar_core::schema::{ClientId, Decision, EventKind, Gate, Outcome};
     use serde_json::{from_value, json};
 
     use super::*;
@@ -290,6 +291,19 @@ mod tests {
 
     fn recoveries(store: &Store) -> Vec<Recovery> {
         evaluate_turn_recoveries(store, "s", "/repo").unwrap()
+    }
+
+    #[test]
+    fn heuristic_recovery_does_not_decode_unneeded_event_payloads() {
+        let mut store = Store::open_in_memory().unwrap();
+        block(&mut store, &gate("a"), None);
+        record(&mut store, &post("cargo test", Outcome::Ok));
+        record(&mut store, &event(EventKind::Stop));
+        store
+            .conn
+            .execute("UPDATE events SET event_json='{}'", [])
+            .unwrap();
+        assert!(recoveries(&store)[0].verified);
     }
 
     #[test]

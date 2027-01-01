@@ -22,7 +22,7 @@ use scar_core::schema::{Decision, Policy};
 use scar_store::accounting::{gate_accounting, playbook_stats_map};
 use scar_store::db::{FeedbackLabel, InterventionInput};
 use scar_store::trust::{load_effective_policy, PolicyFiles, Scope};
-use scar_store::Store;
+use scar_store::{Store, StoreError};
 use serde_json::{json, Value};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -173,8 +173,20 @@ enum Action {
 }
 
 fn open_store(state: &Path) -> Result<Store> {
-    fs::create_dir_all(state)?;
-    Ok(Store::open(&state.join("state.db"))?)
+    let path = state.join("state.db");
+    match Store::open(&path) {
+        Err(StoreError::Sql(e))
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen) =>
+        {
+            // A concurrent first opener may already have created the directory
+            // between SQLite's failure and this check. Retry once in either case.
+            if !state.try_exists()? {
+                fs::create_dir_all(state)?;
+            }
+            Ok(Store::open(&path)?)
+        }
+        result => Ok(result?),
+    }
 }
 
 fn hook(
@@ -198,10 +210,16 @@ fn hook(
     let root = Path::new(&event.workspace_root);
     let cwd = root.join(&event.cwd);
     let project = root.is_dir().then_some(root);
-    let effective = load_effective_policy(state, project, &store)?;
+    // A missing project directory has no rules to enforce. A dangling link
+    // still counts as present and must follow the normal trust checks.
+    let policy_root = match fs::symlink_metadata(root.join(".scargate")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        _ => project,
+    };
+    let effective = load_effective_policy(state, policy_root, &store)?;
     let policy = effective.policy();
     let resolver = if project.is_some() && cwd.is_dir() {
-        Some(PathResolver::new(root, &cwd)?)
+        Some(PathResolver::lazy(root, &cwd))
     } else {
         None
     };
@@ -209,7 +227,7 @@ fn hook(
         policy,
         &adapter.capabilities(),
         &event,
-        || store.load_recent_history(&event.session_id, &event.workspace_root, 500),
+        || store.load_policy_history(&event.session_id, &event.workspace_root, 500, policy),
         resolver.as_ref(),
     )?;
     let shadow = matches!(mode, Mode::Shadow);
@@ -217,14 +235,14 @@ fn hook(
     let selected = if let Some(gate) = gate.filter(|_| {
         matches!(report.decision, Decision::Deny | Decision::Ask) && !policy.playbooks.is_empty()
     }) {
-        let stats = playbook_stats_map(&store, &policy.playbooks)?;
-        effective.select_playbook(&stats, &event, gate, &cwd)
+        effective.select_playbook_with(&event, gate, &cwd, |books| {
+            playbook_stats_map(&store, books.iter().copied())
+        })?
     } else {
         None
     };
     let recovery = selected
-        .as_ref()
-        .map(|p| format_recovery_message(&p.playbook, report.decision))
+        .map(|p| format_recovery_message(p, report.decision))
         .filter(|s| !s.is_empty());
     // If all applicable gates yielded exceptions there is no winning gate,
     // but the exception still belongs in the audit trail.
@@ -245,10 +263,7 @@ fn hook(
         Some(InterventionInput {
             evaluation,
             gate: rule,
-            playbook: selected
-                .as_ref()
-                .filter(|_| recovery.is_some())
-                .map(|s| &s.playbook),
+            playbook: selected.filter(|_| recovery.is_some()),
             elapsed_us: start.elapsed().as_micros() as u64,
         })
     } else {

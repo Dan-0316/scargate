@@ -1,17 +1,19 @@
 //! Runtime events and three-valued matching for live hooks and replay.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::fs;
 use std::io;
 use std::path::Path;
 
 use regex::Regex;
+use regex_syntax::ast::{parse::Parser, Ast, RepetitionKind};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::path::{marker_key, CanonicalPath, PathError, PathMatcher, PathResolver};
 use crate::schema::TriState::{Matched, NotMatched, Unknown};
 use crate::schema::{AppliesWhen, EventKind, EventSpec, Outcome, TriState};
-use crate::shell::{parse_shell, CommandSegment, ParsedShell};
+use crate::shell::{parse_shell, ParsedShell};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeEvent {
@@ -148,8 +150,8 @@ pub fn matches_applies_when(scope: &AppliesWhen, cwd: &Path) -> Result<TriState,
 pub(crate) struct EventMatcher<'a> {
     spec: &'a EventSpec,
     tool: Option<String>,
-    command: Option<Regex>,
-    paths: Option<PathMatcher>,
+    command: OnceCell<CommandPattern<'a>>,
+    paths: OnceCell<Option<PathMatcher>>,
     whole_event: bool,
 }
 
@@ -159,12 +161,8 @@ impl<'a> EventMatcher<'a> {
             spec,
             whole_event: false,
             tool: spec.tool.as_deref().map(canonical_tool),
-            command: spec.command_regex.as_ref().and_then(|s| Regex::new(s).ok()),
-            paths: if spec.path_globs.is_empty() {
-                None
-            } else {
-                PathMatcher::new(&spec.path_globs, &spec.exclude_globs).ok()
-            },
+            command: OnceCell::new(),
+            paths: OnceCell::new(),
         }
     }
 
@@ -248,17 +246,26 @@ impl<'a> EventMatcher<'a> {
             return Unknown;
         }
         if !self.spec.path_globs.is_empty() || !self.spec.exclude_globs.is_empty() {
-            let Some(paths) = &self.paths else {
+            let mut path_result = NotMatched;
+            let mut targets = event
+                .write_targets
+                .iter()
+                .chain(
+                    shell
+                        .iter()
+                        .filter(|_| event.write_targets.is_empty())
+                        .flat_map(|s| &s.segments)
+                        .flat_map(|s| &s.write_targets),
+                )
+                .peekable();
+            if complete && targets.peek().is_none() {
+                return NotMatched;
+            }
+            let Some(paths) = self.paths.get_or_init(|| {
+                PathMatcher::new(&self.spec.path_globs, &self.spec.exclude_globs).ok()
+            }) else {
                 return Unknown;
             };
-            let mut path_result = NotMatched;
-            let targets = event.write_targets.iter().chain(
-                shell
-                    .iter()
-                    .filter(|_| event.write_targets.is_empty())
-                    .flat_map(|s| &s.segments)
-                    .flat_map(|s| &s.write_targets),
-            );
             for target in targets {
                 let resolved = match resolver {
                     Some(r) => r.resolve_from(&event.cwd, Path::new(target)),
@@ -282,19 +289,19 @@ impl<'a> EventMatcher<'a> {
                 return if complete { path_result } else { Unknown };
             }
         }
-        if self.spec.command_regex.is_some() {
-            if !complete && self.paths.is_none() {
+        if let Some(source) = &self.spec.command_regex {
+            if !complete && self.spec.path_globs.is_empty() {
                 return Unknown;
             }
-            let Some(pattern) = &self.command else {
-                return Unknown;
-            };
-            if !command_matches(
-                pattern,
+            let pattern = self.command.get_or_init(|| CommandPattern::new(source));
+            let Some(matched) = pattern.matches(
                 event.raw_command.as_deref(),
                 shell.as_deref(),
                 self.whole_event,
-            ) {
+            ) else {
+                return Unknown;
+            };
+            if !matched {
                 return if complete { NotMatched } else { Unknown };
             }
         }
@@ -302,38 +309,135 @@ impl<'a> EventMatcher<'a> {
     }
 }
 
-fn command_matches(
-    regex: &Regex,
-    raw: Option<&str>,
-    shell: Option<&ParsedShell>,
-    whole: bool,
-) -> bool {
-    if let Some(raw) = raw {
-        if whole {
-            if shell.is_some_and(|s| s.segments.len() > 1) {
-                return regex.find(raw).is_some_and(|m| m.range() == (0..raw.len()));
-            }
-            return regex.is_match(raw);
-        }
-        if regex.is_match(raw) {
-            return true;
+// Use the regex parser to distinguish top-level alternatives and quantified
+// literals from mandatory prefixes. A missing proof simply disables the filter.
+fn anchored_prefixes(source: &str) -> Option<Vec<String>> {
+    fn sequence(ast: &Ast) -> &[Ast] {
+        match ast {
+            Ast::Concat(c) => &c.asts,
+            _ => std::slice::from_ref(ast),
         }
     }
-    shell.is_some_and(|s| {
-        let matches = |segment: &CommandSegment| {
+    fn literal(ast: &Ast) -> Option<String> {
+        let mut prefix = String::new();
+        for item in sequence(ast) {
+            match item {
+                Ast::Literal(l) if l.c.is_ascii() => prefix.push(l.c),
+                Ast::Repetition(r) if !matches!(r.op.kind, RepetitionKind::OneOrMore) => {
+                    return None
+                }
+                _ => break,
+            }
+        }
+        (!prefix.is_empty()).then_some(prefix)
+    }
+    let rest = source
+        .strip_prefix("(?i)")
+        .unwrap_or(source)
+        .strip_prefix('^')?;
+    let rest = rest.strip_prefix("(?i)").unwrap_or(rest);
+    if !rest.is_ascii() || rest.split("(?").skip(1).any(|s| !s.starts_with(':')) {
+        return None;
+    }
+    let ast = Parser::new().parse(rest).ok()?;
+    match sequence(&ast).first()? {
+        Ast::Group(g) => match g.ast.as_ref() {
+            Ast::Alternation(a) => a.asts.iter().map(literal).collect(),
+            _ => None,
+        },
+        Ast::Literal(_) => Some(vec![literal(&ast)?]),
+        _ => None,
+    }
+}
+
+struct CommandPattern<'a> {
+    source: &'a str,
+    prefixes: Option<Vec<String>>,
+    ascii: OnceCell<Option<regex::bytes::Regex>>,
+    unicode: OnceCell<Option<Regex>>,
+    ascii_safe: bool,
+}
+
+impl<'a> CommandPattern<'a> {
+    fn new(source: &'a str) -> Self {
+        let ascii_safe = source.is_ascii()
+            && ![r"\p", r"\P", r"\u", r"\U", r"\x"]
+                .iter()
+                .any(|escape| source.contains(escape))
+            && !source
+                .split("(?")
+                .skip(1)
+                .any(|s| s.split([':', ')']).next().is_some_and(|f| f.contains('u')));
+        Self {
+            source,
+            prefixes: anchored_prefixes(source),
+            ascii_safe,
+            ascii: OnceCell::new(),
+            unicode: OnceCell::new(),
+        }
+    }
+
+    fn test(&self, text: &str, exact: bool) -> Option<bool> {
+        // Non-ASCII text can match ASCII letters under Unicode case folding.
+        if text.is_ascii() {
+            if let Some(prefixes) = &self.prefixes {
+                if !prefixes.iter().any(|p| {
+                    text.get(..p.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(p))
+                }) {
+                    return Some(false);
+                }
+            }
+            if self.ascii_safe {
+                if let Some(re) = self.ascii.get_or_init(|| {
+                    regex::bytes::RegexBuilder::new(self.source)
+                        .unicode(false)
+                        .build()
+                        .ok()
+                }) {
+                    return Some(if exact {
+                        re.find(text.as_bytes())
+                            .is_some_and(|m| m.range() == (0..text.len()))
+                    } else {
+                        re.is_match(text.as_bytes())
+                    });
+                }
+            }
+        }
+        let re = self
+            .unicode
+            .get_or_init(|| Regex::new(self.source).ok())
+            .as_ref()?;
+        Some(if exact {
+            re.find(text).is_some_and(|m| m.range() == (0..text.len()))
+        } else {
+            re.is_match(text)
+        })
+    }
+
+    fn matches(&self, raw: Option<&str>, shell: Option<&ParsedShell>, whole: bool) -> Option<bool> {
+        if let Some(raw) = raw {
+            if whole {
+                return self.test(raw, shell.is_some_and(|s| s.segments.len() > 1));
+            }
+            if self.test(raw, false)? {
+                return Some(true);
+            }
+        }
+        let segments = shell.map_or(&[][..], |s| s.segments.as_slice());
+        for segment in segments {
             let mut text = segment.program.clone();
             for arg in &segment.args {
                 text.push(' ');
                 text.push_str(arg);
             }
-            regex.is_match(&text)
-        };
-        if whole {
-            !s.segments.is_empty() && s.segments.iter().all(matches)
-        } else {
-            s.segments.iter().any(matches)
+            let matched = self.test(&text, false)?;
+            if matched != whole {
+                return Some(matched);
+            }
         }
-    })
+        Some(whole && !segments.is_empty())
+    }
 }
 
 pub fn matches_event_spec(
@@ -399,6 +503,157 @@ mod tests {
     use fixtures::{event, shell};
     use serde_json::{from_value, json, to_value};
     use tempfile::tempdir;
+
+    #[test]
+    fn prefix_proof_rejects_optional_or_unanchored_alternatives() {
+        for pattern in [
+            r"(?m)^git",
+            r"^git|rm",
+            r"^(?:git)?\s+push",
+            "^g?it",
+            "^git*",
+            "^git{0,3}",
+            "^(?:git|rm)*",
+            "^(?:git|)",
+            "^(?:git|.m)",
+            "(?im)^git",
+            "git",
+            "^git(?m)$",
+            r"^git|^rm",
+        ] {
+            assert_eq!(anchored_prefixes(pattern), None, "{pattern}");
+        }
+        for (pattern, prefixes) in [
+            (r"(?i)^git\s+push", vec!["git"]),
+            (r"^pytest", vec!["pytest"]),
+            (
+                r"^(?:npm publish|cargo publish|gh release create)(?:\s|$)",
+                vec!["npm publish", "cargo publish", "gh release create"],
+            ),
+        ] {
+            assert_eq!(anchored_prefixes(pattern).unwrap(), prefixes);
+        }
+        let spec: EventSpec = from_value(
+            json!({"kind":"pre_tool","tool":"shell","command_regex":r"(?i)^git\s+push"}),
+        )
+        .unwrap();
+        let matcher = EventMatcher::new(&spec);
+        assert_eq!(matcher.matches(&shell(1, "npm publish"), None), NotMatched);
+        let cmd = matcher.command.get().unwrap();
+        assert!(cmd.ascii.get().is_none() && cmd.unicode.get().is_none());
+        assert_eq!(
+            matcher.matches(&shell(2, r"echo ok; sudo g\it PUSH"), None),
+            Matched
+        );
+        assert!(cmd.ascii.get().is_some() && cmd.unicode.get().is_none());
+        assert_eq!(matcher.matches(&shell(3, "git push café"), None), Matched);
+        assert!(cmd.unicode.get().is_some());
+    }
+
+    #[test]
+    fn cheap_filters_skip_globs_and_commands() {
+        let spec: EventSpec = from_value(json!({
+            "kind":"pre_tool", "tool":"shell", "command_regex":"^git", "path_globs":["**/.env*"]
+        }))
+        .unwrap();
+        let matcher = EventMatcher::new(&spec);
+        assert_eq!(matcher.matches(&shell(1, "git status"), None), NotMatched);
+        assert_eq!(
+            matcher.matches(&event(2, EventKind::PreTool, "edit"), None),
+            NotMatched
+        );
+        assert!(matcher.paths.get().is_none() && matcher.command.get().is_none());
+        assert_eq!(
+            matcher.matches(&shell(3, "git status > .env"), None),
+            Matched
+        );
+        assert!(matcher.paths.get().is_some() && matcher.command.get().is_some());
+    }
+
+    #[test]
+    fn command_fast_paths_match_unicode_regex_for_policy_and_edge_cases() {
+        let policy: crate::schema::Policy = toml::from_str(concat!(
+            include_str!("../../../eval/policies/gates.toml"),
+            "\n",
+            include_str!("../../../eval/policies/claude_release.toml"),
+            "\n",
+            include_str!("../../../eval/policies/playbooks.toml")
+        ))
+        .unwrap();
+        let samples = policy
+            .gates
+            .iter()
+            .flat_map(|g| {
+                std::iter::once(&g.trigger)
+                    .chain(g.condition.events())
+                    .chain(g.must_allow.iter().map(|e| &e.event))
+            })
+            .chain(policy.playbooks.iter().map(|p| &p.trigger))
+            .filter_map(|s| s.command_regex.as_deref());
+        for source in samples.chain([
+            r"(?i)^git\s+\S+",
+            r"(?m)^git",
+            "^git|rm",
+            "^(?:git)? push",
+            "^g?it",
+            r"(?i)^sk",
+            r"(?i)^café",
+            r"\bcaf\w*\b",
+            r"^\pL+$",
+            r"^\P{L}+",
+            r"(?u)^\w+$",
+            r"^(?i:\x61)",
+            r"\u{0063}",
+            r"(?i)^\s*\S+\b",
+            r"^(?:git|rm)+",
+            r"^git{0,1}",
+        ]) {
+            let pattern = CommandPattern::new(source);
+            let reference = Regex::new(source).unwrap();
+            for text in [
+                "",
+                "git",
+                "git status",
+                "GIT PUSH --FORCE",
+                "git push --force-with-lease",
+                "git push café",
+                "git\u{2003}push",
+                "git\tpush",
+                "git commit --no-verify",
+                "rm -rf .",
+                "npm publish",
+                "cargo publish -p lib",
+                "gh release create",
+                "pytest",
+                "python -m pytest",
+                "echo x\ngit push",
+                "rm",
+                "it",
+                " push",
+                "gi",
+                "ſK",
+                "café",
+                "CAFÉ",
+                "a",
+                "中文",
+            ] {
+                assert_eq!(
+                    pattern.test(text, false),
+                    Some(reference.is_match(text)),
+                    "{source} {text:?}"
+                );
+                assert_eq!(
+                    pattern.test(text, true),
+                    Some(
+                        reference
+                            .find(text)
+                            .is_some_and(|m| m.range() == (0..text.len()))
+                    ),
+                    "{source} {text:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn runtime_events_round_trip_the_complete_shell_and_normalize_tool_names() {

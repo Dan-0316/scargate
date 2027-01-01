@@ -5,7 +5,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::matcher::{matches_applies_when, matches_event_spec, EventMatcher, RuntimeEvent};
+use crate::matcher::{
+    canonical_tool, matches_applies_when, matches_event_spec, EventMatcher, RuntimeEvent,
+};
 use crate::path::PathResolver;
 use crate::schema::TriState::{Matched, NotMatched, Unknown};
 use crate::schema::{
@@ -55,6 +57,31 @@ fn priority(decision: Decision) -> u8 {
         Decision::Ask => 2,
         Decision::Hint => 1,
         Decision::Allow => 0,
+    }
+}
+
+impl Policy {
+    /// Only kind and tool can rule out evidence before matching. Failed and
+    /// unobserved attempts can supersede an older successful prerequisite.
+    pub fn history_filter(&self) -> Vec<(EventKind, Option<String>)> {
+        let mut filters = Vec::new();
+        for gate in &self.gates {
+            let condition = &gate.condition;
+            for spec in condition.events() {
+                filters.push((spec.kind, spec.tool.as_deref().map(canonical_tool)));
+            }
+            if let Condition::RequireLatest { event, .. } | Condition::RequirePrior { event, .. } =
+                condition
+            {
+                if event.kind == EventKind::PostTool {
+                    filters.push((
+                        EventKind::PostToolFailure,
+                        event.tool.as_deref().map(canonical_tool),
+                    ));
+                }
+            }
+        }
+        filters
     }
 }
 

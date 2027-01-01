@@ -9,8 +9,8 @@ use std::time::UNIX_EPOCH;
 
 use rusqlite::{params, OptionalExtension};
 use scar_core::matcher::RuntimeEvent;
-use scar_core::playbook::{select_playbook, PlaybookStats, SelectedPlaybook};
-use scar_core::schema::{Gate, Policy};
+use scar_core::playbook::{select_playbook, select_playbook_with, PlaybookStats, SelectedPlaybook};
+use scar_core::schema::{Gate, Playbook, Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -63,6 +63,14 @@ impl EffectivePolicy {
 
     /// File provenance and applies_when are independent. Even an unconditional
     /// project playbook is ineligible for a global gate.
+    fn eligible_books(&self, gate: &Gate) -> &[Playbook] {
+        match self.gate_scope(&gate.id) {
+            Some(Scope::Global) => &self.policy.playbooks[..self.global_playbooks],
+            Some(Scope::Project) => &self.policy.playbooks,
+            None => &[],
+        }
+    }
+
     pub fn select_playbook(
         &self,
         stats: &HashMap<String, PlaybookStats>,
@@ -70,11 +78,29 @@ impl EffectivePolicy {
         gate: &Gate,
         cwd: &Path,
     ) -> Option<SelectedPlaybook> {
-        let books = match self.gate_scope(&gate.id)? {
-            Scope::Global => &self.policy.playbooks[..self.global_playbooks],
-            Scope::Project => &self.policy.playbooks[..],
-        };
-        select_playbook(books, stats, event, &gate.applies_when, cwd)
+        select_playbook(
+            self.eligible_books(gate),
+            stats,
+            event,
+            &gate.applies_when,
+            cwd,
+        )
+    }
+
+    pub fn select_playbook_with(
+        &self,
+        event: &RuntimeEvent,
+        gate: &Gate,
+        cwd: &Path,
+        load_stats: impl FnOnce(&[&Playbook]) -> Result<HashMap<String, PlaybookStats>, StoreError>,
+    ) -> Result<Option<&Playbook>, StoreError> {
+        select_playbook_with(
+            self.eligible_books(gate),
+            event,
+            &gate.applies_when,
+            cwd,
+            load_stats,
+        )
     }
 }
 
@@ -165,7 +191,7 @@ fn scan(dir: &Path) -> Result<Vec<Entry>, StoreError> {
         for item in fs::read_dir(folder)? {
             let item = item?;
             let path = item.path();
-            let meta = fs::symlink_metadata(&path)?;
+            let meta = item.metadata()?;
             reject_link(&path, &meta)?;
             let name = format!("{prefix}/{}", path_text(Path::new(&item.file_name()))?);
             if meta.is_dir() {
@@ -467,7 +493,14 @@ fn global_policy(dir: &Path, store: &Store) -> Result<Policy, StoreError> {
     // Bind the single cache slot to its source, even when a caller reuses a
     // Store with another policy directory. Keep home paths out of the ledger.
     let mut hash = Sha256::new();
-    hash.update(path_text(&std::path::absolute(dir)?)?.as_bytes());
+    let absolute;
+    let dir = if dir.is_absolute() {
+        dir
+    } else {
+        absolute = std::path::absolute(dir)?;
+        &absolute
+    };
+    hash.update(path_text(dir)?.as_bytes());
     hash.update(fingerprint(&files));
     let fast_fingerprint = hex(hash);
     let cached: Option<String> = store
@@ -848,12 +881,27 @@ mod tests {
             policy.select_playbook(&stats, &e, &global_gate, root.path())
         };
         assert!(pick(&effective).is_none());
+        let no_stats =
+            |_: &[&Playbook]| -> Result<_, StoreError> { panic!("unexpected stats query") };
+        assert!(effective
+            .select_playbook_with(&e, &global_gate, root.path(), no_stats)
+            .unwrap()
+            .is_none());
         write(
             global.path(),
             "playbooks/fix.toml",
             toml::to_string(&book("safe")).unwrap(),
         );
         assert_eq!(pick(&load().unwrap()).unwrap().playbook.id, "safe");
+        assert_eq!(
+            load()
+                .unwrap()
+                .select_playbook_with(&e, &global_gate, root.path(), no_stats)
+                .unwrap()
+                .unwrap()
+                .id,
+            "safe"
+        );
         write(
             &dir,
             "gates/extra.json",

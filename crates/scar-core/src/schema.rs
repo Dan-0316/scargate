@@ -325,27 +325,22 @@ impl EventSpec {
 }
 
 impl Condition {
-    fn check_events(
-        &self,
-        check: impl Fn(&EventSpec) -> Result<(), ValidationError>,
-    ) -> Result<(), ValidationError> {
-        match self {
-            Self::Match {} => Ok(()),
-            Self::Sequence { events } => events.iter().try_for_each(check),
+    pub(crate) fn events(&self) -> impl Iterator<Item = &EventSpec> {
+        let (events, extra): (&[EventSpec], _) = match self {
+            Self::Match {} => (&[], None),
+            Self::Sequence { events } => (events, None),
             Self::RequirePrior { event, invalidate_on }
             | Self::RequireLatest { event, invalidate_on } => {
-                check(event)?;
-                invalidate_on.iter().try_for_each(check)
+                (std::slice::from_ref(event), invalidate_on.as_ref())
             }
             Self::Count { event, reset_event, .. } => {
-                check(event)?;
-                reset_event.iter().try_for_each(check)
+                (std::slice::from_ref(event), reset_event.as_ref())
             }
             Self::ForbidUntil { arm_event, release_event } => {
-                check(arm_event)?;
-                check(release_event)
+                (std::slice::from_ref(arm_event), Some(release_event))
             }
-        }
+        };
+        events.iter().chain(extra)
     }
 
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -364,7 +359,7 @@ impl Condition {
             Self::ForbidUntil { arm_event, release_event } if arm_event == release_event => {
                 Err(ValidationError::IdenticalEvents)
             }
-            _ => self.check_events(EventSpec::validate),
+            _ => self.events().try_for_each(EventSpec::validate),
         }
     }
 }
@@ -407,7 +402,7 @@ impl Gate {
     pub fn validate_for(&self, caps: &ClientCapabilities) -> Result<(), ValidationError> {
         self.validate()?;
         self.trigger.check_capabilities(caps)?;
-        self.condition.check_events(|event| event.check_capabilities(caps))?;
+        self.condition.events().try_for_each(|event| event.check_capabilities(caps))?;
         for exception in &self.must_allow {
             exception.event.check_capabilities(caps)?;
         }

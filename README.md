@@ -60,24 +60,24 @@ python -m pytest -q eval/test_offline_stage0.py
 python eval/bench_latency.py
 ```
 
-Cargo reported **124 passed**, including the 16-process WAL test, with zero Clippy warnings. One Windows symlink test returned early for missing privileges. A separate CLI test exercised real NTFS junctions. Stage 0 reported **53 passed**. It uses the release binary with scripted payloads for both adapters, including five traps, three negative controls and bypass regressions. Grading checks repository contents, SQL results and Git history independently of the gate patterns. No model calls are involved.
+Cargo reported **135 passed**, including the 16-process WAL test, with zero Clippy warnings. On Windows, the path tests used NTFS junctions where native symlink creation required additional privileges. Stage 0 reported **53 passed**. It uses the release binary with scripted payloads for both adapters, including five traps, three negative controls and bypass regressions. Grading checks repository contents, SQL results and Git history independently of the gate patterns. No model calls are involved.
 
 ## Windows measurements
 
-One local run on Windows x64 build 26200, Rust 1.101.0 MSVC and Python 3.12.7. The release executable was **6,390,784 bytes (6.095 MiB)**. Each row contains 50 process launches. Times are milliseconds, using nearest-rank percentiles. **The Windows target of p50 below 15 ms was not met.**
+One local run on Windows x64 build 26200, Rust 1.101.0 MSVC and Python 3.12.7. The release executable was **6,454,784 bytes (6.156 MiB)**. Each row contains 50 process launches. Times are milliseconds, using nearest-rank percentiles. **The Windows target of p50 below 15 ms was not met.**
 
 | Case | Wall p50 | Wall p95 | Internal p50 | Internal p95 |
 |---|---:|---:|---:|---:|
-| `--version` | 14.431 | 41.713 | — | — |
-| Allow / fresh | 48.346 | 242.315 | — | — |
-| Exception / fresh | 45.584 | 153.167 | 13.124 | 19.955 |
-| Deny / fresh | 42.642 | 69.494 | 13.478 | 19.510 |
-| Allow / 1,000 | 44.491 | 67.440 | — | — |
-| Exception / 1,000 | 41.440 | 67.731 | 12.113 | 16.371 |
-| Deny / 1,000 | 52.284 | 146.395 | 18.605 | 31.015 |
-| Latest-check denial / 1,000 | 40.537 | 146.338 | 12.949 | 18.710 |
+| `--version` | 20.604 | 47.527 | — | — |
+| Allow / fresh | 36.060 | 60.198 | — | — |
+| Exception / fresh | 33.815 | 43.520 | 8.125 | 11.634 |
+| Deny / fresh | 35.450 | 46.071 | 8.272 | 12.144 |
+| Allow / 1,000 | 33.616 | 71.483 | — | — |
+| Exception / 1,000 | 36.490 | 49.050 | 8.382 | 14.330 |
+| Deny / 1,000 | 36.072 | 50.456 | 8.504 | 13.299 |
+| Latest-check denial / 1,000 | 35.826 | 46.619 | 9.502 | 13.204 |
 
-On the same machine before these changes, the 1,000-row allow measured 41.341 ms at p50. Internal p50 for a denied `.env` write with 1,000 rows fell from 26.203 to 18.605 ms. The two runs show no uniform wall-time improvement.
+Compared with the same benchmark on commit `043eb16`, internal p50 for a denied `.env` write with 1,000 initial events fell from 17.963 to 8.504 ms. Ordinary allows in that session went from 40.885 to 33.616 ms at wall p50 and from 60.933 to 71.483 ms at wall p95. The `--version` p50 also changed, from 18.451 to 20.604 ms. These are individual runs on one machine.
 
 Wall time covers process launch through exit, including input and output. `--version` is a startup reference. Internal time comes from `interventions.elapsed_us` and ends before persistence. Ordinary allows create no intervention, so their internal times are unavailable.
 

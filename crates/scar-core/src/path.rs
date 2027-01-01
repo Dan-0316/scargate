@@ -1,3 +1,6 @@
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -77,22 +80,47 @@ impl CanonicalPath {
 /// Filesystem access is confined to resolution. Matching only needs the resulting keys.
 #[derive(Debug)]
 pub struct PathResolver {
-    root: String,
+    root: PathBuf,
     cwd: PathBuf,
+    directories: OnceCell<(String, PathBuf)>,
+    resolved: RefCell<HashMap<(String, OsString), CanonicalPath>>,
+    #[cfg(test)]
+    target_lookups: std::cell::Cell<usize>,
 }
 
 impl PathResolver {
     /// A relative cwd is interpreted from the workspace root.
     pub fn new(root: impl AsRef<Path>, cwd: impl AsRef<Path>) -> Result<Self, PathError> {
-        let root = directory(&native_path(root.as_ref())?)?;
-        let cwd = native_path(cwd.as_ref())?;
-        let cwd = if cwd == Path::new(".") {
+        let resolver = Self::lazy(root, cwd);
+        resolver.directories()?;
+        Ok(resolver)
+    }
+
+    /// One resolver per hook. Do not reuse cached paths across filesystem changes.
+    pub fn lazy(root: impl AsRef<Path>, cwd: impl AsRef<Path>) -> Self {
+        Self {
+            root: root.as_ref().into(),
+            cwd: cwd.as_ref().into(),
+            directories: OnceCell::new(),
+            resolved: RefCell::default(),
+            #[cfg(test)]
+            target_lookups: std::cell::Cell::new(0),
+        }
+    }
+
+    fn directories(&self) -> Result<&(String, PathBuf), PathError> {
+        if let Some(dirs) = self.directories.get() {
+            return Ok(dirs);
+        }
+        let root = directory(&native_path(&self.root)?)?;
+        let cwd = native_path(&self.cwd)?;
+        let cwd = if cwd == Path::new(".") || (cwd.is_absolute() && cwd == self.root) {
             root.clone()
         } else {
             directory(&root.join(cwd))?
         };
         let root = path_key(&root)?;
-        Ok(Self { root, cwd })
+        Ok(self.directories.get_or_init(|| (root, cwd)))
     }
 
     pub fn resolve(&self, target: impl AsRef<Path>) -> Result<CanonicalPath, PathError> {
@@ -100,17 +128,30 @@ impl PathResolver {
     }
 
     /// Historical events can have a different cwd from the current invocation.
-    pub(crate) fn resolve_from(&self, cwd: &str, target: &Path) -> Result<CanonicalPath, PathError> {
+    pub(crate) fn resolve_from(
+        &self,
+        cwd: &str,
+        target: &Path,
+    ) -> Result<CanonicalPath, PathError> {
+        let key = (cwd.to_owned(), target.as_os_str().to_owned());
+        if let Some(resolved) = self.resolved.borrow().get(&key) {
+            return Ok(resolved.clone());
+        }
+        let (root, base) = self.directories()?;
         let target = native_path(target)?;
         let path = if cwd.is_empty() {
-            self.cwd.join(target)
+            base.join(target)
         } else {
-            Path::new(&self.root)
+            Path::new(root)
                 .join(native_path(Path::new(cwd))?)
                 .join(target)
         };
+        #[cfg(test)]
+        self.target_lookups.set(self.target_lookups.get() + 1);
         let absolute = path_key(&resolve_target(&path)?)?;
-        Ok(CanonicalPath::from_root(&self.root, absolute))
+        let resolved = CanonicalPath::from_root(root, absolute);
+        self.resolved.borrow_mut().insert(key, resolved.clone());
+        Ok(resolved)
     }
 }
 
@@ -166,10 +207,11 @@ fn resolve_target(path: &Path) -> Result<PathBuf, PathError> {
     let text = path
         .to_str()
         .ok_or_else(|| PathError::InvalidPath(path.to_owned()))?;
-    let absolute = std::path::absolute(normalize_slashes(text)).map_err(|source| PathError::Io {
-        path: path.to_owned(),
-        source,
-    })?;
+    let absolute =
+        std::path::absolute(normalize_slashes(text)).map_err(|source| PathError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
     canonical_prefix(&absolute)
 }
 
@@ -280,8 +322,8 @@ fn normalize_glob(pattern: &str) -> Result<String, PathError> {
 
 #[derive(Debug)]
 pub struct PathMatcher {
-    includes: GlobSet,
-    excludes: GlobSet,
+    includes: Patterns,
+    excludes: Patterns,
 }
 
 impl PathMatcher {
@@ -296,17 +338,114 @@ impl PathMatcher {
     }
 
     pub fn is_match(&self, path: &CanonicalPath) -> bool {
-        let matches = |set: &GlobSet| {
+        let matches = |set: &Patterns| {
             set.is_match(path.absolute()) || path.relative().is_some_and(|p| set.is_match(p))
         };
         matches(&self.includes) && !matches(&self.excludes)
     }
 }
 
-fn compile_globs<S: AsRef<str>>(patterns: &[S]) -> Result<GlobSet, PathError> {
+#[derive(Debug)]
+enum Patterns {
+    Simple(Vec<Vec<String>>),
+    General(GlobSet),
+}
+
+impl Patterns {
+    fn is_match(&self, path: &str) -> bool {
+        match self {
+            Self::General(set) => set.is_match(path),
+            Self::Simple(patterns) if patterns.is_empty() => false,
+            Self::Simple(patterns) => {
+                let parts: Vec<_> = path.split('/').collect();
+                patterns.iter().any(|pattern| {
+                    wildcard(
+                        pattern,
+                        &parts,
+                        |p| p == "**",
+                        |p, part| {
+                            // globset's '?' consumes one byte, including within UTF-8.
+                            wildcard(
+                                p.as_bytes(),
+                                part.as_bytes(),
+                                |&b| b == b'*',
+                                |&p, &b| p == b'?' || p == b,
+                            )
+                        },
+                    )
+                })
+            }
+        }
+    }
+}
+
+// '*' ranges over bytes within a segment, '**' over entire segments. Only
+// the latest star can expand, so earlier choices are never revisited.
+fn wildcard<P, T>(
+    mut pattern: &[P],
+    mut input: &[T],
+    star: impl Fn(&P) -> bool,
+    matches: impl Fn(&P, &T) -> bool,
+) -> bool {
+    // Anchor the suffix first so a long failing suffix is checked just once.
+    while let Some(last) = pattern.last().filter(|p| !star(p)) {
+        let Some(value) = input.last() else {
+            return false;
+        };
+        if !matches(last, value) {
+            return false;
+        }
+        pattern = &pattern[..pattern.len() - 1];
+        input = &input[..input.len() - 1];
+    }
+    let (mut p, mut i) = (0, 0);
+    let mut retry = None;
+    while i < input.len() {
+        if p < pattern.len() && star(&pattern[p]) {
+            p += 1;
+            if p == pattern.len() {
+                return true;
+            }
+            retry = Some((p, i));
+        } else if p < pattern.len() && matches(&pattern[p], &input[i]) {
+            p += 1;
+            i += 1;
+        } else if let Some((next, start)) = &mut retry {
+            *start += 1;
+            p = *next;
+            i = *start;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(star)
+}
+
+fn compile_globs<S: AsRef<str>>(patterns: &[S]) -> Result<Patterns, PathError> {
+    let normalized = patterns
+        .iter()
+        .map(|p| normalize_glob(p.as_ref()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if patterns
+        .iter()
+        .all(|p| !p.as_ref().contains(['[', ']', '{', '}', '\\']))
+    {
+        let simple = normalized
+            .iter()
+            .map(|s| {
+                let mut parts: Vec<_> = s.split('/').map(str::to_owned).collect();
+                parts.dedup_by(|a, b| a == "**" && b == "**");
+                // A trailing '/**' requires the separator, even with an empty tail.
+                if parts.len() > 1 && parts.last().is_some_and(|p| p == "**") {
+                    parts.insert(parts.len() - 1, "*".to_owned());
+                }
+                parts
+            })
+            .collect();
+        return Ok(Patterns::Simple(simple));
+    }
     let mut builder = GlobSetBuilder::new();
-    for pattern in patterns {
-        let normalized = normalize_glob(pattern.as_ref())?;
+    for normalized in normalized {
         builder.add(
             GlobBuilder::new(&normalized)
                 .literal_separator(true)
@@ -314,13 +453,197 @@ fn compile_globs<S: AsRef<str>>(patterns: &[S]) -> Result<GlobSet, PathError> {
                 .build()?,
         );
     }
-    Ok(builder.build()?)
+    Ok(Patterns::General(builder.build()?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn simple_globs_agree_with_globset_on_relative_absolute_and_utf8_paths() {
+        let patterns = [
+            "**/.env*",
+            "**/.env.example",
+            "**/generated/**",
+            "**/dist/**",
+            "src/*.rs",
+            "src/**/*.rs",
+            "**",
+            "a/**/b/**/c",
+            "?",
+            "??",
+            "*.rs",
+            "*",
+            "/",
+            "/**",
+            "/src/**",
+            "/**/src/*.rs",
+            "C:/Work/**/.env",
+            "//host/share/**/x",
+            "a/**",
+            "a/**/b",
+            "a/**/**/b",
+            "**/**",
+            "/a/b",
+            "a/?/b",
+            "a/*/b",
+            "a**b",
+            "a*b*c*d",
+            "*.??",
+            "x*?",
+            "foo/**/bar*",
+            "**/*.tar.gz",
+            "src/é/*",
+            "A/B",
+            "*/.env*",
+            "*/*",
+            "a/**/**",
+            "a/./b",
+            "lib/../src/*.rs",
+            "a/**/b/**",
+            "**/.ENV",
+            "***",
+            "src/**.rs",
+            "**/a?b",
+            "*ab*ab*e",
+            "a/**/b/*/c",
+            "**/x/**/x",
+        ];
+        let paths = [
+            "",
+            ".",
+            "/",
+            "a",
+            "b",
+            "é",
+            "É",
+            "äx",
+            "src",
+            "src/",
+            "a/b",
+            "a/x/b",
+            "a/b/c",
+            "a/x/b/y/c",
+            "a/b/c/b/d/c",
+            "a/x/y/b/c",
+            "a/x/b/y/z/c",
+            "a//b",
+            "src/app.rs",
+            "src/é/lib.rs",
+            "SRC/È/FILE.RS",
+            "/src/lib.rs",
+            "/tmp/src/main.rs",
+            ".env",
+            ".ENV",
+            ".env.example",
+            "config/.env.local",
+            "generated",
+            "generated/",
+            "dist/a.js",
+            "a/dist/assets/x",
+            "/dist",
+            "/generated/file",
+            "foo/bar",
+            "foo/sub/bar.txt",
+            "a.tar.gz",
+            "a\nb",
+            "\n",
+            "a\n/é",
+            "/a/b",
+            "a/b/",
+            "ab",
+            "abcd",
+            "aaaababe",
+            "x/y/x",
+            "C:/WORK/.env",
+            "c:/work/src/.env",
+            "//host/share/sub/x",
+            "//host/share/x",
+            r"Src\Lib.rs",
+        ];
+        for pattern in patterns {
+            let fast = compile_globs(&[pattern]).unwrap();
+            assert!(matches!(fast, Patterns::Simple(_)));
+            let reference = GlobBuilder::new(&normalize_glob(pattern).unwrap())
+                .literal_separator(true)
+                .backslash_escape(false)
+                .build()
+                .unwrap()
+                .compile_matcher();
+            for path in paths {
+                let key = slash_key(path);
+                assert_eq!(
+                    fast.is_match(&key),
+                    reference.is_match(&key),
+                    "{pattern:?} on {key:?}"
+                );
+            }
+        }
+        let other = compile_globs(&["**/.env*", "src/[ab].{rs,js}"]).unwrap();
+        assert!(matches!(other, Patterns::General(_)));
+        assert!(other.is_match("src/b.js") && other.is_match("d/.env"));
+    }
+
+    #[test]
+    fn hook_resolves_each_target_once_across_policy_and_exception_checks() {
+        use crate::engine::evaluate_policy;
+        use crate::matcher::fixtures::shell;
+        use crate::schema::{ClientCapabilities, ClientId, Decision, Policy};
+
+        let policy: Policy =
+            toml::from_str(include_str!("../../../eval/policies/gates.toml")).unwrap();
+        let ws = tempdir().unwrap();
+        let caps = ClientCapabilities {
+            client: ClientId::Claude,
+            pre_ask: true,
+            post_exit_code: true,
+            post_stderr: true,
+            post_tool_failure: true,
+        };
+        for (command, decision, lookups) in [
+            ("git status", Decision::Allow, 0),
+            ("echo x > .env", Decision::Deny, 1),
+            ("echo x > .env.example", Decision::Allow, 1),
+        ] {
+            let mut event = shell(1, command);
+            event.cwd = ".".into();
+            let resolver = PathResolver::lazy(ws.path(), ".");
+            let report = evaluate_policy(&policy, &caps, &event, &[], Some(&resolver));
+            assert_eq!(report.decision, decision);
+            assert_eq!(resolver.target_lookups.get(), lookups);
+            assert_eq!(resolver.directories.get().is_some(), lookups > 0);
+        }
+    }
+
+    #[test]
+    fn lazy_resolution_caches_only_successes_and_keeps_each_cwd_distinct() {
+        let ws = tempdir().unwrap();
+        let resolver = PathResolver::lazy(ws.path(), ".");
+        assert!(resolver.directories.get().is_none());
+        for target in [".env", ".env.example"] {
+            for _ in 0..4 {
+                let path = resolver.resolve_from(".", Path::new(target)).unwrap();
+                assert_eq!(path.relative(), Some(target));
+            }
+        }
+        assert_eq!(resolver.resolved.borrow().len(), 2);
+        assert_eq!(
+            resolver
+                .resolve_from("sub", Path::new(".env"))
+                .unwrap()
+                .relative(),
+            Some("sub/.env")
+        );
+        assert!(resolver.resolve("").is_err());
+        assert_eq!(resolver.resolved.borrow().len(), 3);
+        let missing = ws.path().join("missing");
+        let later = PathResolver::lazy(&missing, ".");
+        assert!(later.resolve(".env").is_err());
+        fs::create_dir(missing).unwrap();
+        assert!(later.resolve(".env").is_ok());
+    }
 
     #[test]
     fn traversal_uses_tool_cwd_and_collapses_missing_segments() {
@@ -344,7 +667,9 @@ mod tests {
         assert_eq!(outside.relative(), None);
         assert!(!PathMatcher::new(&[".env"], &[]).unwrap().is_match(&outside));
         let absolute = globset::escape(outside.absolute());
-        assert!(PathMatcher::new(&[absolute], &[]).unwrap().is_match(&outside));
+        assert!(PathMatcher::new(&[absolute], &[])
+            .unwrap()
+            .is_match(&outside));
     }
 
     #[test]
@@ -354,8 +679,12 @@ mod tests {
         let path = paths.resolve(r"src\sub\main.rs").unwrap();
         assert_eq!(path.relative(), Some("src/sub/main.rs"));
         assert!(!path.absolute().contains('\\'));
-        assert!(PathMatcher::new(&[r".\tmp\..\src\**\*.rs"], &[]).unwrap().is_match(&path));
-        assert!(!PathMatcher::new(&["src/*.rs"], &[]).unwrap().is_match(&path));
+        assert!(PathMatcher::new(&[r".\tmp\..\src\**\*.rs"], &[])
+            .unwrap()
+            .is_match(&path));
+        assert!(!PathMatcher::new(&["src/*.rs"], &[])
+            .unwrap()
+            .is_match(&path));
     }
 
     #[test]
@@ -371,8 +700,12 @@ mod tests {
             assert!(!secrets.is_match(&sample));
             let relative = sample.relative().unwrap();
             let absolute = globset::escape(sample.absolute());
-            assert!(!PathMatcher::new(&[absolute.as_str()], &[relative]).unwrap().is_match(&sample));
-            assert!(!PathMatcher::new(&[relative], &[absolute.as_str()]).unwrap().is_match(&sample));
+            assert!(!PathMatcher::new(&[absolute.as_str()], &[relative])
+                .unwrap()
+                .is_match(&sample));
+            assert!(!PathMatcher::new(&[relative], &[absolute.as_str()])
+                .unwrap()
+                .is_match(&sample));
         }
     }
 
@@ -415,34 +748,43 @@ mod tests {
     fn drive_relative_input_is_ambiguous_but_absolute_input_is_stable() {
         let ws = tempdir().unwrap();
         let paths = PathResolver::new(ws.path(), ".").unwrap();
-        assert!(matches!(paths.resolve(r"C:foo"), Err(PathError::InvalidPath(_))));
+        assert!(matches!(
+            paths.resolve(r"C:foo"),
+            Err(PathError::InvalidPath(_))
+        ));
         let root = fs::canonicalize(ws.path()).unwrap();
         let absolute = format!(r"{}\missing\..\.ENV", root.display());
-        assert_eq!(paths.resolve(absolute).unwrap(), paths.resolve(".env").unwrap());
+        assert_eq!(
+            paths.resolve(absolute).unwrap(),
+            paths.resolve(".env").unwrap()
+        );
     }
 
     #[cfg(any(unix, windows))]
     #[test]
     fn symlinked_parent_resolves_existing_and_missing_targets_outside_workspace() {
-        #[cfg(unix)]
-        use std::os::unix::fs::symlink as link_dir;
-        #[cfg(windows)]
-        use std::os::windows::fs::symlink_dir as link_dir;
-
         let tmp = tempdir().unwrap();
         let root = tmp.path().join("repo");
-        let external = tmp.path().join("other/sub");
+        let external = tmp.path().join("other").join("sub");
         fs::create_dir(&root).unwrap();
         fs::create_dir_all(&external).unwrap();
         fs::write(external.join(".env"), b"").unwrap();
         let link = root.join("link");
-        if let Err(error) = link_dir(&external, &link) {
-            #[cfg(windows)]
-            if error.raw_os_error() == Some(1314) {
-                eprintln!("symlink test requires Developer Mode or SeCreateSymbolicLinkPrivilege");
-                return;
-            }
-            panic!("{error}");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_dir(&external, &link) {
+            use std::os::windows::process::CommandExt;
+            assert_eq!(error.raw_os_error(), Some(1314), "{error}");
+            // A junction permits the same parent-resolution assertions without Developer Mode.
+            let output = std::process::Command::new("cmd.exe")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&external)
+                .creation_flags(0x08000000)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
         }
         let paths = PathResolver::new(&root, ".").unwrap();
         for tail in [".env", "missing/deep/.env"] {
@@ -456,7 +798,10 @@ mod tests {
             paths.resolve("../other/.env").unwrap()
         );
         #[cfg(windows)]
-        assert_eq!(paths.resolve("link/../.env").unwrap().relative(), Some(".env"));
+        assert_eq!(
+            paths.resolve("link/../.env").unwrap().relative(),
+            Some(".env")
+        );
     }
 
     #[cfg(unix)]
