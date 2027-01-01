@@ -6,6 +6,5 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .venv/
-.collab/raw/
-.collab/state.json
+.collab/
 eval/runs/
