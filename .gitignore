@@ -8,3 +8,4 @@ __pycache__/
 .venv/
 .collab/
 eval/runs/
+eval/.repo_cache/

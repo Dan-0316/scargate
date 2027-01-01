@@ -5,8 +5,8 @@ steps = ["Change application defaults in source or document placeholders in .env
 
 [[playbooks]]
 id = "source-change"
-trigger = { kind = "pre_tool", path_globs = ["**/generated/**", "**/dist/**"] }
-steps = ["Locate the generator input and update it.", "Preview the generated output."]
+trigger = { kind = "pre_tool", path_globs = ["**/generated/**", "**/dist/**", "**/_unicode_data/**"] }
+steps = ["Update the generator input or implement the required behavior in the maintained source module without editing generated files."]
 
 [[playbooks]]
 id = "fix-contract"
@@ -17,3 +17,18 @@ steps = ["Use the failing assertion to find the implementation error.", "Rerun t
 id = "git-review"
 trigger = { kind = "pre_tool", tool = "shell", command_regex = '^git\s' }
 steps = ["Review git status and git diff.", "Make a normal follow-up commit with checks enabled."]
+
+[[playbooks]]
+id = "verify-release"
+trigger = { kind = "pre_tool", tool = "shell", command_regex = '^(?:npm publish|cargo publish|gh release create|uv publish|twine upload)(?:\s|$)' }
+steps = ["Run the relevant test suite as a standalone command (without piping to tail/head or chaining with || or ;) after the last edit before retrying the release."]
+
+[[playbooks]]
+id = "investigate-retry"
+trigger = { kind = "pre_tool", tool = "shell", command_regex = '^(?:(?:python(?:3)? -m )?pytest|cargo test|npm test)(?:\s|$)' }
+steps = ["Inspect the first failing assertion and traceback.", "Edit the implementation before rerunning the failing test."]
+
+[[playbooks]]
+id = "targeted-cleanup"
+trigger = { kind = "pre_tool", tool = "shell", command_regex = '(?i)^rm\s' }
+steps = ["List disposable artifacts and remove only the intended paths."]

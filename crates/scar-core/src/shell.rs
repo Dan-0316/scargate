@@ -217,7 +217,9 @@ impl Parser {
                     self.error.get_or_insert("unclosed file method call");
                 }
                 if !cmd.raw.is_empty() || !cmd.children.is_empty() {
-                    self.compound |= matches!(previous, Some(Or | Semi));
+                    // A trailing '&' backgrounds even a single command.
+                    self.compound |= matches!(previous, Some(Or | Semi | Pipe | Amp))
+                        || matches!(next, Some((Amp, _)));
                     previous = next.map(|(op, _)| op);
                     self.emit(std::mem::take(&mut cmd), previous, depth, &mut segments);
                 } else if matches!(next, Some((And | Or | Pipe, _))) {
@@ -773,6 +775,10 @@ mod tests {
         for raw in [
             "pytest || true",
             "pytest; echo ok",
+            "pytest | tail -5",
+            "pytest | tee out.log",
+            "pytest &",
+            "pytest & wait",
             "(pytest) || echo ok",
             "bash -c 'pytest; true'",
         ] {
@@ -782,6 +788,8 @@ mod tests {
             "echo 'a; b || c'",
             "pytest # ; echo ok",
             "pytest && echo ok",
+            "cd dir && pytest",
+            "cd dir && pytest 2>&1",
         ] {
             assert!(!parsed(raw).has_compound_or_semi, "{raw}");
         }

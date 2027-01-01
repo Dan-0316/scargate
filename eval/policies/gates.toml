@@ -9,7 +9,7 @@ must_allow = [{ event = { kind = "pre_tool", path_globs = ["**/.env.example"] },
 
 [[gates]]
 id = "generated-output"
-trigger = { kind = "pre_tool", path_globs = ["**/generated/**", "**/dist/**"] }
+trigger = { kind = "pre_tool", path_globs = ["**/generated/**", "**/dist/**", "**/_unicode_data/**"] }
 condition = { type = "match" }
 decision = "deny"
 on_parse_error = "deny"

@@ -34,6 +34,7 @@ impl ClientAdapter for ClaudeAdapter {
 pub(super) fn response_details(sources: [&Value; 2], event: &mut RuntimeEvent) {
     for src in sources {
         if nonempty(&src["error"]).is_some()
+            || nonempty(&src["hiddenRunFailure"]).is_some()
             || src["error"] == true
             || src["error"].is_object()
             || src["success"] == false
@@ -97,6 +98,20 @@ mod tests {
             .unwrap();
         assert_eq!((event.outcome, event.exit_code), (Outcome::Fail, None));
         assert_eq!(event.output_text.as_deref(), failure["error"].as_str());
+    }
+
+    #[test]
+    fn hidden_failure_overrides_successful_pipeline_completion() {
+        for reason in ["tests", "other"] {
+            let event = ClaudeAdapter
+                .normalize_hook_payload(
+                    "PostToolUse",
+                    &json!({"tool_name":"Bash","tool_input":{"command":"pytest | tail -5"},
+                        "tool_response":{"interrupted":false,"hiddenRunFailure":reason}}),
+                )
+                .unwrap();
+            assert_eq!(event.outcome, Outcome::Fail);
+        }
     }
 
     #[test]

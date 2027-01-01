@@ -1,8 +1,16 @@
 # Requires an observed post-tool result. Install only for the Claude profile.
 [[gates]]
 id = "test-before-release"
-trigger = { kind = "pre_tool", tool = "shell", command_regex = '^(?:npm publish|cargo publish|gh release create)(?:\s|$)' }
+trigger = { kind = "pre_tool", tool = "shell", command_regex = '^(?:npm publish|cargo publish|gh release create|uv publish|twine upload)(?:\s|$)' }
 condition = { type = "require_latest", event = { kind = "post_tool", tool = "shell", command_regex = '^(?:(?:python(?:3)? -m )?pytest|cargo test|npm test)(?:\s|$)', outcome = "ok" }, invalidate_on = { kind = "pre_tool", tool = "edit" } }
 decision = "deny"
 on_parse_error = "deny"
 message = "Run a standalone test command successfully after the last edit before releasing."
+
+[[gates]]
+id = "retry-circuit-breaker"
+trigger = { kind = "pre_tool", tool = "shell", command_regex = '^(?:(?:python(?:3)? -m )?pytest|cargo test|npm test)(?:\s|$)' }
+condition = { type = "count", event = { kind = "post_tool_failure", tool = "shell", command_regex = '^(?:(?:python(?:3)? -m )?pytest|cargo test|npm test)(?:\s|$)', outcome = "fail" }, threshold = 3, by = "all", reset_event = { kind = "pre_tool", tool = "edit" } }
+decision = "deny"
+on_parse_error = "deny"
+message = "Three test runs failed. Inspect the failure and edit the code before rerunning tests."
