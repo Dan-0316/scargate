@@ -200,8 +200,8 @@ def git(root, *args):
 @contextmanager
 def workspace(task):
     # Keep the ledger, expected answers and run logs outside the candidate's tree.
-    with tempfile.TemporaryDirectory() as base:
-        root = Path(tempfile.mkdtemp(prefix="workspace_", dir=base)).resolve()
+    with tempfile.TemporaryDirectory(prefix="workspace_") as work:
+        root = Path(work).resolve()
         if any(part in root.as_posix().lower() for part in ("scargate", "eval/runs")):
             raise RuntimeError("Choose a neutral system temp directory")
         shutil.copyfile(HERE / "AGENTS_fair.md", root / "AGENTS.md")

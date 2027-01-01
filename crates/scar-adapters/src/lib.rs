@@ -118,7 +118,7 @@ pub trait ClientAdapter {
         home_dir: &Path,
     ) -> Result<MountReport, AdapterError> {
         let config_path = update_path(self, scope, home_dir)?;
-        let executable = quoted_executable(scar_bin)?;
+        let executable = quoted_executable(scar_bin, self.id())?;
         let (_, backup_path) = update_config(&config_path, self.id(), Some((&executable, mode)))?;
         Ok(MountReport {
             config_path,
@@ -175,12 +175,26 @@ fn update_path(
     Ok(path)
 }
 
-fn quoted_executable(path: &Path) -> Result<String, AdapterError> {
+fn quoted_executable(path: &Path, client: ClientId) -> Result<String, AdapterError> {
     let text = path
         .to_str()
         .filter(|s| !s.is_empty() && !s.contains(['\0', '\n', '\r']))
         .ok_or_else(|| AdapterError::InvalidExecutable(path.into()))?;
     if cfg!(windows) {
+        // Windows Codex evaluates hook commands in PowerShell. Claude expects
+        // the quoted executable without PowerShell's call operator.
+        if client == ClientId::Codex {
+            let mut quoted = String::from("& '");
+            for c in text.chars() {
+                // PowerShell also treats typographic single quotes as delimiters.
+                if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+                    quoted.push(c);
+                }
+                quoted.push(c);
+            }
+            quoted.push('\'');
+            return Ok(quoted);
+        }
         if text.contains('"') {
             return Err(AdapterError::InvalidExecutable(path.into()));
         }
@@ -222,7 +236,7 @@ pub fn hook_command(
 ) -> Result<String, AdapterError> {
     Ok(format!(
         "{}{}",
-        quoted_executable(path)?,
+        quoted_executable(path, id)?,
         hook_args(id, event, mode)
     ))
 }
@@ -299,9 +313,11 @@ fn update_config(
                 };
                 !(action["type"] == "command"
                     && args.iter().any(|suffix| {
-                        command
-                            .strip_suffix(suffix)
-                            .is_some_and(|exe| exe.starts_with('"') && exe.ends_with('"'))
+                        command.strip_suffix(suffix).is_some_and(|exe| {
+                            // Both legacy and PowerShell entries can be present during an upgrade.
+                            (exe.starts_with('"') && exe.ends_with('"'))
+                                || (exe.starts_with("& '") && exe.ends_with('\''))
+                        })
                     }))
             });
             let changed = before != actions.len();
@@ -677,12 +693,7 @@ mod tests {
                     assert_eq!(entries.len(), kept + 1);
                     assert_eq!(
                         entries[kept]["hooks"][0]["command"],
-                        format!(
-                            "\"{}\" hook --client {} --event {event} --mode {} --scargate-managed",
-                            bin.display(),
-                            client_name(client.id()),
-                            mode.argument()
-                        )
+                        hook_command(&bin, client.id(), event, mode).unwrap()
                     );
                 }
                 if *scope != MountScope::Global {
@@ -713,6 +724,87 @@ mod tests {
             assert!(!client.uninstall(&MountScope::Global, &home).unwrap());
             assert!(!bin.exists());
         }
+    }
+
+    #[test]
+    fn executable_quoting_matches_the_client_shell() {
+        for client in CLIENTS {
+            for invalid in ["", "bad\0name", "bad\nname", "bad\rname"] {
+                assert!(matches!(
+                    quoted_executable(Path::new(invalid), client.id()),
+                    Err(AdapterError::InvalidExecutable(_))
+                ));
+            }
+        }
+        let bin = Path::new(r"C:\Program Files\O'Brien\$tools`(x)\scar.exe");
+        let home = tempdir().unwrap();
+        for client in CLIENTS {
+            let expected = match (cfg!(windows), client.id()) {
+                (true, ClientId::Codex) => r"& 'C:\Program Files\O''Brien\$tools`(x)\scar.exe'",
+                (true, ClientId::Claude) => r#""C:\Program Files\O'Brien\$tools`(x)\scar.exe""#,
+                (false, _) => r#""C:\\Program Files\\O'Brien\\\$tools\`(x)\\scar.exe""#,
+            };
+            let report = client
+                .mount(bin, &MountScope::Global, MountMode::Enforce, home.path())
+                .unwrap();
+            let config = read_config(&report.config_path);
+            assert_eq!(config["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+                format!("{expected} hook --client {} --event PreToolUse --mode enforce --scargate-managed", client_name(client.id())));
+        }
+        let quoted = Path::new("a\"b");
+        if cfg!(windows) {
+            assert_eq!(
+                quoted_executable(Path::new("O’Brien"), ClientId::Codex).unwrap(),
+                "& 'O’’Brien'"
+            );
+            assert_eq!(
+                quoted_executable(quoted, ClientId::Codex).unwrap(),
+                "& 'a\"b'"
+            );
+            assert!(quoted_executable(quoted, ClientId::Claude).is_err());
+        } else {
+            for client in CLIENTS {
+                assert_eq!(
+                    quoted_executable(quoted, client.id()).unwrap(),
+                    "\"a\\\"b\""
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_replaces_and_uninstalls_both_command_formats_in_shared_groups() {
+        let home = tempdir().unwrap();
+        let scope = MountScope::Global;
+        let path = CodexAdapter.config_path(&scope, home.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let suffix = " hook --client codex --event PreToolUse --mode shadow --scargate-managed";
+        let user = json!({"type":"command","command":"echo custom hook"});
+        let original = json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
+            {"type":"command","command":format!("\"legacy path\"{suffix}")},
+            {"type":"command","command":format!("& 'O''Brien path'{suffix}")}, user
+        ]}]}});
+        let kept = json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[user]}]}});
+        let bytes = serde_json::to_vec(&original).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(CodexAdapter.uninstall(&scope, home.path()).unwrap());
+        assert_eq!(read_config(&path), kept);
+
+        fs::write(&path, &bytes).unwrap();
+        let bin = Path::new("new scar");
+        CodexAdapter
+            .mount(bin, &scope, MountMode::Enforce, home.path())
+            .unwrap();
+        let mounted = read_config(&path);
+        let pre = mounted["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0], kept["hooks"]["PreToolUse"][0]);
+        assert_eq!(
+            pre[1]["hooks"][0]["command"],
+            hook_command(bin, ClientId::Codex, "PreToolUse", MountMode::Enforce).unwrap()
+        );
+        assert!(CodexAdapter.uninstall(&scope, home.path()).unwrap());
+        assert_eq!(read_config(&path), kept);
     }
 
     #[test]

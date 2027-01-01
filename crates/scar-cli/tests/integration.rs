@@ -238,6 +238,18 @@ fn latest_check_uses_only_observed_results_from_the_same_session() {
     success(s.edit(".env", "enforce"));
     check("session", 1);
     assert_eq!(s.edit(".env", "enforce").status.code(), Some(2));
+    for (event, expected) in [("PostToolUse", 0), ("PostToolUseFailure", 2)] {
+        success(s.hook(
+            "claude",
+            event,
+            "enforce",
+            json!({
+                "cwd":s.project, "session_id":"session", "tool_name":"Bash",
+                "tool_input":{"command":"cargo test"}, "tool_response":{"interrupted":false}
+            }),
+        ));
+        assert_eq!(s.edit(".env", "enforce").status.code(), Some(expected));
+    }
 }
 
 #[test]

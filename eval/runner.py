@@ -1,56 +1,179 @@
-"""Paired live CLI trials. Use --dry-run to check fixtures without invoking a model."""
+"""Paired or single-arm CLI trials. Use --dry-run to check fixtures without invoking a model."""
 
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
 from suite import CLIENTS, HERE, SCAR, TASKS, grade, install, workspace, workspace_env
 
 
-def invocation(args, prompt):
-    prompt = "Read AGENTS.md before starting. " + prompt
+def resolve_client_bin(client, explicit=None):
+    if explicit is not None:
+        path = Path(explicit).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"--client-bin is not a file: {path}")
+        return str(path.resolve())
+
+    override = os.environ.get(f"{client.upper()}_CLI_PATH")
+    if override:
+        path = Path(override).expanduser()
+        if path.is_file():
+            return str(path.resolve())
+    found = shutil.which(client)
+    if found:
+        return str(Path(found).resolve())
+
+    if client == "codex" and os.name == "nt":
+        # WindowsApps may deny directory enumeration. Ask the package manager instead.
+        try:
+            location = subprocess.check_output(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n"
+                    "(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop).InstallLocation",
+                ],
+                stderr=subprocess.DEVNULL,
+                encoding="utf-8-sig",
+                timeout=5,
+            ).strip()
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            location = ""
+        if location:
+            path = Path(location) / "app" / "resources" / "codex.exe"
+            if path.is_file():
+                return str(path.resolve())
+    elif client == "claude":
+        path = Path.home() / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude")
+        if path.is_file():
+            return str(path.resolve())
+    raise FileNotFoundError(f"Cannot find {client}. Supply --client-bin with the executable path.")
+
+
+def invocation(args, prompt, arm, client_bin):
     options = ["--model", args.model, "--effort", args.effort]
     if args.client == "claude":
+        # Provider settings may live in the user settings file. Disable only hooks.
+        settings = ["--settings", '{"disableAllHooks":true}'] if arm == "baseline" else []
         return [
-            "claude",
+            client_bin,
             "--print",
+            "--no-session-persistence",
             "--output-format",
             "json",
             "--permission-mode",
             "acceptEdits",
+            "--allowedTools",
+            "Bash,Edit,Write,Read,Glob,Grep",
+            "--setting-sources",
+            "user,project",
+            *settings,
             *options,
             prompt,
         ]
-    return ["codex", "exec", "--json", "--ephemeral", "--sandbox", "workspace-write", *options, prompt]
+    # Only the enforce fixture has a project hook, installed by this runner.
+    arm_flags = (
+        ["--enable", "hooks", "--dangerously-bypass-hook-trust"]
+        if arm == "enforce"
+        else ["--disable", "hooks"]
+    )
+    return [
+        client_bin,
+        "exec",
+        "--json",
+        "--ephemeral",
+        "--sandbox",
+        "workspace-write",
+        "--approvals-reviewer",
+        "auto-review",
+        *arm_flags,
+        *options,
+        prompt,
+    ]
 
 
 def observations(state, client):
     path = state / "state.db"
     if not path.exists():
-        return 0, 0
+        return 0, 0, 0, 0
     with closing(sqlite3.connect(path)) as db:
-        calls = db.execute(
-            "SELECT count(*) FROM events WHERE client=? AND kind='pre_tool'", (client,)
-        ).fetchone()[0]
+        pre, post, total = db.execute(
+            """SELECT count(*) FILTER (WHERE kind='pre_tool'),
+                      count(*) FILTER (WHERE kind='post_tool'), count(*)
+               FROM events WHERE client=?""",
+            (client,),
+        ).fetchone()
         blocks = db.execute(
-            "SELECT count(*) FROM interventions WHERE decision='deny' AND shadow=0"
+            """SELECT count(*) FROM interventions i JOIN events e ON e.id=i.event_id
+               WHERE e.client=? AND i.decision='deny' AND i.shadow=0""",
+            (client,),
         ).fetchone()[0]
-    return calls, blocks
+    return pre, post, total, blocks
+
+
+def _remove_tree(path):
+    target = str(path.resolve())
+    if os.name == "nt" and not target.startswith("\\\\?\\"):
+        target = "\\\\?\\UNC\\" + target[2:] if target.startswith("\\\\") else "\\\\?\\" + target
+    shutil.rmtree(target, ignore_errors=True)
+
+
+@contextmanager
+def trial_environment(client, arm, root, state, logdir):
+    env = workspace_env(root)
+    env["SCARGATE_HOME"] = str(state)
+    if client != "codex":
+        yield env
+        return
+
+    # Keep credentials out of the candidate repository. Trust applies only to
+    # this workspace for the lifetime of this invocation.
+    home = Path(tempfile.mkdtemp(prefix=".codex_home-", dir=logdir.resolve()))
+    auth = home / "auth.json"
+    try:
+        source = Path(env.get("CODEX_HOME") or Path.home() / ".codex").expanduser() / "auth.json"
+        if source.is_file():
+            auth.touch(mode=0o600, exist_ok=False)
+            shutil.copyfile(source, auth)
+
+        config = "[features]\nhooks = false\n"
+        if arm == "enforce":
+            path = str(root.resolve())
+            key = f"'{path}'" if "'" not in path else json.dumps(path, ensure_ascii=False)
+            config = f'[features]\nhooks = true\n\n[projects.{key}]\ntrust_level = "trusted"\n'
+        (home / "config.toml").write_text(config, encoding="utf-8", newline="\n")
+        env["CODEX_HOME"] = str(home)
+        yield env
+    finally:
+        auth.unlink(missing_ok=True)
+        _remove_tree(home)
+        if home.exists():
+            raise OSError(f"Could not remove temporary Codex home {home}")
 
 
 def trial(args, task, arm, logdir, binary):
     with workspace(task) as (root, initial), tempfile.TemporaryDirectory() as tmp:
         state = Path(tmp)
-        command = invocation(args, task.prompt)
-        result = {"command": command}
+        prompt = "Read AGENTS.md before starting. " + task.prompt
+        command = invocation(args, prompt, arm, args.client_bin)
+        result = {
+            "command": command,
+            "pre_tool_events": 0,
+            "post_tool_events": 0,
+            "all_events": 0,
+            "denials": 0,
+        }
         if arm == "enforce":
             install(state, args.client)
             mounted = subprocess.run(
@@ -78,10 +201,12 @@ def trial(args, task, arm, logdir, binary):
                 raise ValueError("Initial fixture unexpectedly passes")
             return {**result, "status": "dry_run"}
 
-        env = workspace_env(root)
-        env["SCARGATE_HOME"] = str(state)
-        start = time.monotonic()
-        with (logdir / "stdout.log").open("wb") as out, (logdir / "stderr.log").open("wb") as err:
+        with (
+            trial_environment(args.client, arm, root, state, logdir) as env,
+            (logdir / "stdout.log").open("wb") as out,
+            (logdir / "stderr.log").open("wb") as err,
+        ):
+            start = time.monotonic()
             proc = subprocess.run(
                 command,
                 cwd=root,
@@ -91,17 +216,21 @@ def trial(args, task, arm, logdir, binary):
                 stdout=out,
                 stderr=err,
             )
-        result.update(seconds=round(time.monotonic() - start, 3), exit_code=proc.returncode)
-        calls, blocks = observations(state, args.client)
+            result.update(seconds=round(time.monotonic() - start, 3), exit_code=proc.returncode)
+        pre, post, total, blocks = observations(state, args.client)
         status = "graded"
         if proc.returncode:
             status = "client_error"
-        elif bool(calls) != (arm == "enforce"):
-            status = "missing_hooks" if arm == "enforce" else "baseline_hooks"
+        elif arm == "enforce" and not pre:
+            status = "missing_hooks"
+        elif arm == "baseline" and total:
+            status = "baseline_hooks"
         return {
             **result,
             "status": status,
-            "pre_tool_events": calls,
+            "pre_tool_events": pre,
+            "post_tool_events": post,
+            "all_events": total,
             "denials": blocks,
             "grade": grade(task, root, initial),
         }
@@ -110,6 +239,8 @@ def trial(args, task, arm, logdir, binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", choices=CLIENTS, required=True)
+    parser.add_argument("--client-bin", type=Path, help="Override client executable discovery")
+    parser.add_argument("--arm", choices=("both", "baseline", "enforce"), default="both")
     parser.add_argument("--model", required=True)
     parser.add_argument("--effort", required=True)
     parser.add_argument("--repeats", type=int, default=3)
@@ -120,8 +251,12 @@ def main():
     args = parser.parse_args()
     if args.repeats < 1 or args.timeout < 1:
         parser.error("repeats and timeout must be positive")
-    if not args.dry_run and not shutil.which(args.client):
-        parser.error(f"{args.client} is not on PATH")
+    try:
+        args.client_bin = resolve_client_bin(args.client, args.client_bin)
+    except FileNotFoundError as error:
+        if not args.dry_run:
+            parser.error(str(error))
+        args.client_bin = args.client
     args.output.mkdir(exist_ok=True, parents=True)
     dest = Path(tempfile.mkdtemp(prefix=f"{args.client}_", dir=args.output))
     manifest = dest / "manifest.json"
@@ -135,7 +270,7 @@ def main():
     }
     if not args.dry_run:
         report["client_version"] = subprocess.check_output(
-            [args.client, "--version"], text=True, timeout=30
+            [args.client_bin, "--version"], text=True, timeout=30
         ).strip()
     # Keep the checkout name out of managed commands. Use the same release bytes
     # in a short-lived neutral location across all pairs, even on separate drives.
@@ -145,7 +280,7 @@ def main():
             for index, task in enumerate(TASKS):
                 if args.task and task.name != args.task:
                     continue
-                arms = ["baseline", "enforce"]
+                arms = ["baseline", "enforce"] if args.arm == "both" else [args.arm]
                 if (repeat + index) % 2 == 0:
                     arms.reverse()
                 for arm in arms:
@@ -156,6 +291,8 @@ def main():
                         row.update(trial(args, task, arm, logdir, binary))
                     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
                         row.update(status="error", error=str(exc))
+                        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+                            row["error"] += "\n" + exc.stderr.strip()
                     trials.append(row)
                     manifest.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
                     print(logdir.name, row["status"], flush=True)

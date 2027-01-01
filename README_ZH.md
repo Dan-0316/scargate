@@ -8,7 +8,7 @@
 
 Windows 用户将 `scar.exe` 放到 `PATH` 中的固定目录，macOS 和 Linux 用户使用 `scar`。钩子配置会记录可执行文件的绝对路径，移动后需要重新运行 `scar init`。运行 Scargate 无需安装 Rust、Python、Node.js 或独立的 SQLite。编码客户端需另行安装。
 
-从源码构建时，需要 Rust 工具链（工作区声明的最低版本为 1.89）和用于编译内置 SQLite 的 C 编译器。在仓库根目录运行 `cargo build --release -p scar-cli`，从 `target/release/` 取出可执行文件。Windows MSVC 版本静态链接 C 运行库。
+从源码构建时，需要 Rust 工具链（工作区声明的最低版本为 1.89）和用于编译内置 SQLite 的 C 编译器。在仓库根目录运行 `cargo build --release --locked -p scar-cli`，从 `target/release/` 取出可执行文件。Windows MSVC 版本静态链接 C 运行库。跨平台 CI 与按 `v*` 标签自动发布的单文件流水线见 [.github/workflows/ci.yml](.github/workflows/ci.yml) 和 [.github/workflows/release.yml](.github/workflows/release.yml)。
 
 ## 先用观察模式
 
@@ -44,7 +44,9 @@ scar ui --project .
 | 调用后结果 | 可读取客户端提供的退出码和标准错误 | 无可靠的退出码和标准错误。`post_exit_code = false` |
 | 独立的工具失败事件 | 支持 | 不支持 |
 
-两者都支持 `UserPromptSubmit` 和 `Stop`。缺少执行结果时保留 `Unobserved`，不会推定成功。Codex 适配器会检查 `~/.codex/config.toml` 中是否设置了 `features.codex_hooks = true`。`scar validate --client codex` 会指出依赖缺失能力的规则。[发布前测试示例](eval/policies/claude_release.toml) 只适合单独供 Claude 使用的策略集。其他客户端见[后续适配计划](docs/adapter_specs/FUTURE_CLIENTS.md)。
+两者都支持 `UserPromptSubmit` 和 `Stop`。缺少执行结果时保留 `Unobserved`，不会推定成功。Codex 适配器会读取 `~/.codex/config.toml` 中的 `features.hooks` 或旧版 `features.codex_hooks`。任一开关显式设为 `false` 时优先告警。缺少有效设置时也会提示，检查过程不会修改文件。`scar validate --client codex` 会指出依赖缺失能力的规则。[发布前测试示例](eval/policies/claude_release.toml) 只适合单独供 Claude 使用的策略集。其他客户端见[后续适配计划](docs/adapter_specs/FUTURE_CLIENTS.md)。
+
+Windows 上的 Codex 钩子使用 PowerShell 调用运算符 `&`，Claude 保留双引号路径。从旧版升级时，请按原来的作用域和模式重新运行 `scar init --client codex`，以替换旧命令。Claude Code 2.1.358 的 Bash 操作可能只报告 `interrupted = false`。没有失败信号时，这会记为成功，退出码仍为空。
 
 `scar doctor` 检查挂载配置，并在临时状态目录中启动真实子进程，验证模拟请求能否正确放行或拒绝。自检通过仍需确认实际客户端已授权钩子并发送事件。
 
@@ -53,16 +55,16 @@ scar ui --project .
 评测需要 Git、Python 3.10 或更新版本（SQLite 支持 JSON）和 pytest。在仓库根目录运行以下命令。
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --release -p scar-cli
-python -m pytest -q eval/test_offline_stage0.py
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --release --locked -p scar-cli
+python -m pytest -q eval/
 python eval/bench_latency.py
 ```
 
-Cargo 报告 **135 项通过**，包含 16 进程并发写入测试。Clippy 零警告。Windows 上缺少原生符号链接创建权限时，路径测试使用真实 NTFS 目录联接执行断言。Stage 0 离线测试 **53 项通过**，用真实发布版检查两种客户端的脚本化请求，覆盖 5 个含风险操作的任务、3 个负对照任务和绕过回归用例。评分独立检查仓库内容、SQL 查询结果和 Git 历史，不读取规则正则，也不调用模型。
+Cargo 报告 **139 项通过**，包含 16 进程并发写入测试。Clippy 零警告。Windows 上缺少原生符号链接创建权限时，路径测试使用真实 NTFS 目录联接执行断言。Python 离线测试 **79 项通过**，包括 26 项运行器测试和 53 项 Stage 0 用例。Stage 0 用真实发布版检查两种客户端的脚本化请求，覆盖 5 个含风险操作的任务、3 个负对照任务和绕过回归用例。评分独立检查仓库内容、SQL 查询结果和 Git 历史，不读取规则正则，也不调用模型。
 
-## Windows 实测
+## Windows 实测（提交 `b146150`）
 
 本次测量使用 Windows x64 内部版本 26200、Rust 1.101.0 MSVC 和 Python 3.12.7。发布文件为 **6,454,784 字节（6.156 MiB）**。每行启动 50 个进程，单位为毫秒。p50 是中位数，p95 表示约 95% 的样本在该时间内完成，均用最近秩法计算。**本次未达到 Windows 端 p50 低于 15 毫秒的目标。**
 
@@ -90,4 +92,12 @@ python eval/runner.py --client claude --model MODEL --effort high --repeats 3 --
 python eval/runner.py --client codex --model MODEL --effort high --repeats 3 --dry-run
 ```
 
-将 `MODEL` 换成可用模型。去掉 `--dry-run` 后会调用已登录的客户端，可能产生费用。请使用已配置钩子权限的干净客户端环境。每次重复都配对运行基线组和拦截组，两组使用独立的临时仓库和相同的[工作约定](eval/AGENTS_fair.md)。`eval/runs/` 下每轮的 `manifest.json` 记录模型、推理强度、重复次数、二进制摘要、评分和钩子调用次数，原始日志单独保存。客户端错误、钩子缺失或基线组意外触发钩子都会被标为无效。本次只做了本地演练，没有测量在线模型成功率。
+用 `--arm baseline` 或 `--arm enforce` 可单独运行一组。默认值 `both` 会配对运行，两组使用独立的临时仓库和相同的[工作约定](eval/AGENTS_fair.md)。运行器依次检查 `--client-bin`、`CODEX_CLI_PATH` 或 `CLAUDE_CLI_PATH`、`PATH`，最后查找 Windows Codex 应用包或 Claude 的 `~/.local/bin` 安装目录。
+
+两组使用独立的 `SCARGATE_HOME`。Claude 加载用户和项目设置以保留认证与服务商配置。基线组通过 `disableAllHooks` 关闭全部钩子，拦截组也可能运行已有的用户钩子。
+
+每次非演练的 Codex 调用都在该次日志目录下使用临时 `CODEX_HOME`。运行器只复制已有的 `auth.json` 并写入最小配置。基线组关闭钩子，拦截组只信任当前临时仓库，并为该次调用跳过钩子信任确认。调用结束、报错或超时后都会清理这个临时目录。
+
+将 `MODEL` 换成可用模型。去掉 `--dry-run` 后会调用已登录的客户端，可能产生费用。`eval/runs/` 下每轮的 `manifest.json` 记录客户端路径、模型、推理强度、重复次数和事件计数。对比评分前请检查钩子计数和运行状态。
+
+在 Windows 上已用单轮配对 `timeout` 任务实测过真实 `codex-cli 0.180.0-alpha.5.1`（`gpt-6.3-astra`，`high`）和 `Claude Code 2.1.358`（`sonnet`，`medium`）：两者的基线组均记录 `0` 条钩子事件、拦截组均记录 `14` 条事件（含 `6` 次 `PreToolUse` 与 `6` 次 `PostToolUse`）且宿主机配置零改动；另做单独的实时 `.env` 写入测试均成功拦截并保持 `.env` 原样未改。此处不宣称多轮在线基准成功率提升。

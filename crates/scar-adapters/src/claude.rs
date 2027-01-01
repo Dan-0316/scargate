@@ -37,9 +37,13 @@ pub(super) fn response_details(sources: [&Value; 2], event: &mut RuntimeEvent) {
             || src["error"] == true
             || src["error"].is_object()
             || src["success"] == false
+            || src["interrupted"] == true
         {
             event.outcome = Outcome::Fail;
-        } else if src["success"] == true && event.outcome == Outcome::Unobserved {
+        } else if event.outcome == Outcome::Unobserved
+            && (src["success"] == true || src["interrupted"] == false)
+        {
+            // Claude Code 2.1.358 reports successful Bash completion without an exit code.
             event.outcome = Outcome::Ok;
         }
     }
@@ -63,6 +67,66 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn live_bash_payloads_report_completion_without_an_exit_code() {
+        let completed = json!({
+            "hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"echo ok"},
+            "tool_response":{"stdout":"ok","stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false}
+        });
+        let event = ClaudeAdapter
+            .normalize_hook_payload("PostToolUse", &completed)
+            .unwrap();
+        assert_eq!((event.outcome, event.exit_code), (Outcome::Ok, None));
+        assert_eq!(event.output_text.as_deref(), Some("ok"));
+
+        let mut interrupted = completed.clone();
+        interrupted["tool_response"] = json!({"stdout":"partial","interrupted":true});
+        let event = ClaudeAdapter
+            .normalize_hook_payload("PostToolUse", &interrupted)
+            .unwrap();
+        assert_eq!((event.outcome, event.exit_code), (Outcome::Fail, None));
+        assert_eq!(event.output_text.as_deref(), Some("partial"));
+
+        let failure = json!({
+            "hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"exit 1"},
+            "error":"Exit code 1\n\n\n(Bash returned no output)","is_interrupt":false
+        });
+        let event = ClaudeAdapter
+            .normalize_hook_payload("PostToolUseFailure", &failure)
+            .unwrap();
+        assert_eq!((event.outcome, event.exit_code), (Outcome::Fail, None));
+        assert_eq!(event.output_text.as_deref(), failure["error"].as_str());
+    }
+
+    #[test]
+    fn interruption_signals_never_override_failure_evidence() {
+        for response in [
+            json!({"interrupted":false,"exit_code":1}),
+            json!({"interrupted":false,"is_error":true}),
+            json!({"interrupted":false,"success":false}),
+            json!({"interrupted":false,"error":{"message":"denied"}}),
+            json!({"interrupted":true,"success":true,"exit_code":0}),
+        ] {
+            let event = ClaudeAdapter
+                .normalize_hook_payload(
+                    "PostToolUse",
+                    &json!({"tool_name":"Bash","tool_response":response}),
+                )
+                .unwrap();
+            assert_eq!(event.outcome, Outcome::Fail, "{response}");
+        }
+        let mut input = json!({"tool_name":"Bash","tool_response":{"interrupted":false}});
+        let outcome = |name, payload: &Value| {
+            ClaudeAdapter
+                .normalize_hook_payload(name, payload)
+                .unwrap()
+                .outcome
+        };
+        assert_eq!(outcome("PostToolUseFailure", &input), Outcome::Fail);
+        input["error"] = json!("top-level failure");
+        assert_eq!(outcome("PostToolUse", &input), Outcome::Fail);
+    }
 
     #[test]
     fn full_hook_capabilities_and_bash_metadata() {

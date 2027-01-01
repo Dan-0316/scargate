@@ -1,0 +1,105 @@
+name: Release
+
+"on":
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: .exe
+            archive: zip
+            native: true
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            ext: ""
+            archive: tar.gz
+            native: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            ext: ""
+            archive: tar.gz
+            native: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            ext: ""
+            archive: tar.gz
+            native: false
+    env:
+      TARGET: ${{ matrix.target }}
+      EXT: ${{ matrix.ext }}
+      REF_NAME: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p scar-cli
+      - name: Check native executable
+        if: matrix.native
+        shell: bash
+        run: '"./target/$TARGET/release/scar$EXT" --version'
+      - name: Stage executable, guides and example policies
+        shell: bash
+        run: |
+          mkdir -p package/eval dist
+          cp "target/$TARGET/release/scar$EXT" README.md README_ZH.md package/
+          cp -R eval/policies package/eval/
+          # A manually selected branch may have slashes in its name.
+          echo "BASENAME=scar-${REF_NAME//\//-}-$TARGET" >> "$GITHUB_ENV"
+      - name: Package Windows ZIP
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: Compress-Archive -Path 'package/*' -DestinationPath "dist/$env:BASENAME.zip"
+      - name: Package Unix tarball
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: tar -czf "dist/$BASENAME.tar.gz" -C package scar README.md README_ZH.md eval/policies
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scar-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: scar-*
+          merge-multiple: true
+          path: dist
+      - name: Compute SHA-256 checksums
+        working-directory: dist
+        run: sha256sum scar-*.zip scar-*.tar.gz > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/scar-*.zip
+            dist/scar-*.tar.gz
+            dist/SHA256SUMS.txt

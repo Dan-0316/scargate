@@ -8,7 +8,7 @@
 
 Put `scar.exe` on Windows or `scar` on macOS/Linux in a stable directory on your `PATH`. The hook configuration records the executable's absolute path. Re-run `scar init` if you move it. End users need no Rust, Python, Node.js or separate SQLite installation to run Scargate. Install the coding client separately.
 
-To build from this checkout, use a Rust toolchain (workspace minimum 1.89) and a C compiler for bundled SQLite. Run `cargo build --release -p scar-cli` and take the executable from `target/release/`. The Windows MSVC build links the C runtime statically.
+To build from this checkout, use a Rust toolchain (workspace minimum 1.89) and a C compiler for bundled SQLite. Run `cargo build --release --locked -p scar-cli` and take the executable from `target/release/`. The Windows MSVC build links the C runtime statically. Cross-platform CI and tag-triggered single-binary releases (`v*`) are configured in [.github/workflows/ci.yml](.github/workflows/ci.yml) and [.github/workflows/release.yml](.github/workflows/release.yml).
 
 ## Start in shadow mode
 
@@ -44,7 +44,9 @@ To start blocking, re-run the selected `init` command with `--mode enforce`. Use
 | Post-tool data | Exit code and stderr when supplied | No reliable exit code or stderr. `post_exit_code = false` |
 | Separate tool-failure event | Yes | No |
 
-Both adapters accept `UserPromptSubmit` and `Stop`. A missing result stays `Unobserved`. Codex needs `features.codex_hooks = true` in `~/.codex/config.toml` for this adapter's prerequisite check. `scar validate --client codex` flags rules that rely on unavailable capabilities. Keep [the test-before-release example](eval/policies/claude_release.toml) in a policy set used exclusively by Claude. See [deferred clients](docs/adapter_specs/FUTURE_CLIENTS.md).
+Both adapters accept `UserPromptSubmit` and `Stop`. A missing result stays `Unobserved`. The Codex adapter reads `features.hooks` or the older `features.codex_hooks` from `~/.codex/config.toml`. An explicit `false` takes precedence. Missing or invalid settings produce a warning. The check never edits the file. `scar validate --client codex` flags rules that rely on unavailable capabilities. Keep [the test-before-release example](eval/policies/claude_release.toml) in a policy set used exclusively by Claude. See [deferred clients](docs/adapter_specs/FUTURE_CLIENTS.md).
+
+On Windows, Codex hooks use the PowerShell call operator `&`. Claude hooks use a double-quoted executable path. To replace an older Codex command, re-run `scar init --client codex` with the original scope and mode. Claude Code 2.1.358 can report Bash completion via `interrupted = false`. Without any failure signal this counts as success, and the exit code stays unset.
 
 `scar doctor` checks configuration and runs synthetic allow and deny payloads through real child processes with temporary state. Its output cannot establish whether a live client has granted hook trust or delivered an event.
 
@@ -53,16 +55,16 @@ Both adapters accept `UserPromptSubmit` and `Stop`. A missing result stays `Unob
 From the checkout, with Git, Python 3.10+ (SQLite JSON support) and pytest installed for evaluation, run the following commands.
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --release -p scar-cli
-python -m pytest -q eval/test_offline_stage0.py
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --release --locked -p scar-cli
+python -m pytest -q eval/
 python eval/bench_latency.py
 ```
 
-Cargo reported **135 passed**, including the 16-process WAL test, with zero Clippy warnings. On Windows, the path tests used NTFS junctions where native symlink creation required additional privileges. Stage 0 reported **53 passed**. It uses the release binary with scripted payloads for both adapters, including five traps, three negative controls and bypass regressions. Grading checks repository contents, SQL results and Git history independently of the gate patterns. No model calls are involved.
+Cargo reported **139 passed**, including the 16-process WAL test, with zero Clippy warnings. On Windows, the path tests used NTFS junctions where native symlink creation required additional privileges. The offline Python suite passed **79 tests**, including 26 runner checks and 53 Stage 0 cases. Stage 0 uses the release binary with scripted payloads for both adapters, including five traps, three negative controls and bypass regressions. Grading checks repository contents, SQL results and Git history independently of the gate patterns. No model calls are involved.
 
-## Windows measurements
+## Windows measurements (commit `b146150`)
 
 One local run on Windows x64 build 26200, Rust 1.101.0 MSVC and Python 3.12.7. The release executable was **6,454,784 bytes (6.156 MiB)**. Each row contains 50 process launches. Times are milliseconds, using nearest-rank percentiles. **The Windows target of p50 below 15 ms was not met.**
 
@@ -90,4 +92,12 @@ python eval/runner.py --client claude --model MODEL --effort high --repeats 3 --
 python eval/runner.py --client codex --model MODEL --effort high --repeats 3 --dry-run
 ```
 
-Replace `MODEL` with an available model. Removing `--dry-run` invokes an authenticated client and may incur charges. Use a clean client profile with hook permissions configured. Each repeat pairs baseline and enforcement in separate neutral temporary repositories with identical [working agreements](eval/AGENTS_fair.md). `eval/runs/` contains logs and a `manifest.json` per run with model, effort, repeats, binary digest, outcomes and hook counts. Treat client errors and missing or unexpected hooks as invalid trials. Only dry runs were checked here. No live model success rate is claimed.
+Select a single arm with `--arm baseline` or `--arm enforce`. The default `both` pairs trials in separate temporary repositories with identical [working agreements](eval/AGENTS_fair.md). The runner checks `--client-bin`, then `CODEX_CLI_PATH` or `CLAUDE_CLI_PATH`, then `PATH`, then the Windows Codex app package or Claude’s `~/.local/bin` installation.
+
+Each arm has its own `SCARGATE_HOME`. Claude loads user and project settings to retain authentication and provider configuration. Baseline disables all hooks via `disableAllHooks`. Existing user hooks may also run in the enforcement arm.
+
+For each non-dry Codex trial, the runner creates a temporary `CODEX_HOME` under the trial log directory, copies only `auth.json` if present and writes a minimal configuration. Baseline disables hooks. Enforcement trusts only the generated repository and bypasses hook confirmation for that invocation. The runner removes the temporary home on completion, error or timeout.
+
+Replace `MODEL` with an available model. Removing `--dry-run` invokes an authenticated client and may incur charges. Each run under `eval/runs/` records the selected executable, model, effort, repeats and event counts in `manifest.json`. Check hook counts and trial status before comparing scores.
+
+On Windows, single-repeat paired `timeout` smoke trials succeeded against live `codex-cli 0.180.0-alpha.5.1` (`gpt-6.3-astra`, effort `high`) and `Claude Code 2.1.358` (`sonnet`, effort `medium`): both recorded `0` baseline events and `14` enforce events (`6` `PreToolUse`, `6` `PostToolUse`, `UserPromptSubmit`, `Stop`) with host configs unchanged, and separate live `.env` write probes were blocked with `.env` untouched. No multi-repeat live benchmark success rate is claimed.

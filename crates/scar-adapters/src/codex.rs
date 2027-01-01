@@ -39,25 +39,32 @@ impl ClientAdapter for CodexAdapter {
             Err(e) if e.kind() == io::ErrorKind::NotFound => "missing config.toml",
             Err(e) => {
                 return vec![format!(
-                    "Cannot read {} to verify features.codex_hooks ({e})",
+                    "Cannot read {} to verify features.hooks or features.codex_hooks ({e})",
                     path.display()
                 )]
             }
             Ok(text) => match toml::from_str::<toml::Table>(&text) {
                 Err(_) => "invalid TOML",
-                Ok(config) => match config
-                    .get("features")
-                    .and_then(|f| f.get("codex_hooks"))
-                    .and_then(toml::Value::as_bool)
-                {
-                    Some(true) => return vec![],
-                    Some(false) => "disabled",
-                    None => "missing or invalid setting",
-                },
+                Ok(config) => {
+                    let flags = ["hooks", "codex_hooks"].map(|key| {
+                        config
+                            .get("features")
+                            .and_then(|f| f.get(key))
+                            .and_then(toml::Value::as_bool)
+                    });
+                    if flags.contains(&Some(false)) {
+                        "disabled by an explicit false setting"
+                    } else if flags.contains(&Some(true)) {
+                        return vec![];
+                    } else {
+                        "no explicit boolean hook setting"
+                    }
+                }
             },
         };
         vec![format!(
-            "Codex hooks unavailable ({reason}). Set features.codex_hooks = true in {}",
+            "Codex hook configuration ({reason}). Check {} for features.hooks = true \
+             (features.codex_hooks = true on older releases). Remove any conflicting false setting.",
             path.display()
         )]
     }
@@ -129,22 +136,39 @@ mod tests {
         let home = root.path();
         let config = home.join(".codex").join("config.toml");
         let check = || CodexAdapter.check_prerequisites(home);
-        assert!(check()[0].contains("features.codex_hooks"));
+        let missing = check();
+        assert!(missing[0].contains("missing config.toml"));
+        assert!(missing[0].contains("features.hooks = true"));
+        assert!(missing[0].contains("features.codex_hooks = true"));
         assert!(!config.exists());
         fs::create_dir(config.parent().unwrap()).unwrap();
-        for text in [
-            "",
-            "[features]\ncodex_hooks = false",
-            "features.codex_hooks = 'true'",
-            "[broken",
+        for (text, reason) in [
+            ("", "no explicit boolean"),
+            ("features.hooks = 'true'", "no explicit boolean"),
+            ("features.codex_hooks = 'true'", "no explicit boolean"),
+            ("[broken", "invalid TOML"),
+            ("[features]\nhooks = false", "disabled"),
+            ("[features]\ncodex_hooks = false", "disabled"),
+            ("[features]\nhooks = false\ncodex_hooks = false", "disabled"),
+            ("[features]\nhooks = true\ncodex_hooks = false", "disabled"),
+            ("[features]\nhooks = false\ncodex_hooks = true", "disabled"),
         ] {
             fs::write(&config, text).unwrap();
             let warnings = check();
+            assert!(warnings[0].contains(reason), "{text}");
+            assert!(warnings[0].contains("features.hooks = true"));
             assert!(warnings[0].contains("features.codex_hooks = true"));
             assert_eq!(fs::read_to_string(&config).unwrap(), text);
         }
-        fs::write(&config, "[features]\ncodex_hooks = true\n").unwrap();
-        assert!(check().is_empty());
+        for text in [
+            "features.hooks = true",
+            "[features]\ncodex_hooks = true",
+            "[features]\nhooks = true\ncodex_hooks = true",
+        ] {
+            fs::write(&config, text).unwrap();
+            assert!(check().is_empty(), "{text}");
+            assert_eq!(fs::read_to_string(&config).unwrap(), text);
+        }
     }
 
     #[test]
