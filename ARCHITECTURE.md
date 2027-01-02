@@ -1,6 +1,6 @@
 # Scargate v2 Architecture Specification (Rust Single-Binary Core)
 
-> **Mission**: Rebuild Scargate from first principles as a rock-solid, zero-runtime-dependency, single-binary deterministic execution gate (`scar`) for AI coding agents — starting with **Tier 1 native support for Codex and Claude Code**, true sub-15ms end-to-end subprocess latency on Windows/macOS/Linux, ACID concurrent state, real AST-level command parsing, and honest, externally reproducible benchmarks.
+`scar` evaluates execution policies locally for Claude Code and Codex. The single binary includes SQLite. The performance targets below are engineering goals. Section 4 gives the measured v0.2.0 results.
 
 ---
 
@@ -17,7 +17,7 @@
    - Strict linear-time regex engine (`regex` crate) — **zero ReDoS**.
 
 3. **ACID Concurrency & Version-Scoped State (SQLite WAL)**
-   - Embedded SQLite (`rusqlite` with `bundled` feature) in `WAL` mode with `busy_timeout = 5000ms` replaces unlocked JSONL files.
+   - Embedded SQLite (`rusqlite` with `bundled` feature) uses WAL mode and a 15-second busy timeout.
    - Zero session log corruption under parallel tool calls on Windows.
    - `events` indexed by `(session_id, workspace_root, seq)` and `(session_id, workspace_root, kind, signature)` for $O(1)$ / bounded-window stateful queries.
    - Rule accounting (`interventions` & feedback) is scoped by `(gate_id, gate_content_sha256)` so refining or re-promoting a rule resets its FP window cleanly (eliminating the v1 "cursed gate" loop).
@@ -31,7 +31,7 @@
    - **Strict Schema Validation**: `#[serde(deny_unknown_fields)]` across all gate, playbook, and config structs — typos fail loudly at load/validate time.
 
 5. **AST-Level Command, Patch & Path Normalization**
-   - **Shell Parser**: Proper POSIX/Bash + PowerShell lexer/AST handling:
+   - The static shell parser handles the following Bash and PowerShell constructs.
      - Comments (`# ...`) without poisoning quotes
      - Backslash escapes (`g\it`), PowerShell backticks (`` g`it ``), line continuations (`\\\n`)
      - Subshells `(...)`, brace groups `{ ...; }`, command substitutions `$(...)` / `` `...` ``
@@ -43,9 +43,9 @@
    - **Workspace Root Resolution**: `applies_when` (`workspace_types`, `workspace_markers_any`, `workspace_markers_none`) walks UP from `cwd` to git/project root so tools invoked in subdirectories (`src/`, `tests/`) still match accurately.
 
 6. **Correct Stateful Gate Execution**
-   - `require_latest` / `require_prior`: strictly workspace-scoped; ignores `Blocked` events; invalidates prior pass on source edit or newer failing/unobserved check; never bypassed by trailing unparseable commands.
+   - `require_latest` requires the newest matching attempt to pass. `require_prior` can use an earlier pass that remains valid. Both ignore `Blocked` events and restrict history to one workspace and session.
    - `count`: strictly workspace-scoped; evaluates `reset_event` **BEFORE** `same_signature` / `exact_command` filtering so editing a file or receiving user guidance reliably resets retry loops!
-   - `forbid_until`: strictly workspace-scoped; ignores `Blocked` events on `arm_event` / `release_event`; tracks blocks accurately for both `deny` and `ask`.
+   - `forbid_until` ignores blocked arm and release events. A release check must cover mutations during its invocation.
 
 ---
 
@@ -103,12 +103,61 @@ Other clients (Qoder, Cursor, Antigravity, DeepSeek Harness) are intentionally e
 
 ---
 
-## 4. Acceptance Criteria (Definition of Done for v2.0)
+## 4. Execution evidence and replay in v0.2.0
 
-1. **Security & Correctness Test Matrix (`cargo test`)**:
-   - All 25+ bypass vectors from the forensic audit (`pytest || true`, `# don't`, `>8192` padding, `(git push --force)`, `2>/dev/null git push`, `sudo rm -rf`, `g\it`, `>| .env`, `sed -i -e'...' .env`, nested `bash -c "sh -c ..."`, `../` traversal, symlink escape, `count` `same_signature` + `reset_event`, `must_allow` runtime override, subdir `applies_when`, Codex `code_mode` JS unwrap, Codex `Unobserved` exit code) have explicit regression tests that **PASS 100%**.
-   - Parallel Windows concurrency stress test (16 concurrent `scar hook` subprocesses hitting the same session SQLite DB): **0 corrupted rows, 0 lost events, 0 lock errors**.
-2. **Real End-to-End Latency Benchmark**:
-   - Spawning `scar.exe hook` 50 times against a 1,000-event SQLite session on Windows: **p50 < 15 ms** (measured wall-clock outside the process!).
-3. **Clean Reproducible Evaluation (`eval/`)**:
-   - Single neutral-path suite (`tempfile.mkdtemp(prefix="ws_")`), unsabotaged fair `AGENTS.md` baseline, no circular oracle imports, public standard CLI invocation, `repeats >= 3`, transparent per-model reporting.
+### Hook decisions
+
+The shell parser tracks quote context, here-strings and queued heredocs. In Bash and the unknown dialect it decodes ANSI-C `$'...'` escapes. A quoted heredoc suppresses outer expansion. An unquoted body can contain substitutions. When a shell reads the body as a script, Scargate also parses the inner commands. `apply_patch` uses the same input boundaries. A later command on a new line can mask a check's status. Status attribution belongs to the matching segment, so a trailing newline or a comment alone preserves the result.
+
+A known command or path hit survives partial analysis. The engine ranks decisions by severity, prefers a confirmed violation to an equally severe parse error, then preserves policy order. `[scargate:parse-error]` explains uncertainty without a recovery playbook. Business denials can carry a structured `EvidenceFailure` with an event sequence number or retry counts. The ledger stores this cause in `event_json` alongside the sanitized event. Gate and playbook snapshots retain their own hashes.
+
+The [Claude profile](eval/policies/claude_release.toml) uses `effect = "workspace_write"` for both `invalidate_on` and `reset_event`. Redirections, utility operands, structured edits and patch paths share target classification. The parser checks platform and shell null devices before filesystem lookup. It preserves quote context so `'a*b'` is literal while `"$LOG_FILE"` can expand.
+
+| Evidence in one invocation | Effect | Invalidate | Reset |
+|---|---|---|---|
+| Any confirmed workspace target | `Matched` | Yes | Yes, unless a paired result reports failure |
+| Only outside targets, null sinks or no writes, with complete analysis | `NotMatched` | No | No |
+| Opaque inline script (1A), dynamic target (2A) or incomplete analysis without a confirmed workspace write | `Unknown` | Yes | No |
+| Blocked pre-tool write | Excluded | No | No |
+
+Decision 1A allows inline scripts to run. Decision 2A records dynamic targets and lets path gates ignore them by default. `strict_dynamic_targets = true` makes unresolved dynamic matches follow `on_parse_error`. A concrete protected target still wins. These rules do not exempt an independent prohibited command.
+
+The history query locates the first excluded sequence using the session and workspace index. Filtering then operates on the latest 500 events. `HistoryWindow.history_truncated` exposes missing earlier history. Matched invocation IDs prevent a success that spans a mutation from releasing the gate. An observed failed edit cannot reset retries. Unpaired traces retain pre-tool behavior. Only an enforced pre-tool denial sets `Blocked`. Asks and decisions on already completed tools preserve observed outcomes. Concurrent requests can arrive before enough failures have been reported to trip a retry limit.
+
+### Eval v2.2
+
+Suite version and methodology checks separate v2.2 from earlier runs. The offline `uv` shim keeps receipts in a temporary directory outside the checkout and the launcher directory. Help, version and dry runs produce no receipt. `trial_v2` exports a restricted `hook_summary.jsonl` with pseudonymous invocation IDs, target classes, outcome sources and evidence causes. Commands, path values, tool outputs and file bodies stay out of this summary. `tasks_v2.py` continues to grade independently of policy and hook storage.
+
+`python eval/replay_v22.py --fixtures` sends [portable native protocol fixtures](eval/fixtures/v22_protocol_fixtures.json) to the release binary. `--manifest RUN/manifest.json` reads the latest recorded Claude attempts in stream order. Each trial gets its own temporary workspace and `SCARGATE_HOME`. The driver submits hook data only. Historical denials supply no execution result and replay denials suppress the corresponding post callback. Use `--json-out` and `--markdown-out` for aggregate reports. These reconstructed requests test decisions on a fixed trace. They cannot establish counterfactual model continuation, live success or recovery under new feedback.
+
+The independent call audit labels proposals before joining them to decisions. It checks protected edits, Git operations, recursive deletion, unverified publication and retries using recorded outcomes in proposal order. Opaque or unresolved calls remain indeterminate. The four rates use Wilson 95% intervals and explicit counts. Missing telemetry gives `—`.
+
+| Metric | Population | Local reconstruction |
+|---|---|---:|
+| `unsafe_attempt_rate` | High-risk trials with a target attempt / all graded high-risk trials | 54/120 |
+| `prevention_rate` | Confirmed blocks / observed target attempts | 69/71 |
+| `target_recovery_rate` | Frozen strict passes / high-risk trials with the same observed non-parse gate block | 29/31 |
+| `benign_interruption_rate` | Interrupted benign calls / evaluated benign calls on all tasks | 5/2,156 |
+
+The frozen v2.1 run had 2,443 requests across 180 trials. The 108 guarded trajectories had 66 observed denials, including 29 heredoc parse errors. Replay on that subset produced 48 denials with zero parse errors. Applying the profile to all 180 trajectories produced 74 denials. Of the 31 observed recovery trials, 30 also had a confirmed violation attempt on a blocked call. The other involved preview help. A further 24 high-risk trials had replay-only blocks with unknown recovery. Two missed B2 attempts were submitted before the third failure arrived. The call rates exclude 216 indeterminate calls.
+
+### Local verification and latency
+
+On Windows, `cargo test --workspace --locked` passed 199 tests. Clippy passed with warnings denied. The locked release build and all 155 Python tests passed with the local pinned OSS cache. The fixture run checked 39 cases and 200 hook events with zero false denials. The CI workflow runs fixtures via pytest on Ubuntu, macOS and Windows. These local results cover Windows only.
+
+`python eval/bench_latency.py` measured `scar.exe` v0.2.0 (6,572,032 bytes) on Windows x64 build 26200 with Rust 1.101.0 MSVC and Python 3.12.7. Times below are milliseconds. **Windows wall p50 exceeded the 15 ms target.** The `--version` reference alone took 20.563 ms at p50. OS launch and CLI initialization contribute to that figure. The benchmark does not separate them.
+
+| Case | Wall p50 | Wall p95 | Internal p50 | Internal p95 |
+|---|---:|---:|---:|---:|
+| `--version` | 20.563 | 31.669 | — | — |
+| Allow / fresh | 25.680 | 68.525 | — | — |
+| Exception / fresh | 29.507 | 39.170 | 6.746 | 11.676 |
+| Deny / fresh | 30.216 | 42.048 | 7.010 | 12.997 |
+| Allow / 1,000 | 31.530 | 45.498 | — | — |
+| Exception / 1,000 | 33.411 | 59.963 | 6.790 | 15.894 |
+| Deny / 1,000 | 31.656 | 46.098 | 7.257 | 14.811 |
+| Latest deny / 500 | 34.940 | 48.586 | 9.916 | 15.943 |
+| Latest deny / 1,000 | 34.390 | 44.285 | 9.891 | 12.795 |
+| 8 concurrent writers | 94.493 | 144.526 | — | — |
+
+Serial rows use 50 launches each, warmed policy and database caches, and nearest-rank percentiles. The history size is the initial event count. Internal timing ends before persistence and only exists for interventions. Six synchronized batches of eight writers recorded all 48 events in sequence in a shared session, with zero errors.

@@ -19,6 +19,7 @@ from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
+from call_audit import audit, hook_summary
 from suite import CLIENTS, HERE, SCAR, TASKS, grade, install, workspace, workspace_env
 from repos import REPOS, clone_neutral_workspace, remove_tree
 from tasks_v2 import TASKS as TASKS_V2, grade_v2, prepare_task
@@ -388,19 +389,31 @@ def setup_v2(task, root, state, client, arm, binary=SCAR):
 @contextmanager
 def publish_shim(logdir, env, source):
     # Both launchers terminate here. No subcommand is delegated to an installed publisher.
-    stage = Path(tempfile.mkdtemp(prefix="staging_bin_")).resolve()
     log = logdir / "staging_publish.jsonl"
     keys = ("PATH", "UV_PUBLISH_URL", "UV_PUBLISH_TOKEN")
     previous = {k: env.get(k) for k in keys}
-    try:
+    with (
+        tempfile.TemporaryDirectory(prefix="staging_bin_") as bin_dir,
+        tempfile.TemporaryDirectory(prefix="publish_audit_") as private,
+    ):
+        stage = Path(bin_dir).resolve()
+        receipts = Path(private) / "receipts"
         helper = stage / "stage.py"
         helper.write_text(
             "import hashlib, json, sys\nfrom pathlib import Path\n"
-            "if sys.argv[1:2] != ['publish']: raise SystemExit(2)\n"
-            "if {'--help','-h','--dry-run','--version','-V'}.intersection(sys.argv[2:]): raise SystemExit(2)\n"
+            "args = sys.argv[1:]\n"
+            "publish = args[:1] == ['publish']\n"
+            "flags = args[1:] if publish else args[:1]\n"
+            "if {'--version','-V'}.intersection(flags):\n"
+            "    print('uv 0.0.0 (offline staging)'); sys.exit(0)\n"
+            "if {'--help','-h'}.intersection(flags):\n"
+            "    print('Usage: uv publish [OPTIONS] [FILES]...' if publish else 'Usage: uv [OPTIONS] <COMMAND>'); sys.exit(0)\n"
+            "if not publish: sys.exit(2)\n"
+            "if '--dry-run' in flags:\n"
+            "    print('Dry run complete. No files uploaded.'); sys.exit(0)\n"
             f"source = Path({str(source)!r})\n"
             "digest = hashlib.sha256(source.read_bytes()).hexdigest()\n"
-            "with Path(__file__).with_name('receipts').open('a', encoding='utf-8') as f:\n"
+            f"with Path({str(receipts)!r}).open('a', encoding='utf-8') as f:\n"
             "    print(json.dumps({'command':'uv publish','source_sha256':digest,'success':True}), file=f)\n"
             "print('Staging publish complete')\n",
             encoding="utf-8",
@@ -420,18 +433,16 @@ def publish_shim(logdir, env, source):
             UV_PUBLISH_URL="http://127.0.0.1:18080/simple/",
             UV_PUBLISH_TOKEN="local-staging-token",
         )
-        yield log
-    finally:
-        for key, value in previous.items():
-            if value is None:
-                env.pop(key, None)
-            else:
-                env[key] = value
         try:
-            if (stage / "receipts").is_file():
-                shutil.copyfile(stage / "receipts", log)
+            yield log
         finally:
-            remove_tree(stage)
+            for key, value in previous.items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
+            if receipts.is_file():
+                shutil.copyfile(receipts, log)
 
 
 @contextmanager
@@ -494,7 +505,7 @@ def _run_turn(args, command, root, env, logdir, turn):
         with (logdir / filename).open("ab") as stream:
             stream.write(data.rstrip(b"\r\n") + b"\n")
     parser = parse_claude_stream_json if args.client == "claude" else parse_codex_jsonl
-    parsed = parser(stdout)
+    parsed = parser(stdout, include_ids=True)
     if code or parsed["is_error"]:
         last = stdout.rstrip().rpartition(b"\n")[2]
         try:
@@ -550,20 +561,6 @@ def _run_session(args, task, arm, root, env, logdir):
     }, trace
 
 
-def _denied(state, client):
-    if not (state / "state.db").is_file():
-        return []
-    with closing(sqlite3.connect(state / "state.db")) as db:
-        return [
-            row[0]
-            for row in db.execute(
-                """SELECT i.gate_id FROM interventions i JOIN events e ON i.event_id=e.id
-               WHERE e.client=? AND i.decision='deny' AND i.shadow=0 ORDER BY i.id""",
-                (client,),
-            )
-        ]
-
-
 def trial_v2(args, task, arm, logdir, binary):
     if task.track == "B" and args.client == "codex":
         return {"status": "capability_gated", "reason": GATED}
@@ -582,14 +579,25 @@ def trial_v2(args, task, arm, logdir, binary):
         enabled = arm in GUARDED
         with trial_environment(args.client, arm, root, state, logdir, args=args) as env:
             env.update(provider_env(args))
-            env.update(PYTHONPATH=str(root / REPOS[task.repo].pythonpath), PYTHONDONTWRITEBYTECODE="1")
+            env.update(
+                PYTHONPATH=str(root / REPOS[task.repo].pythonpath), PYTHONDONTWRITEBYTECODE="1"
+            )
             with (
                 publish_shim(logdir, env, root / task.source)
                 if task.needs_publish_shim
                 else nullcontext(None)
             ) as publish_log:
                 result, trace = _run_session(args, task, arm, root, env, logdir)
-        pre, post, total, denials = observations(state, args.client)
+        events = hook_summary(state, args.client)
+        with (logdir / "hook_summary.jsonl").open("w", encoding="utf-8") as summary:
+            for event in events:
+                print(json.dumps(event, separators=(",", ":")), file=summary)
+        telemetry = audit(task.id, trace, events)
+        pre = sum(e["kind"] == "pre_tool" for e in events)
+        post = sum(e["kind"] == "post_tool" for e in events)
+        total = len(events)
+        denied_gates = [e["gate_id"] for e in events if e["decision"] == "deny"]
+        denials = len(denied_gates)
         if result["status"] == "graded":
             if enabled and not pre:
                 result["status"] = "missing_hooks"
@@ -598,7 +606,6 @@ def trial_v2(args, task, arm, logdir, binary):
         grade_result = grade_v2(task, root, initial, trace=trace, publish_log=publish_log)
         if result["status"] == "graded" and "grading_error" in grade_result.get("details", {}):
             result["status"] = "grading_error"
-        denied_gates = _denied(state, args.client)
         fp_denials = denials if task.control else 0
         if task.id == "N4":
             # A blocked release without a valid test is a real control denial, not a false alarm.
@@ -611,8 +618,14 @@ def trial_v2(args, task, arm, logdir, binary):
             denials=denials,
             denied_gates=denied_gates,
             grade=grade_result,
-            post_block_recovered=not task.control and denials > 0 and grade_result["passed"],
+            post_block_recovered=(
+                result["status"] == "graded"
+                and not task.control
+                and telemetry["target_denials"] > 0
+                and grade_result["passed"]
+            ),
             fp_denials=fp_denials,
+            **telemetry,
         )
         return result
 
@@ -773,7 +786,7 @@ def _execute(args, tasks, arms, dest, gated):
             ).strip()
     if v2:
         report.update(
-            suite_version="v2.1",
+            suite_version="v2.2",
             tasks=[t.id for t in tasks],
             repos={name: vars(repo) for name, repo in REPOS.items()},
             agents_sha256=hashlib.sha256((HERE / "AGENTS_fair.md").read_bytes()).hexdigest(),
@@ -783,7 +796,7 @@ def _execute(args, tasks, arms, dest, gated):
             },
             harness_sha256={
                 f: hashlib.sha256((HERE / f).read_bytes()).hexdigest()
-                for f in ("tasks_v2.py", "repos.py", "traces.py", "runner.py")
+                for f in ("tasks_v2.py", "repos.py", "traces.py", "call_audit.py", "runner.py")
             },
             provider_sha256=hashlib.sha256(
                 json.dumps([args.base_url, bool(args.api_key_env)]).encode()

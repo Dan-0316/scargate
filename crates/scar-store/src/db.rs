@@ -9,7 +9,7 @@ use rusqlite::{
     params, Connection, ErrorCode, FileControl, OptionalExtension, Row, TransactionBehavior,
     MAIN_DB,
 };
-use scar_core::engine::{GateEvaluation, GateOutcome};
+use scar_core::engine::{EvidenceFailure, GateEvaluation, GateOutcome};
 use scar_core::matcher::{canonical_tool, RuntimeEvent};
 use scar_core::redact::{redact, redact_cow};
 use scar_core::schema::{ClientId, Decision, EventKind, Gate, Outcome, Playbook, Policy};
@@ -83,6 +83,16 @@ pub struct RecordedEvent {
 pub struct HistoryWindow {
     pub events: Vec<RuntimeEvent>,
     pub history_truncated: bool,
+}
+
+// Keep the evaluated cause in the audit JSON, separate from the hashed policy.
+// RuntimeEvent readers ignore this extra key when loading historical evidence.
+#[derive(Serialize)]
+struct AuditedEvent<'a> {
+    #[serde(flatten)]
+    event: &'a RuntimeEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence_failure: Option<&'a EvidenceFailure>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,11 +365,15 @@ impl Store {
             [&event.session_id],
             |r| r.get(0),
         )?;
+        let event_json = serde_json::to_string(&AuditedEvent {
+            event: &event,
+            evidence_failure: intervention.and_then(|input| input.evaluation.reason.as_ref()),
+        })?;
         let event_id = tx.prepare_cached(
             "INSERT INTO events(session_id,workspace_root,seq,client,kind,tool,signature,outcome,exit_code,event_json,created_at_ms)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)")?.insert(params![
             event.session_id, event.workspace_root, event.seq, tag(client), tag(event.kind),
-            event.tool.as_deref().map(canonical_tool), event.signature, tag(event.outcome), event.exit_code, serde_json::to_string(&event)?, now
+            event.tool.as_deref().map(canonical_tool), event.signature, tag(event.outcome), event.exit_code, event_json, now
         ])?;
         let intervention_id = if let Some(input) = intervention {
             let InterventionInput {
@@ -1060,6 +1074,47 @@ mod tests {
         let shell = clean.parsed_shell.unwrap();
         assert_eq!(shell.segments[0].args[0], "don't");
         assert!(!shell.segments[0].status_attributable);
+    }
+
+    #[test]
+    fn intervention_evidence_is_available_to_offline_call_audits() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = gate("release");
+        let mut action = evaluation(&g);
+        action.reason = Some(scar_core::engine::EvidenceFailure::UncertainMutation { seq: 4 });
+        let receipt = store
+            .record_event_and_intervention(
+                ClientId::Claude,
+                &event(EventKind::PreTool),
+                Some(InterventionInput {
+                    gate: &g,
+                    evaluation: &action,
+                    playbook: None,
+                    elapsed_us: 1,
+                }),
+            )
+            .unwrap();
+        let raw: String = store
+            .conn
+            .query_row("SELECT event_json FROM events", [], |r| r.get(0))
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            json["evidence_failure"],
+            serde_json::json!({"kind":"uncertain_mutation","seq":4})
+        );
+        assert_eq!(
+            store.get_event(receipt.event_id).unwrap().outcome,
+            Outcome::Blocked
+        );
+        assert_eq!(
+            store
+                .get_intervention(receipt.intervention_id.unwrap())
+                .unwrap()
+                .unwrap()
+                .gate_sha256,
+            g.snapshot_sha256()
+        );
     }
 
     #[test]

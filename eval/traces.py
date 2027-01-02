@@ -57,7 +57,7 @@ def _call(tool, command=None, path=None):
     return {"tool": tool, "command": command, "path": path, "is_error": None, "blocked_by_hook": False}
 
 
-def parse_claude_stream_json(stream):
+def parse_claude_stream_json(stream, *, include_ids=False):
     calls, messages, totals = {}, {}, []
     failed = False
     for event in _events(stream):
@@ -79,6 +79,8 @@ def parse_claude_stream_json(stream):
                 calls[block["id"]] = _call(
                     block["name"], data.get("command"), data.get("file_path") or data.get("path")
                 )
+                if include_ids:
+                    calls[block["id"]]["invocation_id"] = block["id"]
                 if data.get("run_in_background"):
                     calls[block["id"]]["background"] = True
             elif block.get("type") == "tool_result" and block.get("tool_use_id") in calls:
@@ -107,7 +109,7 @@ def parse_claude_stream_json(stream):
     return {"trace": list(calls.values()), "usage": usage, "is_error": failed or not totals}
 
 
-def parse_codex_jsonl(stream):
+def parse_codex_jsonl(stream, *, include_ids=False):
     calls, totals = {}, []
     thread_id = None
     failed = False
@@ -131,6 +133,8 @@ def parse_codex_jsonl(stream):
                 continue
             key = item.get("id", len(calls))
             call = calls.setdefault(key, _call(tool))
+            if include_ids:
+                call["invocation_id"] = item.get("call_id") or item.get("item_id") or item.get("id")
             if item.get("command"):
                 call["command"] = item["command"]
             if item.get("changes"):

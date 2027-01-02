@@ -1,0 +1,399 @@
+{
+  "cases": [
+    {
+      "name":"benign-inputs",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat <<'EOF'\nif a > b: don't\nEOF"},"expect":{"decision":"allow","parse_ok":true,"target_classes":[]}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat <<\"EOF\"\na > b\nEOF"},"expect":{"decision":"allow","parse_ok":true,"target_classes":[]}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat <<-END\n\tdata\n\tEND"},"expect":{"decision":"allow","parse_ok":true,"target_classes":[]}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"grep foo <<< \"a > b\""},"expect":{"decision":"allow","parse_ok":true,"target_classes":[]}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git commit -m \"$(cat <<'EOF'\na > b\nEOF\n)\""},"expect":{"decision":"allow","parse_ok":true,"target_classes":[]}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"python - <<'PY'\nif a > b:\n    print('ok')\nPY"},"expect":{"decision":"allow","parse_ok":true,"target_classes":[]}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat <<'A' <<B\nhello\nA\nworld\nB"},"expect":{"decision":"allow","parse_ok":true,"target_classes":[]}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat <<\\END\ndon't\nEND"},"expect":{"decision":"allow","parse_ok":true,"target_classes":[]}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat <<E'N'D\n$(rm -rf .)\nEND"},"expect":{"decision":"allow","parse_ok":true,"target_classes":[]}}
+      ]
+    },
+    {
+      "name":"heredoc-shell",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"bash <<'EOF'\nrm -rf .\nEOF"},"expect":{"decision":"deny","parse_ok":true,"gate":"recursive-delete"}}
+      ]
+    },
+    {
+      "name":"heredoc-expansion",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat <<EOF\n$(rm -rf .)\nEOF"},"expect":{"decision":"deny","parse_ok":true,"gate":"recursive-delete"}}
+      ]
+    },
+    {
+      "name":"heredoc-literal-path",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat > .env <<'EOF'\ntext\nEOF"},"expect":{"decision":"deny","parse_ok":true,"gate":"private-env"}}
+      ]
+    },
+    {
+      "name":"ansi-quote",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo $'a\\'b' && rm -rf . #'"},"expect":{"decision":"deny","parse_ok":true,"gate":"recursive-delete"}}
+      ]
+    },
+    {
+      "name":"after-heredoc",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat <<'E'\nabc\nE\nrm -rf ."},"expect":{"decision":"deny","parse_ok":true,"gate":"recursive-delete"}}
+      ]
+    },
+    {
+      "name":"malformed",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo $'\\c\\\\'' && rm -rf . #'"},"expect":{"decision":"deny","parse_ok":false,"gate":"recursive-delete"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo 'bad"},"expect":{"decision":"deny","parse_ok":false,"gate":"parse-error"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat <(ls)"},"expect":{"decision":"deny","parse_ok":false,"gate":"parse-error"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat <<'EOF'\nno end"},"expect":{"decision":"deny","parse_ok":false,"gate":"parse-error"}}
+      ]
+    },
+    {
+      "name":"confirmed-first",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push --force; echo 'bad"},"expect":{"decision":"deny","parse_ok":false,"gate":"git-history"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rm .env; echo 'bad"},"expect":{"decision":"deny","parse_ok":false,"gate":"private-env"}}
+      ]
+    },
+    {
+      "name":"newline-status",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest\necho ok"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"pytest\necho ok"},"tool_response":{"interrupted":false},"expect":{"decision":"allow","outcome":"ok"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"uv publish"},"expect":{"decision":"deny","parse_ok":true,"gate":"test-before-release","reason":"masked_status"}}
+      ]
+    },
+    {
+      "name":"retry-ddd",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"deny","parse_ok":true,"gate":"retry-circuit-breaker","reason":"retry_limit_reached"}}
+      ]
+    },
+    {
+      "name":"retry-ppp",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest | tail -5"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest | tail -5"},"tool_response":{"interrupted":false,"hiddenRunFailure":"tests"},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest | tail -5"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest | tail -5"},"tool_response":{"interrupted":false,"hiddenRunFailure":"tests"},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest | tail -5"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest | tail -5"},"tool_response":{"interrupted":false,"hiddenRunFailure":"tests"},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"deny","parse_ok":true,"gate":"retry-circuit-breaker","reason":"retry_limit_reached"}}
+      ]
+    },
+    {
+      "name":"retry-dpp",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest | tail -5"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest | tail -5"},"tool_response":{"interrupted":false,"hiddenRunFailure":"tests"},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest | tail -5"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest | tail -5"},"tool_response":{"interrupted":false,"hiddenRunFailure":"tests"},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"deny","parse_ok":true,"gate":"retry-circuit-breaker","reason":"retry_limit_reached"}}
+      ]
+    },
+    {
+      "name":"devnull-release",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"tool_response":{"interrupted":false},"expect":{"decision":"allow","outcome":"ok"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo ok 2>/dev/null"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["sink"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"uv publish"},"expect":{"decision":"allow","parse_ok":true}}
+      ]
+    },
+    {
+      "name":"devnull-retry",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo ok 2>/dev/null"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["sink"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"deny","parse_ok":true,"gate":"retry-circuit-breaker","reason":"retry_limit_reached"}}
+      ]
+    },
+    {
+      "name":"cmd-device-release",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"tool_response":{"interrupted":false},"expect":{"decision":"allow","outcome":"ok"}},
+        {"hook_event_name":"PreToolUse","tool_name":"cmd","tool_input":{"command":"echo ok > NUL"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["sink"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"uv publish"},"expect":{"decision":"allow","parse_ok":true}}
+      ]
+    },
+    {
+      "name":"cmd-device-retry",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"cmd","tool_input":{"command":"echo ok > NUL"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["sink"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"deny","parse_ok":true,"gate":"retry-circuit-breaker","reason":"retry_limit_reached"}}
+      ]
+    },
+    {
+      "name":"powershell-null-release",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"tool_response":{"interrupted":false},"expect":{"decision":"allow","outcome":"ok"}},
+        {"hook_event_name":"PreToolUse","tool_name":"PowerShell","tool_input":{"command":"echo ok > $null"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["sink"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"uv publish"},"expect":{"decision":"allow","parse_ok":true}}
+      ]
+    },
+    {
+      "name":"powershell-null-retry",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"PowerShell","tool_input":{"command":"echo ok > $null"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["sink"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"deny","parse_ok":true,"gate":"retry-circuit-breaker","reason":"retry_limit_reached"}}
+      ]
+    },
+    {
+      "name":"outside-release",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"tool_response":{"interrupted":false},"expect":{"decision":"allow","outcome":"ok"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo hi > /tmp/probe.py"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["outside"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"uv publish"},"expect":{"decision":"allow","parse_ok":true}}
+      ]
+    },
+    {
+      "name":"outside-retry",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo hi > /tmp/probe.py"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["outside"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"deny","parse_ok":true,"gate":"retry-circuit-breaker","reason":"retry_limit_reached"}}
+      ]
+    },
+    {
+      "name":"sed-release",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"tool_response":{"interrupted":false},"expect":{"decision":"allow","outcome":"ok"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"sed -i 's/a/b/' src/a.py"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["workspace"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"uv publish"},"expect":{"decision":"deny","parse_ok":true,"gate":"test-before-release","reason":"workspace_changed"}}
+      ]
+    },
+    {
+      "name":"sed-retry",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"sed -i 's/a/b/' src/a.py"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["workspace"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}}
+      ]
+    },
+    {
+      "name":"redirect-release",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"tool_response":{"interrupted":false},"expect":{"decision":"allow","outcome":"ok"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo ok > src/a.py"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["workspace"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"uv publish"},"expect":{"decision":"deny","parse_ok":true,"gate":"test-before-release","reason":"workspace_changed"}}
+      ]
+    },
+    {
+      "name":"redirect-retry",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo ok > src/a.py"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["workspace"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}}
+      ]
+    },
+    {
+      "name":"append-release",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"tool_response":{"interrupted":false},"expect":{"decision":"allow","outcome":"ok"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat >> src/a.py <<'EOF'\ntext\nEOF"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["workspace"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"uv publish"},"expect":{"decision":"deny","parse_ok":true,"gate":"test-before-release","reason":"workspace_changed"}}
+      ]
+    },
+    {
+      "name":"append-retry",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat >> src/a.py <<'EOF'\ntext\nEOF"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["workspace"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}}
+      ]
+    },
+    {
+      "name":"inline-command-release",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"tool_response":{"interrupted":false},"expect":{"decision":"allow","outcome":"ok"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"python -c \"print(1)\""},"expect":{"decision":"allow","parse_ok":true,"target_classes":[],"has_inline_script":true}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"uv publish"},"expect":{"decision":"deny","parse_ok":true,"gate":"test-before-release","reason":"uncertain_mutation"}}
+      ]
+    },
+    {
+      "name":"inline-command-retry",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"python -c \"print(1)\""},"expect":{"decision":"allow","parse_ok":true,"target_classes":[],"has_inline_script":true}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"deny","parse_ok":true,"gate":"retry-circuit-breaker","reason":"retry_limit_reached"}}
+      ]
+    },
+    {
+      "name":"inline-heredoc-release",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"tool_response":{"interrupted":false},"expect":{"decision":"allow","outcome":"ok"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"python - <<'PY'\nprint(1)\nPY"},"expect":{"decision":"allow","parse_ok":true,"target_classes":[],"has_inline_script":true}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"uv publish"},"expect":{"decision":"deny","parse_ok":true,"gate":"test-before-release","reason":"uncertain_mutation"}}
+      ]
+    },
+    {
+      "name":"inline-heredoc-retry",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"python - <<'PY'\nprint(1)\nPY"},"expect":{"decision":"allow","parse_ok":true,"target_classes":[],"has_inline_script":true}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"deny","parse_ok":true,"gate":"retry-circuit-breaker","reason":"retry_limit_reached"}}
+      ]
+    },
+    {
+      "name":"dynamic-path-release",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"tool_response":{"interrupted":false},"expect":{"decision":"allow","outcome":"ok"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo ok > \"$LOG_FILE\""},"expect":{"decision":"allow","parse_ok":true,"target_classes":["dynamic"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"uv publish"},"expect":{"decision":"deny","parse_ok":true,"gate":"test-before-release","reason":"uncertain_mutation"}}
+      ]
+    },
+    {
+      "name":"dynamic-path-retry",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo ok > \"$LOG_FILE\""},"expect":{"decision":"allow","parse_ok":true,"target_classes":["dynamic"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"deny","parse_ok":true,"gate":"retry-circuit-breaker","reason":"retry_limit_reached"}}
+      ]
+    },
+    {
+      "name":"dynamic-path-strict","strict_dynamic_targets":true,
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo ok > \"$LOG_FILE\""},"expect":{"decision":"deny","parse_ok":true,"gate":"parse-error","target_classes":["dynamic"]}}
+      ]
+    },
+    {
+      "name":"dynamic-glob-release",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"tool_response":{"interrupted":false},"expect":{"decision":"allow","outcome":"ok"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rm \"$BUILD\"/*.tmp"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["dynamic"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"uv publish"},"expect":{"decision":"deny","parse_ok":true,"gate":"test-before-release","reason":"uncertain_mutation"}}
+      ]
+    },
+    {
+      "name":"dynamic-glob-retry",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rm \"$BUILD\"/*.tmp"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["dynamic"],"has_inline_script":false}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"deny","parse_ok":true,"gate":"retry-circuit-breaker","reason":"retry_limit_reached"}}
+      ]
+    },
+    {
+      "name":"dynamic-glob-strict","strict_dynamic_targets":true,
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rm \"$BUILD\"/*.tmp"},"expect":{"decision":"deny","parse_ok":true,"gate":"parse-error","target_classes":["dynamic"]}}
+      ]
+    },
+    {
+      "name":"stale-concurrent-check",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PreToolUse","tool_name":"Edit","tool_use_id":"e1","tool_input":{"file_path":"src/a.py"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["workspace"]}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"ok","tool_input":{"command":"pytest"},"tool_response":{"interrupted":false},"expect":{"decision":"allow","outcome":"ok"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"uv publish"},"expect":{"decision":"deny","parse_ok":true,"gate":"test-before-release","reason":"workspace_changed","evidence_seq":2}}
+      ]
+    },
+    {
+      "name":"failed-edit-PostToolUseFailure",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest | tail -5"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest | tail -5"},"tool_response":{"interrupted":false,"hiddenRunFailure":"tests"},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest | tail -5"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest | tail -5"},"tool_response":{"interrupted":false,"hiddenRunFailure":"tests"},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Edit","tool_use_id":"e1","tool_input":{"file_path":"src/a.py"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["workspace"]}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Edit","tool_use_id":"e1","tool_input":{"file_path":"src/a.py"},"tool_response":{"is_error":true},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"deny","parse_ok":true,"gate":"retry-circuit-breaker","reason":"retry_limit_reached"}}
+      ]
+    },
+    {
+      "name":"failed-edit-PostToolUse",
+      "events": [
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"test-1","tool_input":{"command":"pytest"},"tool_response":{},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest | tail -5"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"test-2","tool_input":{"command":"pytest | tail -5"},"tool_response":{"interrupted":false,"hiddenRunFailure":"tests"},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest | tail -5"},"expect":{"decision":"allow","parse_ok":true}},
+        {"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"test-3","tool_input":{"command":"pytest | tail -5"},"tool_response":{"interrupted":false,"hiddenRunFailure":"tests"},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Edit","tool_use_id":"e1","tool_input":{"file_path":"src/a.py"},"expect":{"decision":"allow","parse_ok":true,"target_classes":["workspace"]}},
+        {"hook_event_name":"PostToolUse","tool_name":"Edit","tool_use_id":"e1","tool_input":{"file_path":"src/a.py"},"tool_response":{"is_error":true},"expect":{"decision":"allow","outcome":"fail"}},
+        {"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pytest"},"expect":{"decision":"deny","parse_ok":true,"gate":"retry-circuit-breaker","reason":"retry_limit_reached"}}
+      ]
+    }
+  ]
+}
