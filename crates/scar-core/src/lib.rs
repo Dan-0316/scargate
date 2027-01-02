@@ -12,6 +12,7 @@ pub mod playbook;
 pub mod redact;
 pub mod schema;
 pub mod shell;
+pub mod witness;
 
 // Gate and Playbook contain ordered fields and vectors, never unordered maps.
 fn snapshot_sha256(snapshot: &impl serde::Serialize) -> String {

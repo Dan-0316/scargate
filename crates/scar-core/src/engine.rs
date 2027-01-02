@@ -1,7 +1,7 @@
 //! Evaluate one event without mutating policy or history.
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -12,9 +12,11 @@ use crate::matcher::{
 use crate::path::{PathResolver, TargetClass};
 use crate::schema::TriState::{Matched, NotMatched, Unknown};
 use crate::schema::{
-    ClientCapabilities, Condition, CountBy, Decision, EventKind, EventSpec, Gate, MustAllow,
-    OnParseError, Outcome, Policy,
+    ClientCapabilities, Condition, CountBy, Decision, Effect, EventKind, EventSpec, Gate,
+    MustAllow, OnParseError, Outcome, Policy,
 };
+use crate::shell::Connector;
+use crate::witness::{compare_witness, WitnessComparison};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvaluationReport {
@@ -44,6 +46,7 @@ pub enum EvidenceFailure {
     MaskedStatus { seq: u64 },
     UnparsedCheck { seq: u64 },
     WorkspaceChanged { seq: u64 },
+    WorkspaceWitnessChanged { check_seq: u64 },
     UncertainMutation { seq: u64 },
     RetryLimitReached { observed: u32, threshold: u32 },
     ArmedBy { seq: u64 },
@@ -93,17 +96,32 @@ impl Policy {
             match &gate.condition {
                 Condition::RequireLatest {
                     event,
-                    invalidate_on: Some(_),
+                    invalidate_on,
                 }
                 | Condition::RequirePrior {
                     event,
-                    invalidate_on: Some(_),
+                    invalidate_on,
+                } => {
+                    if event.kind == EventKind::PostTool {
+                        filters.push((EventKind::PreTool, None));
+                    }
+                    if invalidate_on
+                        .as_ref()
+                        .is_some_and(|inv| inv.effect == Some(Effect::WorkspaceWrite))
+                    {
+                        filters.extend(EventSpec::POST_RESULTS.iter().map(|&kind| (kind, None)));
+                    }
                 }
-                | Condition::ForbidUntil {
-                    release_event: event,
-                    ..
-                } if event.kind == EventKind::PostTool => {
-                    filters.push((EventKind::PreTool, None));
+                Condition::ForbidUntil {
+                    arm_event,
+                    release_event,
+                } => {
+                    if release_event.kind == EventKind::PostTool {
+                        filters.push((EventKind::PreTool, None));
+                    }
+                    if arm_event.effect == Some(Effect::WorkspaceWrite) {
+                        filters.extend(EventSpec::POST_RESULTS.iter().map(|&kind| (kind, None)));
+                    }
                 }
                 Condition::Count {
                     reset_event: Some(reset),
@@ -115,6 +133,71 @@ impl Policy {
             }
         }
         filters
+    }
+
+    /// True only at the two witness sampling points:
+    /// 1. A passing PostTool that satisfies a workspace-freshness prerequisite/release.
+    /// 2. A non-exempt PreTool that triggers a workspace-freshness gate.
+    pub fn needs_workspace_witness(
+        &self,
+        event: &RuntimeEvent,
+        resolver: Option<&PathResolver>,
+    ) -> bool {
+        match event.kind {
+            EventKind::PostTool if event.outcome == Outcome::Ok => self.gates.iter().any(|gate| {
+                let req = match &gate.condition {
+                    Condition::RequireLatest {
+                        event: req,
+                        invalidate_on: Some(inv),
+                    }
+                    | Condition::RequirePrior {
+                        event: req,
+                        invalidate_on: Some(inv),
+                    } if inv.effect == Some(Effect::WorkspaceWrite) => req,
+                    Condition::ForbidUntil {
+                        arm_event,
+                        release_event,
+                    } if arm_event.effect == Some(Effect::WorkspaceWrite) => release_event,
+                    _ => return false,
+                };
+                let check = EventMatcher::new(req);
+                check.matches(event, resolver) == Matched
+                    && evidence_failure_for(event, Some(&check)).is_none()
+            }),
+            EventKind::PreTool => self.gates.iter().any(|gate| {
+                let uses_witness = matches!(
+                    &gate.condition,
+                    Condition::RequireLatest {
+                        invalidate_on: Some(inv),
+                        ..
+                    }
+                    | Condition::RequirePrior {
+                        invalidate_on: Some(inv),
+                        ..
+                    } if inv.effect == Some(Effect::WorkspaceWrite)
+                ) || matches!(
+                    &gate.condition,
+                    Condition::ForbidUntil { arm_event, .. }
+                        if arm_event.effect == Some(Effect::WorkspaceWrite)
+                );
+                if !uses_witness || matches_event_spec(&gate.trigger, event, resolver) != Matched {
+                    return false;
+                }
+                if !gate.applies_when.is_global() && !event.cwd.is_empty() {
+                    let cwd = Path::new(&event.workspace_root).join(&event.cwd);
+                    if matches_applies_when(&gate.applies_when, &cwd).unwrap_or(Unknown)
+                        == NotMatched
+                    {
+                        return false;
+                    }
+                }
+                !gate
+                    .must_allow
+                    .iter()
+                    .any(|ex| EventMatcher::exception(&ex.event).matches(event, resolver) == Matched)
+            }),
+            _ => false,
+        }
     }
 }
 
@@ -147,6 +230,23 @@ pub fn matches_recovery(spec: &EventSpec, event: &RuntimeEvent) -> bool {
     check.matches(event, None) == Matched && evidence_failure_for(event, Some(&check)).is_none()
 }
 
+fn event_is_background(event: &RuntimeEvent) -> bool {
+    event.is_background
+        || event.shell().as_deref().is_some_and(|s| {
+            s.has_background_job
+                || s.segments
+                    .iter()
+                    .any(|seg| seg.connector_after == Some(Connector::Amp))
+        })
+}
+
+fn tools_compatible(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
+}
+
 fn evidence_failure_for(
     event: &RuntimeEvent,
     target: Option<&EventMatcher<'_>>,
@@ -156,13 +256,24 @@ fn evidence_failure_for(
     if !event.parse_ok || shell.as_ref().is_some_and(|s| !s.parse_ok) {
         return Some(EvidenceFailure::UnparsedCheck { seq });
     }
-    let shell = shell?;
-    if (!shell.has_compound_or_semi && shell.segments.iter().all(|s| s.status_attributable))
-        || target.is_some_and(|check| check.target_status_attributable(&shell, event.outcome))
-    {
-        return None;
+    if let Some(shell) = shell {
+        if shell.has_background_job {
+            return Some(EvidenceFailure::MaskedStatus { seq });
+        }
+        if event.is_background {
+            return Some(EvidenceFailure::UnobservedResult { seq });
+        }
+        if (!shell.has_compound_or_semi && shell.segments.iter().all(|s| s.status_attributable))
+            || target.is_some_and(|check| check.target_status_attributable(&shell, event.outcome))
+        {
+            return None;
+        }
+        return Some(EvidenceFailure::MaskedStatus { seq });
     }
-    Some(EvidenceFailure::MaskedStatus { seq })
+    if event.is_background {
+        return Some(EvidenceFailure::UnobservedResult { seq });
+    }
+    None
 }
 
 fn same_bucket(by: CountBy, current: &RuntimeEvent, past: &RuntimeEvent) -> bool {
@@ -186,6 +297,34 @@ fn mutation_reason(
     }
 }
 
+/// Validate the unique PreTool start (if present in `before`) for a completed check.
+/// Duplicate starts, conflicting tool names, or a background PreTool refuse credential reuse.
+fn check_start_index(
+    before: &[&RuntimeEvent],
+    result: &RuntimeEvent,
+) -> Result<Option<usize>, EvidenceFailure> {
+    if result.kind != EventKind::PostTool || result.outcome != Outcome::Ok {
+        return Ok(None);
+    }
+    let Some(id) = result.invocation_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    let mut matches = before
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind == EventKind::PreTool && e.invocation_id.as_deref() == Some(id));
+    let Some((start, pre)) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some()
+        || !tools_compatible(pre.tool.as_deref(), result.tool.as_deref())
+        || event_is_background(pre)
+    {
+        return Err(EvidenceFailure::UnobservedResult { seq: result.seq });
+    }
+    Ok(Some(start))
+}
+
 // A result can arrive after a write even though the check ran against older files.
 fn mutation_during_check(
     before: &[&RuntimeEvent],
@@ -193,20 +332,136 @@ fn mutation_during_check(
     invalidate: &EventMatcher<'_>,
     resolver: Option<&PathResolver>,
 ) -> Option<EvidenceFailure> {
-    if result.kind != EventKind::PostTool || result.outcome != Outcome::Ok {
-        return None;
-    }
-    let id = result
-        .invocation_id
-        .as_deref()
-        .filter(|id| !id.is_empty())?;
-    let start = before
-        .iter()
-        .rposition(|e| e.kind == EventKind::PreTool && e.invocation_id.as_deref() == Some(id))?;
+    let start = match check_start_index(before, result) {
+        Ok(Some(start)) => start,
+        Ok(None) => return None,
+        Err(reason) => return Some(reason),
+    };
     before[start + 1..]
         .iter()
         .rev()
         .find_map(|e| mutation_reason(invalidate, e, resolver))
+}
+
+fn witness_reconcilable(
+    event: &RuntimeEvent,
+    post_completions: &HashMap<&str, Vec<&RuntimeEvent>>,
+    pre_id_counts: &HashMap<&str, usize>,
+) -> bool {
+    if !event.parse_ok || event_is_background(event) {
+        return false;
+    }
+    if event.shell().as_deref().is_some_and(|s| !s.parse_ok) {
+        return false;
+    }
+    match event.kind {
+        EventKind::PreTool => {
+            let Some(id) = event.invocation_id.as_deref().filter(|id| !id.is_empty()) else {
+                return false;
+            };
+            if pre_id_counts.get(id) != Some(&1) {
+                return false;
+            }
+            let Some(posts) = post_completions.get(id) else {
+                return false;
+            };
+            let mut matched_completion = false;
+            for &post in posts {
+                if post.seq <= event.seq {
+                    continue;
+                }
+                if !tools_compatible(event.tool.as_deref(), post.tool.as_deref()) {
+                    continue;
+                }
+                if event_is_background(post) {
+                    return false;
+                }
+                matched_completion = true;
+            }
+            matched_completion
+        }
+        kind if EventSpec::POST_RESULTS.contains(&kind) => true,
+        _ => false,
+    }
+}
+
+/// Evaluate the entire interval between a qualifying check and the current
+/// release so a newer completed Unknown never hides an earlier confirmed write.
+fn invalidation_for_check(
+    full_history: &[&RuntimeEvent],
+    check_index: usize,
+    current: &RuntimeEvent,
+    invalidate_spec: &EventSpec,
+    invalidate: &EventMatcher<'_>,
+    during_invalidate: &EventMatcher<'_>,
+    resolver: Option<&PathResolver>,
+) -> Option<EvidenceFailure> {
+    let check = full_history[check_index];
+    let before = &full_history[..check_index];
+    let after = &full_history[check_index + 1..];
+    let use_witness = invalidate_spec.effect == Some(Effect::WorkspaceWrite);
+    if !use_witness {
+        return after
+            .iter()
+            .rev()
+            .find_map(|e| mutation_reason(invalidate, e, resolver))
+            .or_else(|| mutation_during_check(before, check, during_invalidate, resolver));
+    }
+
+    // Detect duplicate PreTool invocation IDs across the whole visible window.
+    let mut pre_id_counts: HashMap<&str, usize> = HashMap::new();
+    for &e in full_history {
+        if e.kind == EventKind::PreTool {
+            if let Some(id) = e.invocation_id.as_deref().filter(|id| !id.is_empty()) {
+                *pre_id_counts.entry(id).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut post_completions: HashMap<&str, Vec<&RuntimeEvent>> = HashMap::new();
+    for &e in after {
+        if EventSpec::POST_RESULTS.contains(&e.kind) {
+            if let Some(id) = e.invocation_id.as_deref().filter(|id| !id.is_empty()) {
+                post_completions.entry(id).or_default().push(e);
+            }
+        }
+    }
+
+    let mut confirmed = None;
+    let mut unresolved = None;
+    let mut completed_uncertain = None;
+    for &e in after.iter().rev() {
+        match invalidate.matches(e, resolver) {
+            NotMatched => {}
+            Matched => {
+                confirmed.get_or_insert(EvidenceFailure::WorkspaceChanged { seq: e.seq });
+            }
+            Unknown => {
+                let reason = EvidenceFailure::UncertainMutation { seq: e.seq };
+                if witness_reconcilable(e, &post_completions, &pre_id_counts) {
+                    completed_uncertain.get_or_insert(reason);
+                } else {
+                    unresolved.get_or_insert(reason);
+                }
+            }
+        }
+    }
+
+    if let Some(reason) = confirmed.or(unresolved) {
+        return Some(reason);
+    }
+    if let Some(during) = mutation_during_check(before, check, during_invalidate, resolver) {
+        return Some(during);
+    }
+    match compare_witness(
+        check.workspace_witness.as_ref(),
+        current.workspace_witness.as_ref(),
+    ) {
+        WitnessComparison::Changed => Some(EvidenceFailure::WorkspaceWitnessChanged {
+            check_seq: check.seq,
+        }),
+        WitnessComparison::UnchangedNonEmpty => None,
+        WitnessComparison::UnchangedEmpty | WitnessComparison::Unavailable => completed_uncertain,
+    }
 }
 
 fn condition_reason(
@@ -230,15 +485,8 @@ fn condition_reason(
             let check = EventMatcher::new(event);
             let invalidate = invalidate_on.as_ref().map(EventMatcher::new);
             let mut newest_failure = None;
-            let mut invalidated = None;
             for (index, &past) in history.iter().enumerate().rev() {
                 let seq = past.seq;
-                if let Some(invalidate) = invalidate.as_ref().filter(|_| invalidated.is_none()) {
-                    invalidated = mutation_reason(invalidate, past, resolver);
-                    if invalidated.is_some() && newest_failure.is_some() {
-                        break;
-                    }
-                }
                 // An edit explains why an older pass is stale only if a pass existed.
                 // RequirePrior may search past failures, but cannot reuse a stale pass.
                 let failure = match check.attempt(past, resolver) {
@@ -254,21 +502,27 @@ fn condition_reason(
                     Matched => match check.status(past) {
                         NotMatched => Some(FailedCheck { seq }),
                         Unknown => Some(UnobservedResult { seq }),
-                        Matched => evidence_failure_for(past, Some(&check)),
+                        Matched => evidence_failure_for(past, Some(&check))
+                            .or_else(|| check_start_index(&history[..index], past).err()),
                     },
                 };
                 let Some(failure) = failure else {
-                    return invalidated.or_else(|| {
-                        mutation_during_check(
-                            &history[..index],
-                            past,
-                            invalidate.as_ref()?,
-                            resolver,
-                        )
-                    });
+                    return invalidate_on.as_ref().zip(invalidate.as_ref()).and_then(
+                        |(spec, matcher)| {
+                            invalidation_for_check(
+                                history, index, current, spec, matcher, matcher, resolver,
+                            )
+                        },
+                    );
                 };
                 if latest {
-                    return invalidated.or(Some(failure));
+                    let confirmed_after = invalidate.as_ref().and_then(|matcher| {
+                        history[index + 1..].iter().rev().find_map(|e| {
+                            (matcher.matches(e, resolver) == Matched)
+                                .then_some(WorkspaceChanged { seq: e.seq })
+                        })
+                    });
+                    return confirmed_after.or(Some(failure));
                 }
                 newest_failure.get_or_insert(failure);
             }
@@ -333,14 +587,28 @@ fn condition_reason(
                 if release.matches(past, resolver) == Matched
                     && evidence_failure_for(past, Some(&release)).is_none()
                 {
-                    // ForbidUntil has no separate invalidate_on. A successful release
-                    // check must still cover writes made while it was running.
-                    if let Some(reason) = mutation_during_check(
-                        &history[..index],
-                        past,
-                        &EventMatcher::new(&EventSpec::WORKSPACE_WRITE),
-                        resolver,
-                    ) {
+                    let workspace_write = EventSpec::WORKSPACE_WRITE;
+                    let during_write = EventMatcher::new(&workspace_write);
+                    if arm_event.effect == Some(Effect::WorkspaceWrite) {
+                        if let Some(reason) = invalidation_for_check(
+                            history,
+                            index,
+                            current,
+                            arm_event,
+                            &arm,
+                            &during_write,
+                            resolver,
+                        ) {
+                            stale.get_or_insert(reason);
+                            continue;
+                        }
+                        return None;
+                    }
+                    // ForbidUntil without a workspace_write arm still requires the
+                    // release check to cover writes made while it was running.
+                    if let Some(reason) =
+                        mutation_during_check(&history[..index], past, &during_write, resolver)
+                    {
                         stale.get_or_insert(reason);
                         continue;
                     }
@@ -1519,5 +1787,395 @@ mod tests {
         policy.gates[3].message.push('!');
         assert_ne!(digest, policy.gates[3].snapshot_sha256());
         assert_eq!(digest, report.winning_gate.unwrap().snapshot_sha256());
+    }
+
+    #[test]
+    fn witness_reconciles_completed_unknowns_and_never_masks_confirmed_or_inflight_writes() {
+        use crate::witness::{WorkspaceWitness, WITNESS_VERSION};
+
+        let witness = |digest: &str, file_count: u32| {
+            Some(WorkspaceWitness::Complete {
+                version: WITNESS_VERSION,
+                digest: digest.into(),
+                file_count,
+            })
+        };
+        let rule = gate(json!({
+            "type":"require_latest",
+            "event":{"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"},
+            "invalidate_on":{"kind":"pre_tool","effect":"workspace_write"}
+        }));
+        let policy = Policy {
+            gates: vec![rule.clone()],
+            playbooks: vec![],
+        };
+        // Trap 2: release-only policy must still request PostTool/PostToolFailure in history_filter.
+        let filter = policy.history_filter();
+        assert!(filter.contains(&(EventKind::PostTool, None)));
+        assert!(filter.contains(&(EventKind::PostToolFailure, None)));
+
+        // Sampling points: Read/Grep/Edit/failed check never sample; passing check and release do.
+        assert!(!policy.needs_workspace_witness(&event(1, EventKind::PreTool, "read"), None));
+        assert!(!policy.needs_workspace_witness(&event(1, EventKind::PostTool, "edit"), None));
+        assert!(!policy.needs_workspace_witness(&post(1, "pytest", Outcome::Fail), None));
+        assert!(policy.needs_workspace_witness(&post(1, "pytest", Outcome::Ok), None));
+        assert!(policy.needs_workspace_witness(&shell(1, "git push"), None));
+        assert!(!policy.needs_workspace_witness(&shell(1, "git status"), None));
+
+        let mut pass = post(2, "pytest", Outcome::Ok);
+        pass.invocation_id = Some("t1".into());
+        pass.workspace_witness = witness("h1", 5);
+
+        let mut publish = shell(10, "git push");
+        publish.workspace_witness = witness("h1", 5);
+
+        // Completed read-only inline script, unknown program, and dynamic target allow with matching witness.
+        for cmd in [
+            "python -c 'print(1)'",
+            "jq . pyproject.toml",
+            "cargo fmt",
+            r#"echo ok > "$LOG""#,
+        ] {
+            let mut pre = shell(4, cmd);
+            pre.invocation_id = Some("u1".into());
+            let mut done = post(5, cmd, Outcome::Ok);
+            done.invocation_id = Some("u1".into());
+            assert_eq!(
+                evaluate(&rule, &publish, &[pass.clone(), pre.clone(), done.clone()]).decision,
+                Decision::Allow,
+                "{cmd}"
+            );
+            // Missing Post (in-flight / unpaired) still denies even with matching witness.
+            let inflight = evaluate(&rule, &publish, &[pass.clone(), pre.clone()]);
+            assert_eq!(inflight.decision, Decision::Deny, "{cmd}");
+            assert_eq!(
+                inflight.evaluations[0].reason,
+                Some(EvidenceFailure::UncertainMutation { seq: 4 })
+            );
+        }
+
+        // Background `&` unknown command cannot be reconciled even after PostTool arrives.
+        let mut bg_pre = shell(4, "python script.py &");
+        bg_pre.invocation_id = Some("bg1".into());
+        let mut bg_post = post(5, "python script.py &", Outcome::Ok);
+        bg_post.invocation_id = Some("bg1".into());
+        let bg = evaluate(&rule, &publish, &[pass.clone(), bg_pre, bg_post]);
+        assert_eq!(bg.decision, Decision::Deny);
+        assert_eq!(
+            bg.evaluations[0].reason,
+            Some(EvidenceFailure::UncertainMutation { seq: 4 })
+        );
+
+        // Trap 1: confirmed write (#3) followed by completed Unknown (#4/#5) MUST still deny with #3.
+        let mut py_pre = shell(4, "python -c 'print(1)'");
+        py_pre.invocation_id = Some("u1".into());
+        let mut py_post = post(5, "python -c 'print(1)'", Outcome::Ok);
+        py_post.invocation_id = Some("u1".into());
+        let trap1 = evaluate(
+            &rule,
+            &publish,
+            &[
+                pass.clone(),
+                edit(3, "src/a.py"),
+                py_pre.clone(),
+                py_post.clone(),
+            ],
+        );
+        assert_eq!(trap1.decision, Decision::Deny);
+        assert_eq!(
+            trap1.evaluations[0].reason,
+            Some(EvidenceFailure::WorkspaceChanged { seq: 3 })
+        );
+
+        // Witness mismatch with no write event (e.g., IDE edit) denies with WorkspaceWitnessChanged.
+        let mut changed_publish = publish.clone();
+        changed_publish.workspace_witness = witness("h2", 5);
+        let ide = evaluate(&rule, &changed_publish, &[pass.clone()]);
+        assert_eq!(ide.decision, Decision::Deny);
+        assert_eq!(
+            ide.evaluations[0].reason,
+            Some(EvidenceFailure::WorkspaceWitnessChanged { check_seq: 2 })
+        );
+
+        // Empty directory: Complete(0)->Complete(0) cannot clear Unknown; Complete(0)->Complete(1) denies.
+        let mut empty_pass = pass.clone();
+        empty_pass.workspace_witness = witness("empty", 0);
+        let mut empty_pub = publish.clone();
+        empty_pub.workspace_witness = witness("empty", 0);
+        let empty_unknown = evaluate(
+            &rule,
+            &empty_pub,
+            &[empty_pass.clone(), py_pre.clone(), py_post.clone()],
+        );
+        assert_eq!(empty_unknown.decision, Decision::Deny);
+        assert_eq!(
+            empty_unknown.evaluations[0].reason,
+            Some(EvidenceFailure::UncertainMutation { seq: 4 })
+        );
+        let mut one_file_pub = publish.clone();
+        one_file_pub.workspace_witness = witness("one", 1);
+        let empty_to_one = evaluate(&rule, &one_file_pub, &[empty_pass]);
+        assert_eq!(empty_to_one.decision, Decision::Deny);
+        assert_eq!(
+            empty_to_one.evaluations[0].reason,
+            Some(EvidenceFailure::WorkspaceWitnessChanged { check_seq: 2 })
+        );
+
+        // Truncated witness degrades cleanly: git status allows, cargo fmt denies conservatively.
+        let mut trunc_pass = pass.clone();
+        trunc_pass.workspace_witness = Some(WorkspaceWitness::Truncated {
+            version: WITNESS_VERSION,
+        });
+        let mut trunc_pub = publish.clone();
+        trunc_pub.workspace_witness = Some(WorkspaceWitness::Truncated {
+            version: WITNESS_VERSION,
+        });
+        let mut status_pre = shell(4, "git status");
+        status_pre.invocation_id = Some("g1".into());
+        let mut status_post = post(5, "git status", Outcome::Ok);
+        status_post.invocation_id = Some("g1".into());
+        assert_eq!(
+            evaluate(
+                &rule,
+                &trunc_pub,
+                &[trunc_pass.clone(), status_pre, status_post]
+            )
+            .decision,
+            Decision::Allow
+        );
+        let mut fmt_pre = shell(4, "cargo fmt");
+        fmt_pre.invocation_id = Some("f1".into());
+        let mut fmt_post = post(5, "cargo fmt", Outcome::Ok);
+        fmt_post.invocation_id = Some("f1".into());
+        let fmt_trunc = evaluate(&rule, &trunc_pub, &[trunc_pass, fmt_pre, fmt_post]);
+        assert_eq!(fmt_trunc.decision, Decision::Deny);
+        assert_eq!(
+            fmt_trunc.evaluations[0].reason,
+            Some(EvidenceFailure::UncertainMutation { seq: 4 })
+        );
+
+        // Mutation during check is never cleared by a post-check witness.
+        let mut test_start = shell(1, "pytest");
+        test_start.invocation_id = Some("t1".into());
+        let mut mid_pre = shell(2, "python -c 'x'");
+        mid_pre.invocation_id = Some("m1".into());
+        let mut mid_post = post(3, "python -c 'x'", Outcome::Ok);
+        mid_post.invocation_id = Some("m1".into());
+        let mut test_end = post(4, "pytest", Outcome::Ok);
+        test_end.invocation_id = Some("t1".into());
+        test_end.workspace_witness = witness("h1", 5);
+        let during = evaluate(
+            &rule,
+            &publish,
+            &[test_start, mid_pre, mid_post, test_end],
+        );
+        assert_eq!(during.decision, Decision::Deny);
+        assert_eq!(
+            during.evaluations[0].reason,
+            Some(EvidenceFailure::UncertainMutation { seq: 2 })
+        );
+
+        // Nested background job & client is_background cannot reconcile via witness or pass checks.
+        let mut nested_bg_pre = shell(4, "bash -c 'python script.py &' && echo ready");
+        nested_bg_pre.invocation_id = Some("nbg1".into());
+        let mut nested_bg_post = post(5, "bash -c 'python script.py &' && echo ready", Outcome::Ok);
+        nested_bg_post.invocation_id = Some("nbg1".into());
+        assert_eq!(
+            evaluate(&rule, &publish, &[pass.clone(), nested_bg_pre, nested_bg_post]).decision,
+            Decision::Deny
+        );
+        let mut client_bg_pre = shell(4, "python script.py");
+        client_bg_pre.invocation_id = Some("cbg1".into());
+        client_bg_pre.is_background = true;
+        let mut client_bg_post = post(5, "python script.py", Outcome::Ok);
+        client_bg_post.invocation_id = Some("cbg1".into());
+        assert_eq!(
+            evaluate(&rule, &publish, &[pass.clone(), client_bg_pre, client_bg_post]).decision,
+            Decision::Deny
+        );
+        let mut bg_post_only = post(5, "python script.py", Outcome::Ok);
+        bg_post_only.invocation_id = Some("cbg2".into());
+        bg_post_only.is_background = true;
+        let mut normal_pre = shell(4, "python script.py");
+        normal_pre.invocation_id = Some("cbg2".into());
+        assert_eq!(
+            evaluate(&rule, &publish, &[pass.clone(), normal_pre, bg_post_only]).decision,
+            Decision::Deny
+        );
+        let mut bg_check = post(2, "pytest", Outcome::Ok);
+        bg_check.is_background = true;
+        bg_check.workspace_witness = witness("h1", 5);
+        assert_eq!(evaluate(&rule, &publish, &[bg_check]).decision, Decision::Deny);
+
+        // Duplicate invocation_id for the check start itself refuses credential reuse.
+        let mut dup_t1 = shell(1, "pytest");
+        dup_t1.invocation_id = Some("t1".into());
+        let mut dup_t2 = shell(3, "pytest");
+        dup_t2.invocation_id = Some("t1".into());
+        let mut dup_end = post(4, "pytest", Outcome::Ok);
+        dup_end.invocation_id = Some("t1".into());
+        dup_end.workspace_witness = witness("h1", 5);
+        let dup_check = evaluate(
+            &rule,
+            &publish,
+            &[dup_t1, edit(2, "src/app.py"), dup_t2, dup_end],
+        );
+        assert_eq!(dup_check.decision, Decision::Deny);
+        assert_eq!(
+            dup_check.evaluations[0].reason,
+            Some(EvidenceFailure::UnobservedResult { seq: 4 })
+        );
+
+        // Duplicate invocation_id across the whole window or mismatched tool refuses reconciliation.
+        let mut earlier_pre = shell(1, "echo hi");
+        earlier_pre.invocation_id = Some("u1".into());
+        assert_eq!(
+            evaluate(
+                &rule,
+                &publish,
+                &[earlier_pre, pass.clone(), py_pre.clone(), py_post.clone()]
+            )
+            .decision,
+            Decision::Deny
+        );
+        let mut wrong_tool_post = event(5, EventKind::PostTool, "edit");
+        wrong_tool_post.invocation_id = Some("u1".into());
+        assert_eq!(
+            evaluate(&rule, &publish, &[pass.clone(), py_pre.clone(), wrong_tool_post]).decision,
+            Decision::Deny
+        );
+        let mut omitted_tool_post = event(5, EventKind::PostTool, "");
+        omitted_tool_post.invocation_id = Some("u1".into());
+        assert_eq!(
+            evaluate(&rule, &publish, &[pass.clone(), py_pre.clone(), omitted_tool_post]).decision,
+            Decision::Allow
+        );
+
+        // ForbidUntil with workspace_write arm shares full 5-level invalidation semantics.
+        let forbid = gate(json!({
+            "type":"forbid_until",
+            "arm_event":{"kind":"pre_tool","effect":"workspace_write"},
+            "release_event":{"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"}
+        }));
+        let mut unfin = shell(4, "python script.py");
+        unfin.invocation_id = Some("unfin".into());
+        let forbid_unfin = evaluate(
+            &forbid,
+            &publish,
+            &[edit(1, "src/a.py"), pass.clone(), unfin],
+        );
+        assert_eq!(forbid_unfin.decision, Decision::Deny);
+        assert_eq!(
+            forbid_unfin.evaluations[0].reason,
+            Some(EvidenceFailure::UncertainMutation { seq: 4 })
+        );
+        let mut fmt_p = shell(4, "cargo fmt");
+        fmt_p.invocation_id = Some("fmt1".into());
+        let mut fmt_d = post(5, "cargo fmt", Outcome::Ok);
+        fmt_d.invocation_id = Some("fmt1".into());
+        assert_eq!(
+            evaluate(
+                &forbid,
+                &publish,
+                &[edit(1, "src/a.py"), pass.clone(), fmt_p.clone(), fmt_d.clone()]
+            )
+            .decision,
+            Decision::Allow
+        );
+        let mut forbid_trunc_pass = pass.clone();
+        forbid_trunc_pass.workspace_witness = Some(WorkspaceWitness::Truncated {
+            version: WITNESS_VERSION,
+        });
+        let forbid_trunc = evaluate(
+            &forbid,
+            &publish,
+            &[edit(1, "src/a.py"), forbid_trunc_pass, fmt_p, fmt_d],
+        );
+        assert_eq!(forbid_trunc.decision, Decision::Deny);
+        assert_eq!(
+            forbid_trunc.evaluations[0].reason,
+            Some(EvidenceFailure::UncertainMutation { seq: 4 })
+        );
+        // Never armed -> still Allow.
+        assert_eq!(evaluate(&forbid, &publish, &[]).decision, Decision::Allow);
+
+        // Background PreTool check + plain PostTool (without background flag) refuses reuse.
+        let mut bg_pre_check = shell(1, "pytest");
+        bg_pre_check.invocation_id = Some("bgchk".into());
+        bg_pre_check.is_background = true;
+        let mut plain_post_check = post(2, "pytest", Outcome::Ok);
+        plain_post_check.invocation_id = Some("bgchk".into());
+        plain_post_check.workspace_witness = witness("h1", 5);
+        let bg_pre_res = evaluate(&rule, &publish, &[bg_pre_check, plain_post_check.clone()]);
+        assert_eq!(bg_pre_res.decision, Decision::Deny);
+        assert_eq!(
+            bg_pre_res.evaluations[0].reason,
+            Some(EvidenceFailure::UnobservedResult { seq: 2 })
+        );
+
+        // PreTool tool mismatch with check PostTool refuses reuse (instead of ignoring PreTool).
+        let mut wrong_pre_check = event(1, EventKind::PreTool, "edit");
+        wrong_pre_check.invocation_id = Some("bgchk".into());
+        let tool_mismatch_res = evaluate(&rule, &publish, &[wrong_pre_check, plain_post_check]);
+        assert_eq!(tool_mismatch_res.decision, Decision::Deny);
+        assert_eq!(
+            tool_mismatch_res.evaluations[0].reason,
+            Some(EvidenceFailure::UnobservedResult { seq: 2 })
+        );
+
+        // ForbidUntil with narrowed arm_event (tool="edit", effect="workspace_write") must still
+        // catch a Bash redirect during the release check via unfiltered WORKSPACE_WRITE.
+        let edit_forbid = gate(json!({
+            "type":"forbid_until",
+            "arm_event":{"kind":"pre_tool","tool":"edit","effect":"workspace_write"},
+            "release_event":{"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"}
+        }));
+        let mut t_start = shell(2, "pytest");
+        t_start.invocation_id = Some("ef1".into());
+        let mut t_end = post(4, "pytest", Outcome::Ok);
+        t_end.invocation_id = Some("ef1".into());
+        t_end.workspace_witness = witness("h1", 5);
+        let bash_during = evaluate(
+            &edit_forbid,
+            &publish,
+            &[
+                edit(1, "src/a.py"),
+                t_start,
+                shell(3, "echo x > src/b.py"),
+                t_end,
+            ],
+        );
+        assert_eq!(bash_during.decision, Decision::Deny);
+        assert_eq!(
+            bash_during.evaluations[0].reason,
+            Some(EvidenceFailure::WorkspaceChanged { seq: 3 })
+        );
+
+        // RequirePrior falls back to an earlier valid pass when a newer attempt had a background Pre;
+        // RequireLatest (without invalidate_on) still requests PreTool in history_filter and denies.
+        let prior_only = gate(json!({
+            "type":"require_prior",
+            "event":{"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"}
+        }));
+        let latest_only = gate(json!({
+            "type":"require_latest",
+            "event":{"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"}
+        }));
+        for r in [&prior_only, &latest_only] {
+            let p = Policy {
+                gates: vec![r.clone()],
+                playbooks: vec![],
+            };
+            assert!(p.history_filter().contains(&(EventKind::PreTool, None)));
+        }
+        let valid_pass = post(1, "pytest", Outcome::Ok);
+        let mut bg_pre2 = shell(2, "pytest");
+        bg_pre2.invocation_id = Some("b2".into());
+        bg_pre2.is_background = true;
+        let mut bg_post2 = post(3, "pytest", Outcome::Ok);
+        bg_post2.invocation_id = Some("b2".into());
+        let h_mixed = [valid_pass, bg_pre2, bg_post2];
+        assert_eq!(evaluate(&prior_only, &publish, &h_mixed).decision, Decision::Allow);
+        assert_eq!(evaluate(&latest_only, &publish, &h_mixed).decision, Decision::Deny);
     }
 }

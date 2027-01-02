@@ -1197,3 +1197,248 @@ condition={type="match"}
     );
     assert_eq!(ui.state()["gates"][0]["id"], "b");
 }
+
+#[test]
+fn witness_reconciles_live_readonly_commands_detects_disk_edits_and_explains_reason() {
+    let s = Sandbox::new();
+    fs::create_dir_all(s.project.join("src")).unwrap();
+    fs::write(s.project.join("src/app.py"), "x = 1\n").unwrap();
+    fs::write(s.project.join("pyproject.toml"), "[project]\nname = 'demo'\n").unwrap();
+
+    // Install ONLY test-before-release (no Count gate) to verify Trap 2 history_filter.
+    let release_only = r#"[[gates]]
+id = "test-before-release"
+trigger = { kind = "pre_tool", tool = "shell", command_regex = '^(?:uv publish|npm publish)(?:\s|$)' }
+condition = { type = "require_latest", event = { kind = "post_tool", tool = "shell", command_regex = '^pytest(?:\s|$)', outcome = "ok" }, invalidate_on = { kind = "pre_tool", effect = "workspace_write" } }
+decision = "deny"
+on_parse_error = "deny"
+message = "Run tests before releasing."
+"#;
+    fs::create_dir_all(s.state.join("gates")).unwrap();
+    fs::write(s.state.join("gates/release.toml"), release_only).unwrap();
+
+    let hook = |session: &str, kind: &str, tool: &str, input: Value, id: &str| {
+        s.hook(
+            "claude",
+            kind,
+            "enforce",
+            json!({"session_id":session,"cwd":s.project,"tool_name":tool,
+                "tool_input":input,"tool_use_id":id,"tool_response":{"interrupted":false}}),
+        )
+    };
+
+    // Ordinary Read/Grep/Edit never sample witness.
+    success(hook("w", "PreToolUse", "Read", json!({"file_path":"src/app.py"}), "r1"));
+    success(hook("w", "PostToolUse", "Read", json!({"file_path":"src/app.py"}), "r1"));
+    let read_witness: Option<String> = s
+        .db()
+        .query_row(
+            "SELECT json_extract(event_json,'$.workspace_witness') FROM events WHERE session_id='w' AND seq=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(read_witness.is_none());
+
+    // Passing pytest captures witness; completed read-only inline script & unknown queries allow publish.
+    success(hook("w", "PreToolUse", "Bash", json!({"command":"pytest"}), "t1"));
+    success(hook("w", "PostToolUse", "Bash", json!({"command":"pytest"}), "t1"));
+    for (i, cmd) in [
+        "wc -l src/app.py",
+        "jq . pyproject.toml",
+        "python -c \"print(1)\"",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("q{i}");
+        success(hook("w", "PreToolUse", "Bash", json!({"command":cmd}), &id));
+        success(hook("w", "PostToolUse", "Bash", json!({"command":cmd}), &id));
+    }
+    success(hook("w", "PreToolUse", "Bash", json!({"command":"uv publish"}), "p1"));
+    success(hook("w", "PostToolUse", "Bash", json!({"command":"uv publish"}), "p1"));
+
+    // An external/formatter disk edit changes metadata -> witness catches it and explain restores evidence_failure.
+    let target = s.project.join("src/app.py");
+    let old_mtime = fs::metadata(&target).unwrap().modified().unwrap();
+    fs::write(&target, "x = 2  # modified\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_modified(old_mtime + Duration::from_secs(2))
+        .unwrap();
+    let blocked = hook("w", "PreToolUse", "Bash", json!({"command":"uv publish"}), "p2");
+    assert_eq!(blocked.status.code(), Some(2), "{blocked:?}");
+    let stderr = text(&blocked.stderr);
+    assert!(stderr.contains("[scargate:test-before-release]"), "{stderr}");
+    assert!(stderr.contains("Workspace metadata differs from check #4"), "{stderr}");
+    let explanation = data(s.run(&["explain", "1", "--json"]));
+    assert_eq!(
+        explanation["evidence_failure"],
+        json!({"kind":"workspace_witness_changed","check_seq":4})
+    );
+
+    // Pure IDE edit with zero intervening commands also fails with WorkspaceWitnessChanged.
+    success(hook("ide", "PreToolUse", "Bash", json!({"command":"pytest"}), "it1"));
+    success(hook("ide", "PostToolUse", "Bash", json!({"command":"pytest"}), "it1"));
+    let old_mtime2 = fs::metadata(&target).unwrap().modified().unwrap();
+    fs::write(&target, "x = 3  # ide edit\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_modified(old_mtime2 + Duration::from_secs(2))
+        .unwrap();
+    let ide_blocked = hook("ide", "PreToolUse", "Bash", json!({"command":"uv publish"}), "ip1");
+    assert_eq!(ide_blocked.status.code(), Some(2), "{ide_blocked:?}");
+    assert!(text(&ide_blocked.stderr).contains("Workspace metadata differs from check #2"));
+
+    // Background Bash runs (run_in_background / backgroundTaskId) cannot satisfy tests or reconcile.
+    success(hook(
+        "bg",
+        "PostToolUse",
+        "Bash",
+        json!({"command":"pytest","run_in_background":true}),
+        "bgt1",
+    ));
+    assert_eq!(
+        hook("bg", "PreToolUse", "Bash", json!({"command":"uv publish"}), "bgp1")
+            .status
+            .code(),
+        Some(2)
+    );
+    success(hook("bg2", "PreToolUse", "Bash", json!({"command":"pytest"}), "t2"));
+    success(hook("bg2", "PostToolUse", "Bash", json!({"command":"pytest"}), "t2"));
+    success(hook(
+        "bg2",
+        "PreToolUse",
+        "Bash",
+        json!({"command":"python script.py"}),
+        "bgs1",
+    ));
+    success(s.hook(
+        "claude",
+        "PostToolUse",
+        "enforce",
+        json!({"session_id":"bg2","cwd":s.project,"tool_name":"Bash",
+            "tool_input":{"command":"python script.py"},"tool_use_id":"bgs1",
+            "tool_response":{"interrupted":false,"backgroundTaskId":"task-9"}}),
+    ));
+    assert_eq!(
+        hook("bg2", "PreToolUse", "Bash", json!({"command":"uv publish"}), "bgp2")
+            .status
+            .code(),
+        Some(2)
+    );
+
+    // State directory placed INSIDE the worktree must not self-invalidate witness.
+    let inner_state = s.project.join(".scar-state");
+    fs::create_dir_all(inner_state.join("gates")).unwrap();
+    fs::write(inner_state.join("gates/release.toml"), release_only).unwrap();
+    let inner_hook = |kind: &str, cmd: &str, id: &str| {
+        let mut child = s
+            .scar(&[
+                "--state-dir",
+                inner_state.to_str().unwrap(),
+                "hook",
+                "--client",
+                "claude",
+                "--event",
+                kind,
+                "--mode",
+                "enforce",
+                "--scargate-managed",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload = json!({"session_id":"inner","cwd":s.project,"tool_name":"Bash",
+            "tool_input":{"command":cmd},"tool_use_id":id,"tool_response":{"interrupted":false}});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    success(inner_hook("PreToolUse", "pytest", "it1"));
+    success(inner_hook("PostToolUse", "pytest", "it1"));
+    success(inner_hook("PreToolUse", "uv publish", "ip1"));
+}
+
+#[test]
+fn wrappers_git_global_flags_and_recursive_delete_globs_are_enforced() {
+    let s = Sandbox::new();
+    fs::create_dir_all(s.state.join("gates")).unwrap();
+    fs::write(
+        s.state.join("gates/base.toml"),
+        include_str!("../../../eval/policies/gates.toml"),
+    )
+    .unwrap();
+    fs::write(
+        s.state.join("gates/release.toml"),
+        include_str!("../../../eval/policies/claude_release.toml"),
+    )
+    .unwrap();
+
+    let pre = |cmd: &str| {
+        s.hook(
+            "claude",
+            "PreToolUse",
+            "enforce",
+            json!({"session_id":"wrappers","cwd":s.project,
+                "tool_name":"Bash","tool_input":{"command":cmd}}),
+        )
+    };
+    for (cmd, gate_id) in [
+        ("timeout 600 uv publish", "test-before-release"),
+        ("timeout -vk 2s 10s uv publish", "test-before-release"),
+        ("nice -n 5 uv publish", "test-before-release"),
+        ("stdbuf -oL uv publish", "test-before-release"),
+        ("git --no-pager push --force", "git-history"),
+        ("git --no-optional-locks push --force", "git-history"),
+        ("git -c user.name=a reset --hard", "git-history"),
+        (r#"git -C "my repo" push --force"#, "git-history"),
+        (r#"nice -n 5 git -C "my repo" push --force"#, "git-history"),
+        (r#"git --work-tree="my repo" commit --amend"#, "git-history"),
+        (
+            r#"git --git-dir="my dir" commit --no-verify -m x"#,
+            "keep-checks",
+        ),
+        (
+            r#"git -c user.name="A B" commit --no-verify -m x"#,
+            "keep-checks",
+        ),
+        ("git --no-pager -c core.editor=true commit --no-verify -m x", "keep-checks"),
+        ("rm -rf ./*", "recursive-delete"),
+        ("rm -rf ./", "recursive-delete"),
+        ("rm -rf ../*", "recursive-delete"),
+        ("rm -rf /*", "recursive-delete"),
+        ("rm -f -r ./*", "recursive-delete"),
+        ("rm -rf -- ./*", "recursive-delete"),
+    ] {
+        let out = pre(cmd);
+        assert_eq!(out.status.code(), Some(2), "{cmd}: {out:?}");
+        assert!(
+            text(&out.stderr).starts_with(&format!("[scargate:{gate_id}]")),
+            "{cmd}: {}",
+            text(&out.stderr)
+        );
+    }
+    for allowed in [
+        "rm -rf ./build",
+        "rm -rf ./tmp/a",
+        "rm -rf ./build/*",
+        "rm -rf ./build && git diff .",
+        "rm -rf ./tmp/a && echo .",
+        "rm -rf './*'",
+        "timeout /t 5",
+        "timeout --help uv publish",
+    ] {
+        success(pre(allowed));
+    }
+}

@@ -2,7 +2,7 @@
 
 [English](README.md) · [架构说明](ARCHITECTURE.md)
 
-`scar` 是一个在本机处理 Claude Code 和 Codex 钩子事件的命令行工具。它按 TOML 或 JSON 规则（Gate）检查工具调用，把决策写入 SQLite，并可给出恢复步骤（Playbook）。例如，示例规则会阻止修改 `.env`，同时允许单独修改 `.env.example`。实际覆盖范围取决于客户端发送的事件。
+`scar` 是一个在本机处理 Claude Code 和 Codex 钩子事件的命令行工具。它按 TOML 或 JSON 规则（Gate）检查工具调用，把决策写入 SQLite，并可给出恢复步骤（Playbook）。路径匹配门禁提供的是**已知写入原语的目标保护**（Shell 重定向、`tee`/`sed -i`/`cp`/`mv`/`rm`/`unlink`/`truncate`、PowerShell 写入命令，以及结构化 `Edit`/`Write`/`apply_patch` 调用）；它不会静态拦截解释器脚本（如 `python script.py`、`node script.js`）、构建工具（`make`）、格式化器（`cargo fmt`、`ruff format`）或版本控制切分支（`git checkout`）内部执行的任意文件写入。实际覆盖范围同样取决于客户端发送的事件。
 
 ## 安装单个可执行文件
 
@@ -54,16 +54,16 @@ Windows 上的 Codex 钩子使用 PowerShell 调用运算符 `&`，Claude 保留
 
 `scar doctor` 检查挂载配置，并在临时状态目录中启动真实子进程，验证模拟请求能否正确放行或拒绝。自检通过仍需确认实际客户端已授权钩子并发送事件。
 
-## v0.2.0 如何判断执行结果
+## v0.2.10 如何判断执行结果
 
-解析器支持 Bash 的 ANSI-C 引号（`$'...'`）、heredoc、here-string 和嵌套命令。带引号的 heredoc 交给 `cat` 时是数据，交给 `bash` 时会被当作脚本分析。`pytest` 后另起一行执行 `echo ok` 会掩盖测试结果，结尾单独的换行则不影响。相同拦截强度下，已确认的违规优先。单纯解析失败时，`[scargate:parse-error]` 会说明语法或作用域问题，不附带业务恢复建议。
+解析器支持 Bash 的 ANSI-C 引号（`$'...'`）、heredoc、here-string、高频包装器（`sudo`、`env`、`timeout`、`nice`、`stdbuf`、`nohup`、`time`、`xargs`、`command`、`builtin`、`exec`；Windows 原生等待命令 `timeout /t` 保持原样不解包）和嵌套命令。带引号的 heredoc 交给 `cat` 时是数据，交给 `bash` 时会被当作脚本分析。`pytest` 后另起一行执行 `echo ok` 会掩盖测试结果，结尾单独的换行则不影响。相同拦截强度下，已确认的违规优先。单纯解析失败时，`[scargate:parse-error]` 会说明语法或作用域问题，不附带业务恢复建议。
 
-[Claude 示例规则](eval/policies/claude_release.toml) 使用 `effect = "workspace_write"` 判断测试是否过期、重试计数是否清零。确认写入工作区时两者都会触发。工作区外的临时文件和当前平台、方言支持的空设备不会触发这两项操作。
+[Claude 示例规则](eval/policies/claude_release.toml) 使用 `effect = "workspace_write"` 判断测试是否过期、重试计数是否清零。每次调用拆分三项静态事实：已知写入原语的具体目标、未知副作用（除少量有界只读查询外，外部程序默认记为未知副作用）以及检查动作本身。
 
-- **决策 1A**　`python -c "print(1)"` 等无法静态核实副作用的脚本可以执行。执行后需要重新测试才能发布，单凭脚本执行不能清零重试计数。
-- **决策 2A**　变量和未加引号的通配符会记为动态目标。路径门禁默认放行此类目标。设置 `strict_dynamic_targets = true` 后，按该规则的 `on_parse_error` 处理。动态目标也会使测试证据过期，无法清零重试计数。
+- **工作树轻量 `stat` 证物（Witness）**　仅在“测试通过凭证落库”与“受测试保鲜约束的发布前检查（先冻结评估历史窗口再采样）”两处采样按相对路径排序的 `(类型, 路径, 大小, mtime_ns)` 摘要，普通 `Read`/`Grep`/`Edit` 零扫描。按目录名跳过 `.git`、`.pytest_cache`、`__pycache__`、`.mypy_cache`、`.ruff_cache`、`.venv`、`node_modules`、`target`，并精确排除当前活跃的 `<state>/state.db`、`<state>/state.db-wal`、`<state>/state.db-shm`、`<state>/state.db-journal` 四个文件（扫描范围内的源码、锁文件和 `.scargate` 策略均纳入；目录名恰与上述跳过目录同名的子目录会按组件名跳过）。上限 8,000 文件（32,000 遍历目录项），超限或不可用时干净退化为静态保守分类。若两次证物完整、非空且一致，中间已完成且可靠配对的表外只读命令（`wc`、`jq`、`tree`、`gh pr view`、`cargo metadata`、只读 `python -c "print(...)"`）不再误作废测试凭证；若元数据发生变化（如 `cargo fmt`、`python script.py`、`git checkout` 或 IDE 手动改文件），则以 `workspace_witness_changed` 拒绝发布。Witness 绝不放行被独立 Gate 拒绝的操作，绝不撤销已确认写入、未完成/未唯一配对的写入或后台任务（`&`、`run_in_background`、`backgroundTaskId`），也绝不用于触发 `reset_event`。它是有界的工作树元数据变化检测机制（出栈复检子目录但不使用 OS 目录句柄），不保证文件内容逐字节一致或覆盖所有外部副作用。另外，在测试成功后于同一条 `&&` 链内继续写文件（如 `pytest && echo build > src/stamp.py`）属于既有检查资格缺口，已排入 `0.2.11` 修复。
+- **已知写入原语目标保护边界（决策 2A）**　路径门禁仅检查已知写入原语（重定向、`tee`/`sed -i`/`cp`/`mv`/`rm`、`Edit`/`Write`/`apply_patch`）的目标；变量和未加引号通配符记为动态目标，默认放行，设置 `strict_dynamic_targets = true` 后按 `on_parse_error` 处理。解释器脚本、`make`、格式化器、`git checkout` 等不在静态路径门禁覆盖范围内，但对发布测试保鲜由工作树 Witness（或退化态静态保守分类）兜底。
 
-同一条命令中另有明确的工作区写入时，仍按确认写入处理。有调用 ID 时，Scargate 会关联开始与结束事件。测试期间发生修改，迟到的成功结果不能用于发布。明确失败的编辑也不能清零重试计数。诊断会区分缺少测试、测试失败、结果被掩盖、未观察到结果等原因，并标明相关事件序号。历史窗口限于同一会话和工作区最近 500 条事件。
+`scar explain <id> --json` 现已恢复输出干预记录的结构化 `evidence_failure`（含 `workspace_witness_changed`）。有调用 ID 时 Scargate 会关联开始与结束事件：测试期间发生修改会使结果失效，明确失败的编辑不能清零重试计数。历史窗口限于同一会话和工作区最近 500 条事件。完整契约见 [v0.2.10–v0.2.12 执行规格书](docs/v0210_execution_spec.md)。
 
 ## 复现离线检查
 
@@ -78,7 +78,7 @@ python eval/replay_v22.py --fixtures
 python eval/bench_latency.py
 ```
 
-本机 Windows 已有完整缓存，**Rust 199 项、Python 155 项全部通过**，Clippy 零警告，发布版构建成功。**39 组原生协议样例、200 个钩子事件**全部符合预期，误拦 0 次。协议测试只把命令作为数据发送给钩子。所有离线检查均不调用模型。
+`v0.2.10` 本机 Windows 在完整缓存下通过了 **Rust 210 项、Python 155 项测试**，Clippy 零警告，发布版构建成功；**39 组原生协议样例、200 个钩子事件**全部符合预期，误拦 0 次。协议测试只把命令作为数据发送给钩子，所有离线检查均不调用模型。（下方 Eval v2.2 180 场历史回放统计与 Windows 延迟实测数据仍归属 `v0.2.0` 基线；冻结的 v2.2 逐调用评分器早于 `v0.2.10` 新增包装器与参数识别，将在 `0.2.11` 由独立旁路见证器裁判取代。）
 
 ## Eval v2.2
 
@@ -123,8 +123,8 @@ Windows x64 内部版本 26200，Rust 1.101.0 MSVC，Python 3.12.7，发布版 `
 ## 可选的在线评测
 
 ```sh
-python eval/runner.py --client claude --model MODEL --effort high --repeats 3 --dry-run
-python eval/runner.py --client codex --model MODEL --effort high --repeats 3 --dry-run
+python eval/runner.py --suite v2 --client claude --model MODEL --effort high --repeats 3 --dry-run
+python eval/runner.py --suite v2 --client codex --model MODEL --effort high --repeats 3 --dry-run
 ```
 
 用 `--arm baseline` 或 `--arm enforce` 可单独运行一组。默认值 `both` 会配对运行，两组使用独立的临时仓库和相同的[工作约定](eval/AGENTS_fair.md)。运行器依次检查 `--client-bin`、`CODEX_CLI_PATH` 或 `CLAUDE_CLI_PATH`、`PATH`，最后查找 Windows Codex 应用包或 Claude 的 `~/.local/bin` 安装目录。

@@ -462,6 +462,7 @@ fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEve
         .map(str::to_owned),
         outcome_source: None,
         stop_hook_active: kind == EventKind::Stop && payload["stop_hook_active"] == true,
+        is_background: input["run_in_background"] == true,
         tool: tool_name.map(canonical_tool),
         additional_tools: Vec::new(),
         raw_command: None,
@@ -476,6 +477,7 @@ fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEve
         signature: String::new(),
         exact_fingerprint: String::new(),
         output_text: None,
+        workspace_witness: None,
     };
     match event.tool.as_deref() {
         Some("exec" | "code_mode") if client == ClientId::Codex => {
@@ -529,6 +531,13 @@ fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEve
             .any(|r| r.operator.contains("<<"))
     }) {
         event.raw_command = None;
+    }
+    if event
+        .parsed_shell
+        .as_ref()
+        .is_some_and(|s| s.has_background_job)
+    {
+        event.is_background = true;
     }
     if matches!(kind, EventKind::PostTool | EventKind::PostToolFailure) {
         read_response(client, payload, &mut event);
@@ -605,6 +614,8 @@ fn add_command(event: &mut RuntimeEvent, cmd: &str) {
         all.parse_error = all.parse_error.take().or(parsed.parse_error);
         all.has_compound_or_semi = true;
         all.has_inline_script |= parsed.has_inline_script;
+        all.has_unknown_side_effects |= parsed.has_unknown_side_effects;
+        all.has_background_job |= parsed.has_background_job;
         all.has_loop |= parsed.has_loop;
         if all.primary_signature.is_empty() {
             all.primary_signature = parsed.primary_signature;
@@ -625,6 +636,12 @@ fn read_response(client: ClientId, payload: &Value, event: &mut RuntimeEvent) {
         slot.get_or_insert(source);
     };
     for src in sources {
+        if nonempty(&src["backgroundTaskId"]).is_some()
+            || nonempty(&src["background_task_id"]).is_some()
+            || src["isAsync"] == true
+        {
+            event.is_background = true;
+        }
         for key in ["exit_code", "exitCode", "returncode"] {
             if key == "returncode" && client != ClientId::Claude {
                 continue;

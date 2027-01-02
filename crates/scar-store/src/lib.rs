@@ -9,6 +9,7 @@ use thiserror::Error;
 pub mod accounting;
 pub mod db;
 pub mod trust;
+pub mod witness;
 pub use db::Store;
 
 #[derive(Debug, Error)]
@@ -54,6 +55,7 @@ mod fixtures {
             invocation_id: None,
             outcome_source: None,
             stop_hook_active: false,
+            is_background: false,
             tool: Some("shell".into()),
             additional_tools: vec![],
             raw_command: Some("git push".into()),
@@ -68,6 +70,7 @@ mod fixtures {
             signature: "shell:git:push".into(),
             exact_fingerprint: "digest".into(),
             output_text: None,
+            workspace_witness: None,
         }
     }
 

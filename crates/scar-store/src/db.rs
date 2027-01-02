@@ -95,6 +95,15 @@ struct AuditedEvent<'a> {
     evidence_failure: Option<&'a EvidenceFailure>,
 }
 
+/// Owned audit record deserialized from `events.event_json` for inspection (`scar explain`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditedEventRecord {
+    #[serde(flatten)]
+    pub event: RuntimeEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_failure: Option<EvidenceFailure>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Intervention {
     pub id: i64,
@@ -484,6 +493,15 @@ impl Store {
     }
 
     pub fn get_event(&self, id: i64) -> Result<RuntimeEvent, StoreError> {
+        let json: String =
+            self.conn
+                .query_row("SELECT event_json FROM events WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+        Ok(serde_json::from_str(&json)?)
+    }
+
+    pub fn get_audited_event(&self, id: i64) -> Result<AuditedEventRecord, StoreError> {
         let json: String =
             self.conn
                 .query_row("SELECT event_json FROM events WHERE id=?1", [id], |r| {
@@ -1211,5 +1229,149 @@ mod tests {
             .pop()
             .unwrap();
         assert!(!serde_json::to_string(&shell).unwrap().contains("fake"));
+    }
+
+    #[test]
+    fn get_audited_event_round_trips_every_evidence_failure_and_legacy_rows() {
+        use scar_core::engine::EvidenceFailure::*;
+
+        let mut store = Store::open_in_memory().unwrap();
+        let g = gate("release");
+        let variants = [
+            MissingPrerequisite,
+            FailedCheck { seq: 1 },
+            UnobservedResult { seq: 2 },
+            MaskedStatus { seq: 3 },
+            UnparsedCheck { seq: 4 },
+            WorkspaceChanged { seq: 5 },
+            WorkspaceWitnessChanged { check_seq: 6 },
+            UncertainMutation { seq: 7 },
+            RetryLimitReached {
+                observed: 3,
+                threshold: 3,
+            },
+            ArmedBy { seq: 8 },
+            SequenceMatched,
+        ];
+        for reason in variants {
+            let mut action = evaluation(&g);
+            action.reason = Some(reason.clone());
+            let receipt = store
+                .record_event_and_intervention(
+                    ClientId::Claude,
+                    &event(EventKind::PreTool),
+                    Some(InterventionInput {
+                        gate: &g,
+                        evaluation: &action,
+                        playbook: None,
+                        elapsed_us: 1,
+                    }),
+                )
+                .unwrap();
+            let audited = store.get_audited_event(receipt.event_id).unwrap();
+            assert_eq!(audited.evidence_failure, Some(reason));
+            assert_eq!(audited.event, store.get_event(receipt.event_id).unwrap());
+        }
+        // Legacy rows without evidence_failure or workspace_witness deserialize cleanly as None.
+        let plain = store
+            .record_event_and_intervention(ClientId::Claude, &event(EventKind::PreTool), None)
+            .unwrap();
+        let legacy = store.get_audited_event(plain.event_id).unwrap();
+        assert_eq!(legacy.evidence_failure, None);
+        assert_eq!(legacy.event.workspace_witness, None);
+    }
+
+    #[test]
+    fn policy_history_without_invalidate_on_still_loads_pre_starts_for_start_checks() {
+        use scar_core::engine::evaluate_policy;
+        use scar_core::schema::ClientCapabilities;
+
+        let rule: Gate = serde_json::from_value(serde_json::json!({
+            "id": "release",
+            "trigger": {"kind":"pre_tool","tool":"shell","command_regex":"^uv publish"},
+            "condition": {
+                "type":"require_latest",
+                "event":{"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"}
+            },
+            "decision": "deny",
+            "on_parse_error": "deny",
+            "message": "Run tests."
+        }))
+        .unwrap();
+        let policy = Policy {
+            gates: vec![rule],
+            playbooks: vec![],
+        };
+        let claude = ClientCapabilities {
+            client: ClientId::Claude,
+            pre_ask: true,
+            post_outcome: true,
+            post_exit_code: false,
+            post_stderr: true,
+            post_tool_failure: true,
+        };
+        let make_shell = |kind: EventKind, cmd: &str, id: &str, bg: bool, outcome: Outcome| {
+            let mut e = event(kind);
+            e.raw_command = Some(cmd.into());
+            e.parsed_shell = Some(parse_shell_with_dialect(cmd, Default::default()));
+            e.invocation_id = Some(id.into());
+            e.is_background = bg;
+            e.outcome = outcome;
+            e
+        };
+        let publish = make_shell(EventKind::PreTool, "uv publish", "pub", false, Outcome::Unobserved);
+
+        // 1. Background Pre + plain Post
+        let mut store = Store::open_in_memory().unwrap();
+        let mut bg_pre = make_shell(EventKind::PreTool, "pytest", "t1", true, Outcome::Unobserved);
+        bg_pre.session_id = "bg".into();
+        let mut plain_post = make_shell(EventKind::PostTool, "pytest", "t1", false, Outcome::Ok);
+        plain_post.session_id = "bg".into();
+        store.record_event_and_intervention(ClientId::Claude, &bg_pre, None).unwrap();
+        store.record_event_and_intervention(ClientId::Claude, &plain_post, None).unwrap();
+        let window = store.load_policy_history_window("bg", "/repo", 500, &policy).unwrap();
+        assert_eq!(window.events.len(), 2);
+        let mut pub_bg = publish.clone();
+        pub_bg.session_id = "bg".into();
+        assert_eq!(
+            evaluate_policy(&policy, &claude, &pub_bg, &window.events, None).decision,
+            Decision::Deny
+        );
+
+        // 2. Conflicting tool Pre (edit) + Post (shell)
+        let mut wrong_pre = event(EventKind::PreTool);
+        wrong_pre.session_id = "tool".into();
+        wrong_pre.tool = Some("edit".into());
+        wrong_pre.invocation_id = Some("t2".into());
+        let mut ok_post = make_shell(EventKind::PostTool, "pytest", "t2", false, Outcome::Ok);
+        ok_post.session_id = "tool".into();
+        store.record_event_and_intervention(ClientId::Claude, &wrong_pre, None).unwrap();
+        store.record_event_and_intervention(ClientId::Claude, &ok_post, None).unwrap();
+        let window = store.load_policy_history_window("tool", "/repo", 500, &policy).unwrap();
+        assert_eq!(window.events.len(), 2);
+        let mut pub_tool = publish.clone();
+        pub_tool.session_id = "tool".into();
+        assert_eq!(
+            evaluate_policy(&policy, &claude, &pub_tool, &window.events, None).decision,
+            Decision::Deny
+        );
+
+        // 3. Duplicate Pre + Post
+        let mut dup1 = make_shell(EventKind::PreTool, "pytest", "t3", false, Outcome::Unobserved);
+        dup1.session_id = "dup".into();
+        let dup2 = dup1.clone();
+        let mut dup_post = make_shell(EventKind::PostTool, "pytest", "t3", false, Outcome::Ok);
+        dup_post.session_id = "dup".into();
+        store.record_event_and_intervention(ClientId::Claude, &dup1, None).unwrap();
+        store.record_event_and_intervention(ClientId::Claude, &dup2, None).unwrap();
+        store.record_event_and_intervention(ClientId::Claude, &dup_post, None).unwrap();
+        let window = store.load_policy_history_window("dup", "/repo", 500, &policy).unwrap();
+        assert_eq!(window.events.len(), 3);
+        let mut pub_dup = publish;
+        pub_dup.session_id = "dup".into();
+        assert_eq!(
+            evaluate_policy(&policy, &claude, &pub_dup, &window.events, None).decision,
+            Decision::Deny
+        );
     }
 }

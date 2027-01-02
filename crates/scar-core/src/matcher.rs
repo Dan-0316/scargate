@@ -14,6 +14,7 @@ use crate::path::{marker_key, CanonicalPath, PathError, PathMatcher, PathResolve
 use crate::schema::TriState::{Matched, NotMatched, Unknown};
 use crate::schema::{AppliesWhen, Effect, EventKind, EventSpec, Outcome, TriState};
 use crate::shell::{parse_shell_with_dialect, CommandSegment, ParsedShell, ShellDialect};
+use crate::witness::WorkspaceWitness;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeEvent {
@@ -28,6 +29,9 @@ pub struct RuntimeEvent {
     pub outcome_source: Option<String>,
     #[serde(default)]
     pub stop_hook_active: bool,
+    /// True when client metadata or shell syntax launched a background task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_background: bool,
     #[serde(default, deserialize_with = "deserialize_tool")]
     pub tool: Option<String>,
     /// A single code-mode invocation can contain both commands and edits.
@@ -48,6 +52,8 @@ pub struct RuntimeEvent {
     pub signature: String,
     pub exact_fingerprint: String,
     pub output_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_witness: Option<WorkspaceWitness>,
 }
 
 pub fn canonical_tool(name: &str) -> String {
@@ -395,8 +401,18 @@ impl<'a> EventMatcher<'a> {
             return Matched;
         }
         let mut hit = false;
-        let mut uncertain =
-            !writes_complete || workspace && shell.is_some_and(|s| s.has_inline_script);
+        let unknown_tool = workspace
+            && shell.is_none()
+            && event.tool.as_deref().is_some_and(|tool| {
+                !matches!(
+                    tool,
+                    "edit" | "shell" | "read" | "grep" | "glob" | "ls" | "websearch" | "webfetch"
+                )
+            });
+        let mut uncertain = !writes_complete
+            || unknown_tool
+            || workspace
+                && shell.is_some_and(|s| s.has_inline_script || s.has_unknown_side_effects);
         // Older rows stored dequoted operands. Recover expansion hints from the
         // original command without replacing recorded status or parse evidence.
         let legacy = event
@@ -559,23 +575,42 @@ impl<'a> CommandPattern<'a> {
 
     fn matches_segment(&self, segment: &CommandSegment) -> Option<bool> {
         let mut text = segment.program.clone();
-        for arg in &segment.args {
+        for (idx, arg) in segment.args.iter().enumerate() {
             text.push(' ');
-            text.push_str(arg);
+            let quote = arg.is_empty()
+                || arg.chars().any(char::is_whitespace)
+                || segment.literal_glob_args.contains(&idx);
+            if !quote {
+                text.push_str(arg);
+            } else if !arg.contains('\'') {
+                text.push('\'');
+                text.push_str(arg);
+                text.push('\'');
+            } else if !arg.contains('"') {
+                text.push('"');
+                text.push_str(arg);
+                text.push('"');
+            } else {
+                text.push('\'');
+                text.push_str(&arg.replace('\'', "\\'"));
+                text.push('\'');
+            }
         }
         self.test(&text, false)
     }
 
     fn matches(&self, raw: Option<&str>, shell: Option<&ParsedShell>, whole: bool) -> Option<bool> {
-        if let Some(raw) = raw {
-            if whole {
+        if whole {
+            if let Some(raw) = raw {
                 return self.test(raw, shell.is_some_and(|s| s.segments.len() > 1));
-            }
-            if self.test(raw, false)? {
-                return Some(true);
             }
         }
         let segments = shell.map_or(&[][..], |s| s.segments.as_slice());
+        if !whole && segments.is_empty() {
+            if let Some(raw) = raw {
+                return self.test(raw, false);
+            }
+        }
         for segment in segments {
             let matched = self.matches_segment(segment)?;
             if matched != whole {
@@ -608,6 +643,7 @@ pub(crate) mod fixtures {
             invocation_id: None,
             outcome_source: None,
             stop_hook_active: false,
+            is_background: false,
             tool: (!tool.is_empty()).then(|| canonical_tool(tool)),
             additional_tools: vec![],
             raw_command: None,
@@ -622,6 +658,7 @@ pub(crate) mod fixtures {
             signature: tool.into(),
             exact_fingerprint: tool.into(),
             output_text: None,
+            workspace_witness: None,
         }
     }
 

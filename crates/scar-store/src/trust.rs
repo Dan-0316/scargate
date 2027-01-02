@@ -109,16 +109,21 @@ fn path_text(path: &Path) -> Result<&str, StoreError> {
         .ok_or_else(|| StoreError::InvalidPath(path.into()))
 }
 
-fn reject_link(path: &Path, meta: &Metadata) -> Result<(), StoreError> {
+pub(crate) fn is_link(meta: &Metadata) -> bool {
     #[cfg(windows)]
-    let is_link = {
+    {
         use std::os::windows::fs::MetadataExt;
         // FILE_ATTRIBUTE_REPARSE_POINT also covers directory junctions.
         meta.file_attributes() & 0x400 != 0
-    };
+    }
     #[cfg(not(windows))]
-    let is_link = meta.file_type().is_symlink();
-    if is_link {
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn reject_link(path: &Path, meta: &Metadata) -> Result<(), StoreError> {
+    if is_link(meta) {
         return Err(StoreError::Symlink(path.into()));
     }
     Ok(())
@@ -137,7 +142,7 @@ fn directory_exists(path: &Path) -> Result<bool, StoreError> {
     Ok(true)
 }
 
-fn mtime_ns(meta: &Metadata) -> io::Result<i128> {
+pub(crate) fn mtime_ns(meta: &Metadata) -> io::Result<i128> {
     Ok(match meta.modified()?.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_nanos() as i128,
         Err(e) => -(e.duration().as_nanos() as i128),
@@ -216,7 +221,7 @@ fn scan(dir: &Path) -> Result<Vec<Entry>, StoreError> {
     Ok(files)
 }
 
-fn hex(hash: Sha256) -> String {
+pub(crate) fn hex(hash: Sha256) -> String {
     let mut text = String::with_capacity(64);
     for b in hash.finalize() {
         write!(text, "{b:02x}").unwrap();
@@ -225,7 +230,7 @@ fn hex(hash: Sha256) -> String {
 }
 
 // Lengths make the tuple boundaries unambiguous even for binary content.
-fn hash_header(hash: &mut Sha256, name: &str, size: u64) {
+pub(crate) fn hash_header(hash: &mut Sha256, name: &str, size: u64) {
     hash.update((name.len() as u64).to_be_bytes());
     hash.update(name.as_bytes());
     hash.update(size.to_be_bytes());

@@ -58,6 +58,15 @@ pub struct CommandSegment {
     /// Sink and expansion hints by operand position, before quote removal loses provenance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_hints: Vec<Option<TargetClass>>,
+    /// Positions in `args` that contained glob characters literally (quoted/escaped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub literal_glob_args: Vec<usize>,
+    /// True when the unwrapped program token included an explicit directory separator.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_explicit_path: bool,
+    /// True when a known writer had an unsupported or incomplete option form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub targets_incomplete: bool,
     pub is_nested: bool,
     /// A successful shell result proves this command ran and succeeded.
     #[serde(default)]
@@ -71,6 +80,7 @@ fn mask_status(segments: &mut [CommandSegment]) {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ParsedShellWire")]
 pub struct ParsedShell {
     #[serde(default)]
     pub dialect: ShellDialect,
@@ -80,7 +90,53 @@ pub struct ParsedShell {
     pub has_compound_or_semi: bool,
     pub has_loop: bool,
     pub has_inline_script: bool,
+    #[serde(default)]
+    pub has_unknown_side_effects: bool,
+    #[serde(default)]
+    pub has_background_job: bool,
     pub primary_signature: String,
+}
+
+#[derive(Deserialize)]
+struct ParsedShellWire {
+    #[serde(default)]
+    dialect: ShellDialect,
+    parse_ok: bool,
+    parse_error: Option<String>,
+    segments: Vec<CommandSegment>,
+    has_compound_or_semi: bool,
+    has_loop: bool,
+    has_inline_script: bool,
+    #[serde(default)]
+    has_unknown_side_effects: Option<bool>,
+    #[serde(default)]
+    has_background_job: Option<bool>,
+    primary_signature: String,
+}
+
+impl From<ParsedShellWire> for ParsedShell {
+    fn from(wire: ParsedShellWire) -> Self {
+        let has_unknown_side_effects = wire.has_unknown_side_effects.unwrap_or_else(|| {
+            !wire.parse_ok || wire.segments.iter().any(legacy_unknown_side_effects)
+        });
+        let has_background_job = wire.has_background_job.unwrap_or_else(|| {
+            wire.segments
+                .iter()
+                .any(|s| s.connector_after == Some(Connector::Amp))
+        });
+        Self {
+            dialect: wire.dialect,
+            parse_ok: wire.parse_ok,
+            parse_error: wire.parse_error,
+            segments: wire.segments,
+            has_compound_or_semi: wire.has_compound_or_semi,
+            has_loop: wire.has_loop,
+            has_inline_script: wire.has_inline_script,
+            has_unknown_side_effects,
+            has_background_job,
+            primary_signature: wire.primary_signature,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +190,8 @@ pub fn parse_shell_with_dialect(mut raw: &str, dialect: ShellDialect) -> ParsedS
             )
         }),
         has_inline_script: segments.iter().any(inline_script),
+        has_unknown_side_effects: segments.iter().any(unknown_side_effects),
+        has_background_job: parser.background,
         primary_signature: first.map(signature).unwrap_or_default(),
         segments,
     }
@@ -205,11 +263,89 @@ fn inline_script(cmd: &CommandSegment) -> bool {
     }
 }
 
+/// A3 static classification: external commands have unknown side effects unless
+/// they are a bounded write primitive (whose targets were completely extracted)
+/// or a small conditional read-only query form used when witness sampling degrades.
+fn unknown_side_effects(cmd: &CommandSegment) -> bool {
+    if cmd.targets_incomplete || cmd.has_explicit_path {
+        return true;
+    }
+    match cmd.program.as_str() {
+        "" => false,
+        "echo" | "printf" | "true" | "false" | "pwd" | ":" | "cd" | "ls" | "cat" | "head"
+        | "tail" | "wc" => false,
+        "cp" | "mv" | "rm" | "unlink" | "tee" | "truncate" | "dd" => false,
+        "copy-item" | "cpi" | "move-item" | "mi" | "rename-item" | "rni" | "remove-item"
+        | "ri" | "del" | "set-content" | "sc" | "add-content" | "ac" | "out-file" | "new-item"
+        | "ni" | "tee-object" | "clear-content" | "clc" => false,
+        name if file_method(name) => false,
+        "apply_patch" => cmd.write_targets.is_empty(),
+        "git" => !is_readonly_git_query(&cmd.args),
+        _ => true,
+    }
+}
+
+/// Upgrade legacy v0.2.0 serialized segments that lacked `has_unknown_side_effects`,
+/// `has_explicit_path`, and `targets_incomplete`.
+fn legacy_unknown_side_effects(cmd: &CommandSegment) -> bool {
+    if unknown_side_effects(cmd) {
+        return true;
+    }
+    if cmd
+        .raw_tokens
+        .iter()
+        .find(|t| !t.is_empty() && !t.contains('='))
+        .is_some_and(|t| t.contains(['/', '\\']))
+    {
+        return true;
+    }
+    if matches!(cmd.program.as_str(), "cp" | "mv")
+        && cmd
+            .args
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.len() > 2 && a.contains('t'))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_readonly_git_query(args: &[String]) -> bool {
+    let mut iter = args.iter().map(String::as_str);
+    let subcommand = loop {
+        let Some(arg) = iter.next() else {
+            return false;
+        };
+        match arg {
+            "-C" | "--git-dir" | "--work-tree" => {
+                if iter.next().is_none() {
+                    return false;
+                }
+            }
+            "--no-pager" | "-P" | "--no-optional-locks" => {}
+            s if s.starts_with("--git-dir=") || s.starts_with("--work-tree=") => {}
+            s if s.starts_with('-') => return false,
+            sub => break sub,
+        }
+    };
+    match subcommand {
+        "status" => true,
+        "diff" | "log" => !iter.any(|a| {
+            a == "--output"
+                || a.starts_with("--output=")
+                || a == "--ext-diff"
+        }),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct Parser {
     dialect: ShellDialect,
     error: Option<&'static str>,
     compound: bool,
+    background: bool,
     shell_depth: usize,
     here_inputs: usize,
 }
@@ -461,6 +597,9 @@ impl Parser {
                     self.emit(command, stdin, after, depth, &mut segments);
                     // Success proves an && chain. A new command after a separator
                     // masks the preceding list, but trailing blank lines do not.
+                    if after == Some(Amp) {
+                        self.background = true;
+                    }
                     if matches!(previous, Some(Or | Pipe)) || after == Some(Amp) {
                         self.compound = true;
                         masked_until = segments.len();
@@ -868,8 +1007,15 @@ impl Parser {
         out: &mut Vec<CommandSegment>,
     ) {
         let negated = cmd.words.first().is_some_and(|w| w.text == "!");
-        let (program, words) = self.unwrap(cmd.words, depth);
-        write_targets(&program, &words, &mut cmd.targets);
+        let (program, has_explicit_path, words) = self.unwrap(cmd.words, depth);
+        let targets_incomplete = !write_targets(&program, &words, &mut cmd.targets);
+        let literal_glob_args: Vec<usize> = words
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| {
+                (!w.dynamic && w.text.contains(['*', '?', '['])).then_some(i)
+            })
+            .collect();
         let args: Vec<String> = match program.as_str() {
             "bash" | "sh" | "dash" | "zsh" | "pwsh" | "powershell" | "cmd" => {
                 words.into_iter().map(Word::script).collect()
@@ -922,6 +1068,9 @@ impl Parser {
                 redirections: cmd.redirects,
                 write_targets: Vec::new(),
                 target_hints: Vec::new(),
+                literal_glob_args,
+                has_explicit_path,
+                targets_incomplete,
                 is_nested: depth != 0,
                 status_attributable: true,
             });
@@ -943,7 +1092,7 @@ impl Parser {
         }
     }
 
-    fn unwrap(&mut self, words: Vec<Word>, depth: usize) -> (String, Vec<Word>) {
+    fn unwrap(&mut self, words: Vec<Word>, depth: usize) -> (String, bool, Vec<Word>) {
         let mut words = std::collections::VecDeque::from(words);
         while let Some(word) = words.pop_front() {
             if word.text.split_once('=').is_some_and(|(k, _)| {
@@ -951,35 +1100,60 @@ impl Parser {
             }) {
                 continue;
             }
+            let explicit_path = word.text.contains(['/', '\\']);
             let name = basename(&word.text);
-            let value_flags: &[&str] = match name.as_str() {
-                "sudo" => &[
-                    "-u", "-g", "-p", "-C", "-h", "-D", "-T", "--user", "--group", "--prompt",
-                    "--host", "--chdir",
-                ],
-                "env" => &["-u", "--unset", "-C", "--chdir"],
-                "exec" => &["-a"],
-                "time" => &["-f", "-o", "--format", "--output"],
-                "xargs" => &[
-                    "-n",
-                    "-I",
-                    "-L",
-                    "-P",
-                    "-s",
-                    "-d",
-                    "-E",
-                    "-a",
-                    "--max-args",
-                    "--replace",
-                    "--max-procs",
-                ],
-                "command" | "builtin" | "nohup" => &[],
+            if name == "timeout" && words.front().is_some_and(|a| a.text.starts_with('/')) {
+                // Windows `timeout /t 5` waits rather than wrapping another command.
+                return (name, explicit_path, words.into());
+            }
+            let (value_flags, short_value_chars): (&[&str], &[char]) = match name.as_str() {
+                "sudo" => (
+                    &[
+                        "-u", "-g", "-p", "-C", "-h", "-D", "-T", "--user", "--group", "--prompt",
+                        "--host", "--chdir",
+                    ],
+                    &[],
+                ),
+                "env" => (&["-u", "--unset", "-C", "--chdir"], &[]),
+                "exec" => (&["-a"], &[]),
+                "time" => (&["-f", "-o", "--format", "--output"], &[]),
+                "xargs" => (
+                    &[
+                        "-n",
+                        "-I",
+                        "-L",
+                        "-P",
+                        "-s",
+                        "-d",
+                        "-E",
+                        "-a",
+                        "--max-args",
+                        "--replace",
+                        "--max-procs",
+                    ],
+                    &[],
+                ),
+                "timeout" => (&["-k", "--kill-after", "-s", "--signal"], &['k', 's']),
+                "nice" => (&["-n", "--adjustment"], &['n']),
+                "stdbuf" => (
+                    &["-i", "--input", "-o", "--output", "-e", "--error"],
+                    &['i', 'o', 'e'],
+                ),
+                "command" | "builtin" | "nohup" => (&[], &[]),
                 "do" | "then" | "else" | "if" | "!" => continue,
-                _ => return (name, words.into()),
+                _ => return (name, explicit_path, words.into()),
             };
+            let mut terminating_flag = None;
+            let mut missing_value = false;
             while words.front().is_some_and(|a| a.text.starts_with('-')) {
                 let flag = words.pop_front().unwrap().script();
                 if flag == "--" {
+                    break;
+                }
+                if matches!(name.as_str(), "timeout" | "nice" | "stdbuf")
+                    && matches!(flag.as_str(), "--help" | "--version")
+                {
+                    terminating_flag = Some(flag);
                     break;
                 }
                 let split = flag
@@ -1007,11 +1181,51 @@ impl Parser {
                         words.push_front(arg);
                     }
                 } else if value_flags.contains(&flag.as_str()) {
-                    words.pop_front();
+                    if words.pop_front().is_none() {
+                        missing_value = true;
+                        break;
+                    }
+                } else if !short_value_chars.is_empty()
+                    && !flag.starts_with("--")
+                    && flag.len() > 2
+                {
+                    // Handle combined short flags like `timeout -vk 2s` or `timeout -vk2s`.
+                    let mut chars = flag[1..].chars().peekable();
+                    while let Some(c) = chars.next() {
+                        if short_value_chars.contains(&c) {
+                            if chars.peek().is_none() && words.pop_front().is_none() {
+                                missing_value = true;
+                            }
+                            break;
+                        }
+                    }
+                    if missing_value {
+                        break;
+                    }
                 }
             }
+            if let Some(flag) = terminating_flag {
+                // Wrapper exits after printing help/version; do not fabricate inner execution.
+                return (
+                    name,
+                    explicit_path,
+                    vec![Word {
+                        text: flag,
+                        ..Word::default()
+                    }],
+                );
+            }
+            if missing_value {
+                return (name, explicit_path, Vec::new());
+            }
+            if name == "timeout" && words.pop_front().is_none() {
+                return (name, explicit_path, Vec::new());
+            }
+            if matches!(name.as_str(), "timeout" | "nice" | "stdbuf") && words.is_empty() {
+                return (name, explicit_path, Vec::new());
+            }
         }
-        (String::new(), Vec::new())
+        (String::new(), false, Vec::new())
     }
 }
 
@@ -1103,18 +1317,34 @@ fn file_method(name: &str) -> bool {
         || name.eq_ignore_ascii_case("[system.io.file]::writealltext")
 }
 
-fn write_targets(program: &str, args: &[Word], out: &mut Vec<(String, bool)>) {
+/// Returns true only when all write targets of a known write primitive were
+/// completely understood without missing option values or unsupported flag forms.
+fn write_targets(program: &str, args: &[Word], out: &mut Vec<(String, bool)>) -> bool {
     match program {
-        "sed" => sed_targets(args, out),
-        "dd" => out.extend(args.iter().filter_map(|a| {
-            a.text
-                .strip_prefix("of=")
-                .map(|path| (path.to_owned(), a.dynamic))
-        })),
+        "sed" => {
+            sed_targets(args, out);
+            true
+        }
+        "dd" => {
+            let mut complete = true;
+            for a in args {
+                if let Some(path) = a.text.strip_prefix("of=") {
+                    if path.is_empty() {
+                        complete = false;
+                    } else {
+                        out.push((path.to_owned(), a.dynamic));
+                    }
+                } else if a.dynamic && !a.text.starts_with("if=") {
+                    complete = false;
+                }
+            }
+            complete
+        }
         "cp" | "mv" | "rm" | "unlink" | "tee" | "truncate" => {
             let mut args = args.iter();
             let mut operands = Vec::new();
             let mut target_dir = None;
+            let mut complete = true;
             while let Some(arg) = args.next() {
                 if arg.text == "--" {
                     operands.extend(args);
@@ -1122,7 +1352,10 @@ fn write_targets(program: &str, args: &[Word], out: &mut Vec<(String, bool)>) {
                 }
                 if matches!(program, "mv" | "cp") {
                     if matches!(arg.text.as_str(), "-t" | "--target-directory") {
-                        target_dir = args.next().map(Word::target);
+                        match args.next() {
+                            Some(dir) => target_dir = Some(dir.target()),
+                            None => complete = false,
+                        }
                         continue;
                     }
                     if let Some(dir) = arg
@@ -1130,18 +1363,61 @@ fn write_targets(program: &str, args: &[Word], out: &mut Vec<(String, bool)>) {
                         .strip_prefix("-t")
                         .or_else(|| arg.text.strip_prefix("--target-directory="))
                     {
-                        target_dir = Some((dir.to_owned(), arg.dynamic));
+                        if dir.is_empty() {
+                            complete = false;
+                        } else {
+                            target_dir = Some((dir.to_owned(), arg.dynamic));
+                        }
                         continue;
                     }
                     if matches!(arg.text.as_str(), "-S" | "--suffix") {
-                        args.next();
+                        if args.next().is_none() {
+                            complete = false;
+                        }
                         continue;
+                    }
+                    if arg.text.starts_with('-') && !arg.text.starts_with("--") && arg.text.len() > 2
+                    {
+                        // Handle combined short flags like `cp -rt src ...` or `cp -rtdest ...`.
+                        let flags = &arg.text[1..];
+                        let mut handled = false;
+                        for (idx, ch) in flags.char_indices() {
+                            match ch {
+                                't' => {
+                                    let rest = &flags[idx + ch.len_utf8()..];
+                                    if rest.is_empty() {
+                                        match args.next() {
+                                            Some(dir) => target_dir = Some(dir.target()),
+                                            None => complete = false,
+                                        }
+                                    } else {
+                                        target_dir = Some((rest.to_owned(), arg.dynamic));
+                                    }
+                                    handled = true;
+                                    break;
+                                }
+                                'S' => {
+                                    let rest = &flags[idx + ch.len_utf8()..];
+                                    if rest.is_empty() && args.next().is_none() {
+                                        complete = false;
+                                    }
+                                    handled = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if handled {
+                            continue;
+                        }
                     }
                 }
                 if program == "truncate"
                     && matches!(arg.text.as_str(), "-s" | "--size" | "-r" | "--reference")
                 {
-                    args.next();
+                    if args.next().is_none() {
+                        complete = false;
+                    }
                 } else if !arg.text.starts_with('-') || arg.text == "-" {
                     operands.push(arg);
                 }
@@ -1149,11 +1425,23 @@ fn write_targets(program: &str, args: &[Word], out: &mut Vec<(String, bool)>) {
             if program != "cp" {
                 out.extend(operands.into_iter().map(Word::target));
             } else if target_dir.is_none() {
-                out.extend(operands.last().map(|word| word.target()));
+                if operands.len() < 2 {
+                    complete = false;
+                } else {
+                    out.extend(operands.last().map(|word| word.target()));
+                }
             }
             out.extend(target_dir);
+            complete
         }
-        name if file_method(name) => out.extend(args.first().map(Word::target)),
+        name if file_method(name) => {
+            if let Some(first) = args.first() {
+                out.push(first.target());
+                true
+            } else {
+                false
+            }
+        }
         _ => powershell_targets(program, args, out),
     }
 }
@@ -1206,24 +1494,32 @@ fn sed_targets(args: &[Word], out: &mut Vec<(String, bool)>) {
     }
 }
 
-fn powershell_targets(program: &str, args: &[Word], out: &mut Vec<(String, bool)>) {
+fn powershell_targets(program: &str, args: &[Word], out: &mut Vec<(String, bool)>) -> bool {
     let (copy, move_item, remove) = match program {
         "copy-item" | "cpi" => (true, false, false),
         "move-item" | "mi" | "rename-item" | "rni" => (false, true, false),
         "remove-item" | "ri" | "del" => (false, false, true),
         "set-content" | "sc" | "add-content" | "ac" | "out-file" | "new-item" | "ni"
         | "tee-object" | "clear-content" | "clc" => (false, false, false),
-        _ => return,
+        _ => return true,
     };
     let mut paths = Vec::new();
     let mut dest = None;
     let mut positionals = Vec::new();
+    let mut complete = true;
     let mut args = args.iter().map(|word| (word.text.as_str(), word.dynamic));
     while let Some((arg, dynamic)) = args.next() {
+        if arg.starts_with('@') {
+            complete = false;
+            continue;
+        }
         let Some(flag) = arg.strip_prefix('-') else {
             positionals.push((arg, dynamic));
             continue;
         };
+        if dynamic {
+            complete = false;
+        }
         let (key, attached) = flag
             .split_once(':')
             .map_or((flag, None), |(k, v)| (k, Some(v)));
@@ -1231,12 +1527,20 @@ fn powershell_targets(program: &str, args: &[Word], out: &mut Vec<(String, bool)
         let mut value = || attached.map(|v| (v, dynamic)).or_else(|| args.next());
         match key.as_str() {
             "path" | "pa" | "p" | "literalpath" | "lp" | "filepath" | "file" | "pspath" => {
-                paths.extend(value());
+                match value() {
+                    Some(v) => paths.push(v),
+                    None => complete = false,
+                }
             }
-            "destination" | "dest" | "d" | "newname" | "name" => dest = value(),
+            "destination" | "dest" | "d" | "newname" | "name" => match value() {
+                Some(v) => dest = Some(v),
+                None => complete = false,
+            },
             "value" | "v" | "encoding" | "inputobject" | "itemtype" | "type" | "filter"
             | "erroraction" | "ea" | "variable" | "width" => {
-                value();
+                if value().is_none() {
+                    complete = false;
+                }
             }
             _ => {}
         }
@@ -1250,6 +1554,7 @@ fn powershell_targets(program: &str, args: &[Word], out: &mut Vec<(String, bool)
     } else if copy || move_item {
         dest = dest.or_else(|| positionals.next());
     }
+    let before = out.len();
     if !copy {
         out.extend(
             paths
@@ -1258,6 +1563,7 @@ fn powershell_targets(program: &str, args: &[Word], out: &mut Vec<(String, bool)
         );
     }
     out.extend(dest.map(|(path, dynamic)| (path.to_owned(), dynamic)));
+    complete && out.len() > before
 }
 
 #[cfg(test)]
@@ -1973,5 +2279,139 @@ EOF"#;
         }
         check_targets("[IO.File]::WriteAllText('.env','a,b')", &[".env"]);
         check_targets(r#"[System.IO.File]::WriteAllText("a b", "text")"#, &["a b"]);
+    }
+
+    #[test]
+    fn timeout_nice_and_stdbuf_unwrap_safely_without_misreading_windows_timeout() {
+        for (raw, program, args) in [
+            ("timeout 600 uv publish", "uv", vec!["publish"]),
+            (
+                "timeout -k 5s -s KILL -- 10m uv publish",
+                "uv",
+                vec!["publish"],
+            ),
+            (
+                "timeout -k5s -sKILL 10m git push --force",
+                "git",
+                vec!["push", "--force"],
+            ),
+            ("nice -n 10 uv publish", "uv", vec!["publish"]),
+            ("nice --adjustment=5 rm -rf ./*", "rm", vec!["-rf", "./*"]),
+            ("nice -10 git push --force", "git", vec!["push", "--force"]),
+            ("stdbuf -oL -e0 uv publish", "uv", vec!["publish"]),
+            (
+                "stdbuf --output=L --input 0 git commit --amend",
+                "git",
+                vec!["commit", "--amend"],
+            ),
+            (
+                "timeout 60 env FOO=1 nice -n 5 stdbuf -oL uv publish",
+                "uv",
+                vec!["publish"],
+            ),
+            ("timeout -vk 2s 10s uv publish", "uv", vec!["publish"]),
+            ("timeout -vk2s 10s uv publish", "uv", vec!["publish"]),
+        ] {
+            let p = parsed(raw);
+            assert_eq!(p.segments[0].program, program, "{raw}");
+            assert_eq!(p.segments[0].args, args, "{raw}");
+        }
+        for (raw, program) in [
+            ("timeout /t 5", "timeout"),
+            ("timeout /T 10 /NOBREAK", "timeout"),
+            ("timeout --help uv publish", "timeout"),
+            ("nice --version rm -rf .", "nice"),
+            ("stdbuf --help git push --force", "stdbuf"),
+            ("timeout 10", "timeout"),
+            ("timeout -vk", "timeout"),
+            ("nice -n", "nice"),
+            ("stdbuf -o", "stdbuf"),
+        ] {
+            let p = parsed(raw);
+            assert_eq!(p.segments[0].program, program, "{raw}");
+            assert!(p.has_unknown_side_effects, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a3_unknown_side_effects_exempts_only_bounded_primitives_and_safe_queries() {
+        for safe in [
+            "pwd",
+            "ls -la",
+            "cat src/a.py",
+            "head -n 5 a.py",
+            "tail -f log",
+            "wc -l a.py",
+            "echo hi",
+            "printf '%s' ok",
+            "true",
+            "false",
+            ":",
+            "cd subdir && git status",
+            "git status",
+            "git --no-pager diff",
+            "git -C repo log -n 5",
+            "rm /tmp/a",
+            "tee /dev/null",
+            "cp a /tmp/b",
+            "mv /tmp/a /tmp/b",
+        ] {
+            assert!(!parsed(safe).has_unknown_side_effects, "{safe}");
+        }
+        check_targets("cp -rt src ../fixtures/new_module.py", &["src"]);
+        check_targets("cp -rtdest ../fixtures/a.py", &["dest"]);
+        check_targets("cp src/a.py", &[]);
+        for unknown in [
+            "cargo fmt",
+            "ruff format",
+            "python script.py",
+            "python -c 'print(1)'",
+            "make",
+            "jq . a.json",
+            "tree",
+            "gh pr view",
+            "cargo metadata",
+            "git checkout main",
+            "git diff --output=patch.diff",
+            "git diff --output patch.diff",
+            "git log --output=log.txt",
+            "git -c core.fsmonitor=evil status",
+            "sed -e 'w evil.py' a.py",
+            "echo $(python script.py)",
+            "./tools/ls",
+            "/tmp/mybin/cat a.py",
+            "cp -t",
+            "cp only_one_arg",
+            "dd if=a $TARGET",
+            "Set-Content @params",
+        ] {
+            assert!(parsed(unknown).has_unknown_side_effects, "{unknown}");
+        }
+        // Nested background operator survives outer connector overwrite.
+        let nested_bg = parsed("bash -c 'python script.py &' && echo ready");
+        assert!(nested_bg.has_background_job);
+        // Legacy 0.2.0 ParsedShell JSON (missing has_unknown_side_effects/has_background_job)
+        // upgrades A3 and background classification from stored segments.
+        for (raw, want_unknown, want_bg) in [
+            ("cargo fmt", true, false),
+            ("cp -rt src ../out", true, false),
+            ("./tools/ls", true, false),
+            ("git status", false, false),
+            ("python script.py &", true, true),
+        ] {
+            let mut value = serde_json::to_value(parsed(raw)).unwrap();
+            let obj = value.as_object_mut().unwrap();
+            obj.remove("has_unknown_side_effects");
+            obj.remove("has_background_job");
+            for seg in obj["segments"].as_array_mut().unwrap() {
+                let s = seg.as_object_mut().unwrap();
+                s.remove("has_explicit_path");
+                s.remove("targets_incomplete");
+                s.remove("literal_glob_args");
+            }
+            let upgraded: ParsedShell = serde_json::from_value(value).unwrap();
+            assert_eq!(upgraded.has_unknown_side_effects, want_unknown, "{raw}");
+            assert_eq!(upgraded.has_background_job, want_bg, "{raw}");
+        }
     }
 }

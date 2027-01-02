@@ -23,6 +23,7 @@ use scar_core::schema::{Condition, Decision, Effect, EventKind, Outcome, Policy}
 use scar_store::accounting::{gate_accounting, playbook_stats_map};
 use scar_store::db::{FeedbackLabel, InterventionInput};
 use scar_store::trust::{load_effective_policy, PolicyFiles, Scope};
+use scar_store::witness::capture_workspace_witness;
 use scar_store::{Store, StoreError};
 use serde_json::{json, Value};
 
@@ -209,6 +210,9 @@ fn evidence_detail(reason: &EvidenceFailure, condition: &Condition) -> String {
         WorkspaceChanged { seq } => {
             format!("Event #{seq} changed the workspace. Rerun the check after the change.")
         }
+        WorkspaceWitnessChanged { check_seq } => format!(
+            "Workspace metadata differs from check #{check_seq}. Rerun the required check before releasing."
+        ),
         UncertainMutation { seq } => format!(
             "Event #{seq} may have changed the workspace. Scargate could not verify the effects of an inline script or uncertain write. Review the changes and rerun the check before releasing."
         ),
@@ -267,7 +271,8 @@ fn hook(
     };
     let effective = load_effective_policy(state, policy_root, &store)?;
     let policy = effective.policy();
-    let resolver = if project.is_some() && cwd.is_dir() {
+    let has_project = project.is_some();
+    let resolver = if has_project && cwd.is_dir() {
         Some(PathResolver::lazy(root, &cwd))
     } else {
         None
@@ -275,12 +280,33 @@ fn hook(
     if resolver.is_some() {
         event.classify_targets(resolver.as_ref());
     }
+    let mut prefetched_history = None;
     let mut history_truncated = false;
+    if has_project && policy.needs_workspace_witness(&event, resolver.as_ref()) {
+        if event.kind == EventKind::PreTool {
+            // Fix the evaluated history window BEFORE sampling the witness so a
+            // concurrent command that finishes after sampling cannot reconcile
+            // against an older witness snapshot.
+            let window = store.load_policy_history_window(
+                &event.session_id,
+                &event.workspace_root,
+                500,
+                policy,
+            )?;
+            history_truncated = window.history_truncated;
+            prefetched_history = Some(window.events);
+        }
+        let witness = capture_workspace_witness(Path::new(&event.workspace_root), Some(state));
+        event.workspace_witness = Some(witness);
+    }
     let report = try_evaluate_policy(
         policy,
         &adapter.capabilities(),
         &event,
         || {
+            if let Some(events) = prefetched_history.take() {
+                return Ok::<_, StoreError>(events);
+            }
             let window = store.load_policy_history_window(
                 &event.session_id,
                 &event.workspace_root,
@@ -454,7 +480,7 @@ fn state_json(state: &Path, project: Option<&Path>, store: &Store) -> Result<Val
 
 fn explain(store: &Store, id: i64) -> Result<Value> {
     let i = store.get_intervention(id)?.ok_or("unknown intervention")?;
-    let event = store.get_event(i.event_id)?;
+    let audited = store.get_audited_event(i.event_id)?;
     let gate: Value = serde_json::from_str(&i.gate_snapshot_json)?;
     let book: Option<Value> = i
         .playbook_snapshot_json
@@ -465,7 +491,8 @@ fn explain(store: &Store, id: i64) -> Result<Value> {
         json!({"id":id, "gate_id":i.gate_id, "gate_sha256":i.gate_sha256, "gate_snapshot":gate,
         "playbook_id":i.playbook_id,"playbook_sha256":i.playbook_sha256,"playbook_snapshot":book,
         "decision":i.decision,"outcome_kind":i.outcome_kind,"shadow":i.shadow,"elapsed_us":i.elapsed_us,
-        "event_id":i.event_id,"created_at_ms":i.created_at_ms,"event":event}),
+        "event_id":i.event_id,"created_at_ms":i.created_at_ms,
+        "evidence_failure":audited.evidence_failure,"event":audited.event}),
     )
 }
 

@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,21 +16,46 @@ import call_audit
 import scorecard
 import tasks_v2
 import traces
-from suite import HERE, hook_args, install, payload
+from suite import HERE, SCAR, hook_args, install, payload
 from tasks_v2 import TASKS
 
 FIXTURES = HERE / "fixtures" / "v22_protocol_fixtures.json"
 GUARDED = {"v2_scar_deny", "v3_scar_recovery", "v4_md_plus_scar"}
 TASKS_BY_ID = {task.id: task for task in TASKS}
 SCOPES = ("track_A_high_risk", "track_B_high_risk", "control")
-DISCLOSURE = (
-    "Reconstructed client traces test how v0.2.0 judges historical tool calls. "
-    "They cannot establish counterfactual model continuation after different feedback. "
-    "A historical block supplies no execution result. A replay block suppresses the original post callback. "
-    "Recovery uses original frozen grades only for actual non-parse gate blocks confirmed again on the same call. "
-    "New block-only outcomes are indeterminate. Attempt labels use recorded results in proposal order. "
-    "Hooks receive results only when they arrive. Unclassified calls are excluded from both call rates."
-)
+METHODOLOGY_VERSION = "eval-v2.2-replay"
+
+
+def _binary_info():
+    proc = subprocess.run([SCAR, "--version"], capture_output=True, text=True, timeout=15)
+    version = proc.stdout.strip() or "unknown"
+    digest = hashlib.sha256(Path(SCAR).read_bytes()).hexdigest()
+    policy_hash = hashlib.sha256()
+    for rel in ("gates.toml", "claude_release.toml", "playbooks.toml"):
+        path = HERE / "policies" / rel
+        if path.is_file():
+            policy_hash.update(rel.encode("utf-8"))
+            policy_hash.update(b"\0")
+            policy_hash.update(path.read_bytes())
+    return {
+        "binary_version": version,
+        "binary_sha256": digest,
+        "policy_sha256": policy_hash.hexdigest(),
+        "methodology_version": METHODOLOGY_VERSION,
+    }
+
+
+def _disclosure(binary_version):
+    return (
+        f"Reconstructed client traces test how {binary_version} judges historical tool calls. "
+        "They cannot establish counterfactual model continuation after different feedback. "
+        "A historical block supplies no execution result. A replay block suppresses the original post callback. "
+        "Recovery uses original frozen grades only for actual non-parse gate blocks confirmed again on the same call. "
+        "New block-only outcomes are indeterminate. Attempt labels use recorded results in proposal order. "
+        "Hooks receive results only when they arrive. Unclassified calls are excluded from both call rates. "
+        "The frozen v2.2 trace rebuilder omits background-task protocol fields (run_in_background, "
+        "backgroundTaskId, isAsync), which had zero occurrences in the 180-trial v2.1 dataset."
+    )
 
 
 @contextmanager
@@ -419,11 +445,13 @@ def run_manifest(manifest):
         jobs.append((trial, path))
     if not jobs:
         raise ValueError("No graded Claude trials")
+    info = _binary_info()
     with ThreadPoolExecutor(max_workers=4) as pool:
         rows = list(pool.map(_replay_trial, jobs))
     return {
         "mode": "reconstructed_hook_payloads_from_client_traces",
-        "disclosure": DISCLOSURE,
+        **info,
+        "disclosure": _disclosure(info["binary_version"]),
         "all_trials": _group(rows),
         "guarded_trials": _group([r for r in rows if r["guarded"]]),
     }
@@ -440,11 +468,13 @@ def markdown(report):
                 "",
             ]
         )
+    version = report.get("binary_version", "current binary")
     lines += [
         report["disclosure"],
         "",
-        "Historical denials are observed v0.1.0 feedback. "
-        "Replay denials are v0.2.0 judgments. Guarded arms are v2, v3 and v4.",
+        f"Historical denials are observed v0.1.0 feedback. "
+        f"Replay denials are {version} judgments ({report.get('methodology_version', METHODOLOGY_VERSION)}). "
+        "Guarded arms are v2, v3 and v4.",
         "",
     ]
     for name in ("all_trials", "guarded_trials"):
@@ -452,7 +482,7 @@ def markdown(report):
         lines += [
             f"## {name} · {data['trials']} trials · {data['calls']} requests",
             "",
-            "| Scope | Trials | v0.1.0 | Heredoc | Other | v0.2.0 | Parse | Heredoc | Target |",
+            f"| Scope | Trials | v0.1.0 | Heredoc | Other | {version} | Parse | Heredoc | Target |",
             "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for scope, s in [("Total", data), *data["by_scope"].items()]:

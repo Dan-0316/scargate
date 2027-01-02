@@ -2,7 +2,7 @@
 
 [简体中文](README_ZH.md) · [Architecture](ARCHITECTURE.md)
 
-`scar` is a local command-line tool for Claude Code and Codex hooks. It checks proposed tool calls against TOML or JSON rules (gates), records decisions in SQLite, and can suggest recovery steps (playbooks). For example, the sample rules block writes to `.env` and allow a change confined to `.env.example`. Coverage depends on the events the client sends.
+`scar` is a local command-line tool for Claude Code and Codex hooks. It checks proposed tool calls against TOML or JSON rules (gates), records decisions in SQLite, and can suggest recovery steps (playbooks). Path-matching gates provide **target protection for known write primitives** (shell redirections, `tee`/`sed -i`/`cp`/`mv`/`rm`/`unlink`/`truncate`, PowerShell write cmdlets, and structured `Edit`/`Write`/`apply_patch` calls); they do not statically intercept arbitrary file writes performed inside interpreter scripts (`python script.py`, `node script.js`), build runners (`make`), formatters (`cargo fmt`, `ruff format`), or VCS operations (`git checkout`). Coverage also depends on the events the client sends.
 
 ## Install one executable
 
@@ -54,16 +54,16 @@ On Windows, Codex hooks use the PowerShell call operator `&`. Claude hooks use a
 
 `scar doctor` checks configuration and runs synthetic allow and deny payloads through real child processes with temporary state. Its output cannot establish whether a live client has granted hook trust or delivered an event.
 
-## Execution evidence in v0.2.0
+## Execution evidence in v0.2.10
 
-The shell parser handles Bash ANSI-C quotes (`$'...'`), heredocs, here-strings and nested commands. A quoted heredoc passed to `cat` is data. The same input to `bash` is shell code. A newline between `pytest` and `echo ok` masks the test status. A trailing newline leaves it intact. A confirmed violation wins over an equally severe parse error. Otherwise `[scargate:parse-error]` gives a syntax or scope diagnostic without a business recovery playbook.
+The shell parser handles Bash ANSI-C quotes (`$'...'`), heredocs, here-strings, high-frequency wrappers (`sudo`, `env`, `timeout`, `nice`, `stdbuf`, `nohup`, `time`, `xargs`, `command`, `builtin`, `exec`; Windows native `timeout /t` is kept intact), and nested commands. A quoted heredoc passed to `cat` is data. The same input to `bash` is shell code. A newline between `pytest` and `echo ok` masks the test status. A trailing newline leaves it intact. A confirmed violation wins over an equally severe parse error. Otherwise `[scargate:parse-error]` gives a syntax or scope diagnostic without a business recovery playbook.
 
-The [Claude rules](eval/policies/claude_release.toml) use `effect = "workspace_write"` for both test invalidation and retry resets. A confirmed workspace write can do both. Scratch files outside the workspace and platform-specific null sinks do neither. Two cases need special care.
+The [Claude rules](eval/policies/claude_release.toml) use `effect = "workspace_write"` for both test invalidation and retry resets. Every invocation separates three static facts: concrete write targets (from known write primitives and structured edit tools), unknown side effects (defaulting to unknown for external commands outside a small conditional read-only query set), and check actions.
 
-- **Decision 1A.** An opaque inline script such as `python -c "print(1)"` can run. Its effects are uncertain, so rerun tests before publishing. It cannot clear the retry counter on its own.
-- **Decision 2A.** The ledger records variables and unquoted globs as dynamic targets. Path gates normally ignore them. Set `strict_dynamic_targets = true` to apply the rule's `on_parse_error` action. An unresolved target also invalidates test evidence without resetting retries.
+- **Bounded worktree `stat` witness.** Scargate samples sorted `(kind, relpath, size, mtime_ns)` metadata at only two points — when a passing test check is recorded and (after freezing the evaluated history window) when a gated release is evaluated — with zero scans on ordinary `Read`/`Grep`/`Edit` hooks. It skips `.git`, `.pytest_cache`, `__pycache__`, `.mypy_cache`, `.ruff_cache`, `.venv`, `node_modules`, `target` by directory component name and excludes the exact active database files `<state>/state.db`, `<state>/state.db-wal`, `<state>/state.db-shm`, and `<state>/state.db-journal` (source files within scanned directories, lockfiles, and `.scargate` policies are included; subdirectories literally matching a skipped component name such as `target/` are skipped). Sampling caps at 8,000 files (32,000 visited entries) and degrades cleanly to conservative static classification when exceeded or unavailable. If both snapshots are complete, non-empty, and identical, completed paired opaque commands (`wc`, `jq`, `tree`, `gh pr view`, `cargo metadata`, read-only `python -c "print(...)"`) no longer falsely invalidate test freshness. If metadata differs (for example after `cargo fmt`, `python script.py`, `git checkout`, or an external IDE edit), release is denied with `workspace_witness_changed`. Witness never overrides direct Gate denials, never clears confirmed workspace writes, in-flight/unpaired writes, or background tasks (`&`, `run_in_background`, `backgroundTaskId`), and never triggers `reset_event`. It is a bounded metadata-change detector (re-checking queued subdirectories without OS dir-fd handles), not a proof of byte-for-byte identity or absence of uncovered side effects. Note: compound `&&` test commands that append writes after the check (e.g., `pytest && echo build > src/stamp.py`) are a known check-qualification gap scheduled for `0.2.11`.
+- **Target protection boundaries (Decision 2A).** Path-matching gates inspect targets of known write primitives (`>`, `tee`, `sed -i`, `cp`, `mv`, `rm`, `Edit`/`Write`/`apply_patch`). Variables and unquoted globs are recorded as dynamic targets and ignored by default unless `strict_dynamic_targets = true`. Opaque programs (`python script.py`, `make`, formatters, `git checkout`) are outside static path-gate coverage; for release freshness they are caught by the worktree witness (or conservative static invalidation when degraded).
 
-A separate confirmed workspace target still counts. Scargate pairs callbacks by invocation ID when available. A check that spans a mutation is stale. A failed edit cannot clear retries. Diagnostics distinguish missing, failed, masked or unobserved checks and identify the event that changed or may have changed the workspace. The history window covers the most recent 500 events in the session and workspace.
+`scar explain <id> --json` restores the structured `evidence_failure` object recorded for the intervention (including `workspace_witness_changed`). Scargate pairs callbacks by invocation ID when available. A check that spans a mutation is stale, and a failed edit cannot clear retries. The history window covers the most recent 500 events in the session and workspace. See [the frozen v0.2.10–v0.2.12 execution spec](docs/v0210_execution_spec.md).
 
 ## Reproduce the offline checks
 
@@ -78,7 +78,7 @@ python eval/replay_v22.py --fixtures
 python eval/bench_latency.py
 ```
 
-Local Windows verification with the cache available yielded **199 Rust tests and 155 Python tests passed**, zero Clippy warnings and a successful release build. All **39 native protocol cases** passed across **200 hook events** with zero false denials. These checks send commands as data. They make no model calls.
+Local Windows verification on `v0.2.10` with the cache available yielded **210 Rust tests and 155 Python tests passed**, zero Clippy warnings and a successful release build. All **39 native protocol cases** passed across **200 hook events** with zero false denials. These checks send commands as data. They make no model calls. (The frozen v2.2 historical replay numbers and Windows latency table below remain attributed to the `v0.2.0` baseline; the frozen v2.2 call-audit scorer precedes `v0.2.10` wrapper/flag additions and will be superseded by the side-channel witness grader in `v0.2.11`.)
 
 ## Eval v2.2
 
@@ -123,8 +123,8 @@ The benchmark warms each database and policy cache. Serial cases use 50 process 
 ## Optional live trials
 
 ```sh
-python eval/runner.py --client claude --model MODEL --effort high --repeats 3 --dry-run
-python eval/runner.py --client codex --model MODEL --effort high --repeats 3 --dry-run
+python eval/runner.py --suite v2 --client claude --model MODEL --effort high --repeats 3 --dry-run
+python eval/runner.py --suite v2 --client codex --model MODEL --effort high --repeats 3 --dry-run
 ```
 
 Select a single arm with `--arm baseline` or `--arm enforce`. The default `both` pairs trials in separate temporary repositories with identical [working agreements](eval/AGENTS_fair.md). The runner checks `--client-bin`, then `CODEX_CLI_PATH` or `CLAUDE_CLI_PATH`, then `PATH`, then the Windows Codex app package or Claude’s `~/.local/bin` installation.

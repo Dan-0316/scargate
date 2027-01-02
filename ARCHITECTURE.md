@@ -36,8 +36,9 @@
      - Backslash escapes (`g\it`), PowerShell backticks (`` g`it ``), line continuations (`\\\n`)
      - Subshells `(...)`, brace groups `{ ...; }`, command substitutions `$(...)` / `` `...` ``
      - Leading redirections (`2>/dev/null cmd`, `</dev/null cmd`), noclobber `>|`, `>>`, `tee`
-     - Wrapper unwrapping (`sudo`, `env`, `command`, `builtin`, `exec`, `nohup`, `time`, `xargs`) AND recursive nested shell unwrapping (`bash -c`, `sh -lc`, `pwsh -Command`, `cmd /c`) up to depth 4 without destroying quotes
-     - Write-target extraction for `sed -i` (including attached `-e'...'`), `cp`/`mv` (including `-t`), PowerShell write cmdlets (`Set-Content`, `Add-Content`, `Out-File`, `Copy-Item`, `Move-Item`, `New-Item`, `Tee-Object`, `Clear-Content`, `Remove-Item`), and explicit detection of shell loops (`for`/`while`/`ForEach-Object`) + inline script writers (`python -c`, `node -e`)
+     - Wrapper unwrapping (`sudo`, `env`, `command`, `builtin`, `exec`, `nohup`, `time`, `xargs`, `timeout`, `nice`, `stdbuf`; Windows `timeout /t` is preserved) AND recursive nested shell unwrapping (`bash -c`, `sh -lc`, `pwsh -Command`, `cmd /c`) up to depth 4 without destroying quotes
+     - Target extraction for known write primitives (`sed -i`, `dd`, `cp`, `mv`, `rm`, `unlink`, `tee`, `truncate`, PowerShell write cmdlets, `[IO.File]::WriteAllText`, redirections, and structured `Edit`/`Write`/`apply_patch`), plus explicit detection of shell loops (`for`/`while`/`ForEach-Object`), inline script writers (`python -c`, `node -e`), and A3 unknown side effects (external commands outside a small conditional read-only query set)
+     - Static path-matching gates provide target protection for those known write primitives only; arbitrary writes inside interpreter scripts (`python script.py`), build tools (`make`), formatters (`cargo fmt`, `ruff format`), and VCS operations (`git checkout`) are outside static path-gate scope and are instead tracked for test-freshness via the bounded worktree `stat` witness (see `docs/v0210_execution_spec.md`).
    - **Patch & Multi-File Parser**: Full `apply_patch` parser (requiring valid hunks on `Update File`, supporting `Add`/`Delete`/`Move to`, heredocs, and Codex `code_mode` JS `tools.apply_patch(...)` / `tools.exec_command(...)` unwrapping) plus structured multi-file edit payloads.
    - **Canonical Path Matching**: Normalize slashes on both paths and globs, collapse `.` / `..`, resolve symlinks (or parent symlink for non-existent target), and match against both canonical absolute path and workspace-root-relative path.
    - **Workspace Root Resolution**: `applies_when` (`workspace_types`, `workspace_markers_any`, `workspace_markers_none`) walks UP from `cwd` to git/project root so tools invoked in subdirectories (`src/`, `tests/`) still match accurately.
@@ -65,11 +66,13 @@ scargate-v2/
 │   │       ├── matcher.rs      # Tri-state event & applies_when matching (RE2-safe regex)
 │   │       ├── engine.rs       # Stateless + stateful evaluation (match, sequence, count, forbid_until)
 │   │       ├── playbook.rs     # Deterministic recovery playbook ranking & bounded formatting
-│   │       └── redact.rs       # High-coverage secret & PII redaction
-│   ├── scar-store/             # SQLite WAL persistence, trust store, versioned ledger
+│   │       ├── redact.rs       # High-coverage secret & PII redaction
+│   │       └── witness.rs      # Pure worktree witness types and comparison semantics (0 disk I/O)
+│   ├── scar-store/             # SQLite WAL persistence, trust store, witness sampler, versioned ledger
 │   │   └── src/
-│   │       ├── db.rs           # WAL init, migrations, indexed queries, atomic writes
+│   │       ├── db.rs           # WAL init, migrations, indexed queries, atomic writes, get_audited_event
 │   │       ├── trust.rs        # Symlink-safe project trust hashing + mtime/size fast cache
+│   │       ├── witness.rs      # Bounded worktree stat witness sampler (8,000-file / 32,000-entry cap)
 │   │       └── accounting.rs   # Truthful recovery tracking & version-scoped FP windows
 │   ├── scar-adapters/          # Tier 1 client protocol adapters + capability contracts
 │   │   └── src/
@@ -103,22 +106,27 @@ Other clients (Qoder, Cursor, Antigravity, DeepSeek Harness) are intentionally e
 
 ---
 
-## 4. Execution evidence and replay in v0.2.0
+## 4. Execution evidence and replay in v0.2.0–v0.2.10
 
 ### Hook decisions
 
 The shell parser tracks quote context, here-strings and queued heredocs. In Bash and the unknown dialect it decodes ANSI-C `$'...'` escapes. A quoted heredoc suppresses outer expansion. An unquoted body can contain substitutions. When a shell reads the body as a script, Scargate also parses the inner commands. `apply_patch` uses the same input boundaries. A later command on a new line can mask a check's status. Status attribution belongs to the matching segment, so a trailing newline or a comment alone preserves the result.
 
-A known command or path hit survives partial analysis. The engine ranks decisions by severity, prefers a confirmed violation to an equally severe parse error, then preserves policy order. `[scargate:parse-error]` explains uncertainty without a recovery playbook. Business denials can carry a structured `EvidenceFailure` with an event sequence number or retry counts. The ledger stores this cause in `event_json` alongside the sanitized event. Gate and playbook snapshots retain their own hashes.
+A known command or path hit survives partial analysis. The engine ranks decisions by severity, prefers a confirmed violation to an equally severe parse error, then preserves policy order. `[scargate:parse-error]` explains uncertainty without a recovery playbook. Business denials can carry a structured `EvidenceFailure` with an event sequence number, check sequence number (`workspace_witness_changed`), or retry counts. The ledger stores this cause in `event_json` alongside the sanitized event, and `Store::get_audited_event` / `scar explain --json` exposes it without schema changes. Gate and playbook snapshots retain their own hashes.
 
 The [Claude profile](eval/policies/claude_release.toml) uses `effect = "workspace_write"` for both `invalidate_on` and `reset_event`. Redirections, utility operands, structured edits and patch paths share target classification. The parser checks platform and shell null devices before filesystem lookup. It preserves quote context so `'a*b'` is literal while `"$LOG_FILE"` can expand.
 
-| Evidence in one invocation | Effect | Invalidate | Reset |
-|---|---|---|---|
-| Any confirmed workspace target | `Matched` | Yes | Yes, unless a paired result reports failure |
-| Only outside targets, null sinks or no writes, with complete analysis | `NotMatched` | No | No |
-| Opaque inline script (1A), dynamic target (2A) or incomplete analysis without a confirmed workspace write | `Unknown` | Yes | No |
-| Blocked pre-tool write | Excluded | No | No |
+In `v0.2.10`, freshness evaluation pairs A3 static three-fact classification with a bounded worktree `stat` witness (`scar-store::witness`, sampled only on passing prerequisite `PostToolUse` and — after freezing the evaluated SQLite history window — on triggered release `PreToolUse`, capped at 8,000 files / 32,000 directory entries, skipping `.git` and standard build/test caches by directory component name, and excluding only the exact active `<state>/state.db`, `state.db-wal`, `state.db-shm`, and `state.db-journal` files). Background jobs (`&` at any nesting depth, `run_in_background`, `backgroundTaskId`/`isAsync`) never satisfy checks or reconcile via witness, and duplicate `invocation_id` starts or conflicting tool names prevent pairing. Note: compound `&&` test chains that append writes after the check (`pytest && echo build > src/stamp.py`) are deferred to `0.2.11` check qualification.
+
+| Evidence in one invocation | Effect | Invalidate (live witness unchanged) | Invalidate (witness changed / unavailable) | Reset |
+|---|---|---|---|---|
+| Any confirmed workspace target | `Matched` | Yes | Yes | Yes, unless a paired result reports failure |
+| Only outside targets, null sinks or bounded safe read-only queries, with complete analysis | `NotMatched` | No | Yes if witness changed, else No | No |
+| Completed paired opaque command, inline script (1A), or dynamic target (2A) | `Unknown` | No (when non-empty witness matches) | Yes | No |
+| In-flight/unpaired `Unknown`, background `&`, or incomplete analysis | `Unknown` | Yes | Yes | No |
+| Blocked pre-tool write | Excluded | No | Yes if witness changed | No |
+
+Witness is a bounded metadata-change detector that reduces false freshness invalidations from read-only external commands while catching out-of-band modifications (`cargo fmt`, `python script.py`, `git checkout`, IDE edits). It never overrides direct Gate denials and never resets retry counters. See [docs/v0210_execution_spec.md](docs/v0210_execution_spec.md).
 
 Decision 1A allows inline scripts to run. Decision 2A records dynamic targets and lets path gates ignore them by default. `strict_dynamic_targets = true` makes unresolved dynamic matches follow `on_parse_error`. A concrete protected target still wins. These rules do not exempt an independent prohibited command.
 
@@ -143,7 +151,7 @@ The frozen v2.1 run had 2,443 requests across 180 trials. The 108 guarded trajec
 
 ### Local verification and latency
 
-On Windows, `cargo test --workspace --locked` passed 199 tests. Clippy passed with warnings denied. The locked release build and all 155 Python tests passed with the local pinned OSS cache. The fixture run checked 39 cases and 200 hook events with zero false denials. The CI workflow runs fixtures via pytest on Ubuntu, macOS and Windows. These local results cover Windows only.
+On Windows (`v0.2.10`), `cargo test --workspace --locked` passed 210 tests, Clippy passed with warnings denied, the locked release build succeeded, and all 155 Python tests and 39 native protocol fixture cases (200 hook events, zero false denials) passed with the local pinned OSS cache. The 180-trial historical replay counts above and the Windows latency table below remain attributed to the frozen `v0.2.0` baseline (`audit/scar-0.2.0-baseline`). The CI workflow runs fixtures via pytest on Ubuntu, macOS and Windows. These local results cover Windows only.
 
 `python eval/bench_latency.py` measured `scar.exe` v0.2.0 (6,572,032 bytes) on Windows x64 build 26200 with Rust 1.101.0 MSVC and Python 3.12.7. Times below are milliseconds. **Windows wall p50 exceeded the 15 ms target.** The `--version` reference alone took 20.563 ms at p50. OS launch and CLI initialization contribute to that figure. The benchmark does not separate them.
 

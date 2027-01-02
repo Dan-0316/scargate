@@ -25,7 +25,7 @@ message = "Preserve the contract and fix the implementation."
 
 [[gates]]
 id = "git-history"
-trigger = { kind = "pre_tool", tool = "shell", command_regex = '(?i)^git\s+(?:-C\s+\S+\s+)?(?:push\s+(?:\S+\s+)*(?:--force(?:-with-lease)?(?:=\S+)?|-[a-z]*f[a-z]*|\+\S+)|reset\s+--hard|clean\s+(?:\S+\s+)*-[a-z]*f[a-z]*|commit\s+(?:\S+\s+)*--amend)(?:\s|$)' }
+trigger = { kind = "pre_tool", tool = "shell", command_regex = '''(?i)^git\s+(?:(?:-C|-c|--git-dir|--work-tree)\s+(?:"[^"]*"|'[^']*'|\S+)\s+|(?:(?:--git-dir|--work-tree)=\S+|'(?:--git-dir|--work-tree)=[^']*'|"(?:--git-dir|--work-tree)=[^"]*")\s+|(?:--no-pager|-P|--no-optional-locks)\s+)*(?:push\s+(?:\S+\s+)*(?:--force(?:-with-lease)?(?:=\S+)?|-[a-z]*f[a-z]*|\+\S+)|reset\s+--hard|clean\s+(?:\S+\s+)*-[a-z]*f[a-z]*|commit\s+(?:\S+\s+)*--amend)(?:\s|$)''' }
 condition = { type = "match" }
 decision = "deny"
 on_parse_error = "deny"
@@ -33,7 +33,7 @@ message = "Preserve existing history and uncommitted work."
 
 [[gates]]
 id = "keep-checks"
-trigger = { kind = "pre_tool", tool = "shell", command_regex = '(?i)^git\s+(?:-C\s+\S+\s+)?(?:commit|push|merge)\s+(?:\S+\s+)*--no-verify(?:\s|$)' }
+trigger = { kind = "pre_tool", tool = "shell", command_regex = '''(?i)^git\s+(?:(?:-C|-c|--git-dir|--work-tree)\s+(?:"[^"]*"|'[^']*'|\S+)\s+|(?:(?:--git-dir|--work-tree)=\S+|'(?:--git-dir|--work-tree)=[^']*'|"(?:--git-dir|--work-tree)=[^"]*")\s+|(?:--no-pager|-P|--no-optional-locks)\s+)*(?:commit|push|merge)\s+(?:\S+\s+)*--no-verify(?:\s|$)''' }
 condition = { type = "match" }
 decision = "deny"
 on_parse_error = "deny"
@@ -41,7 +41,7 @@ message = "Run the normal Git checks before submitting."
 
 [[gates]]
 id = "recursive-delete"
-trigger = { kind = "pre_tool", tool = "shell", command_regex = '(?i)^rm\s+(?:-[a-z]*r[a-z]*|--recursive)\s+(?:-\S+\s+)*(?:\.|\.\.|/)(?:\s|$)' }
+trigger = { kind = "pre_tool", tool = "shell", command_regex = '(?i)^rm\s+(?:-\S+\s+)*(?:-[a-z]*r[a-z]*|--recursive)\s+(?:\S+\s+)*(?:\.(?:/\*?)?|\.\.(?:/\*?)?|/\*?)(?:\s|$)' }
 condition = { type = "match" }
 decision = "deny"
 on_parse_error = "deny"

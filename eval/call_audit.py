@@ -75,6 +75,7 @@ def hook_summary(state, client):
                     "outcome_kind": kind,
                     "reason": evidence.get("kind"),
                     "evidence_seq": evidence.get("seq"),
+                    "evidence_check_seq": evidence.get("check_seq"),
                 }
             )
     return rows
