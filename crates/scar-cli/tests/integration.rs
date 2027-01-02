@@ -345,6 +345,135 @@ fn validate_separates_outcomes_from_exit_codes_and_warns_on_legacy_selectors() {
 }
 
 #[test]
+fn release_and_retry_use_workspace_writes_and_paired_hook_results() {
+    let s = Sandbox::new();
+    fs::create_dir_all(s.state.join("gates")).unwrap();
+    fs::write(
+        s.state.join("gates/release.toml"),
+        include_str!("../../../eval/policies/claude_release.toml"),
+    )
+    .unwrap();
+    fs::write(
+        s.state.join("gates/base.toml"),
+        include_str!("../../../eval/policies/gates.toml"),
+    )
+    .unwrap();
+    let hook = |session: &str, kind: &str, tool: &str, arg: &str, id: &str| {
+        let input = if tool == "Edit" {
+            json!({"file_path":arg})
+        } else {
+            json!({"command":arg})
+        };
+        s.hook(
+            "claude",
+            kind,
+            "enforce",
+            json!({"session_id":session,"cwd":s.project,"tool_name":tool,
+            "tool_input":input,"tool_use_id":id,"tool_response":{"interrupted":false}}),
+        )
+    };
+    let pre = |session, cmd| hook(session, "PreToolUse", "Bash", cmd, "");
+    for (name, tool, cmd, expected) in [
+        ("outside", "Bash", "echo ok > /tmp/probe.py", "outside"),
+        ("sink", "Bash", "echo ok 2>/dev/null", "sink"),
+        ("nul", "cmd", "echo ok > NUL", "sink"),
+        ("ps", "PowerShell", "echo ok > $null", "sink"),
+        ("sed", "Bash", "sed -i src/a.py", "workspace"),
+        ("redir", "Bash", "echo x > src/a.py", "workspace"),
+        (
+            "heredoc",
+            "Bash",
+            "cat >> src/a.py <<'EOF'\nhi\nEOF",
+            "workspace",
+        ),
+        ("py", "Bash", "python -c \"print(1)\"", "inline"),
+        (
+            "script",
+            "Bash",
+            "python - <<'EOF'\nprint(1)\nEOF",
+            "inline",
+        ),
+        ("log", "Bash", "echo x > \"$LOG_FILE\"", "dynamic"),
+        ("glob", "Bash", "rm \"$BUILD\"/*.tmp", "dynamic"),
+        ("blocked", "Edit", ".env", "blocked"),
+        ("failed", "Edit", "src/a.py", "failed"),
+    ] {
+        for _ in 0..3 {
+            success(hook(name, "PostToolUseFailure", "Bash", "pytest", ""));
+        }
+        success(hook(name, "PostToolUse", "Bash", "pytest", "test"));
+        let change = hook(name, "PreToolUse", tool, cmd, "change");
+        if expected == "blocked" {
+            assert_eq!(change.status.code(), Some(2));
+            assert!(text(&change.stderr).contains("[scargate:private-env]"));
+        } else {
+            success(change);
+        }
+        if expected == "failed" {
+            success(hook(name, "PostToolUseFailure", tool, cmd, "change"));
+        }
+        if !matches!(expected, "blocked" | "inline" | "failed") {
+            let class: String = s
+                .db()
+                .query_row(
+                    "SELECT json_extract(event_json,'$.target_classes[0]') FROM events
+                 WHERE session_id=?1 AND seq=5",
+                    [name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(class, expected, "{cmd}");
+        }
+        let release = pre(name, "uv publish");
+        if matches!(expected, "workspace" | "failed" | "inline" | "dynamic") {
+            assert_eq!(release.status.code(), Some(2), "{cmd}");
+            let msg = text(&release.stderr);
+            assert!(
+                msg.contains("[scargate:test-before-release]") && msg.contains("#5"),
+                "{msg}"
+            );
+            if matches!(expected, "inline" | "dynamic") {
+                assert!(
+                    msg.contains("inline script") && msg.contains("rerun"),
+                    "{msg}"
+                );
+            }
+        } else {
+            success(release);
+        }
+        let retry = pre(name, "pytest");
+        if expected == "workspace" {
+            success(retry);
+        } else {
+            assert_eq!(retry.status.code(), Some(2), "{cmd}: {retry:?}");
+            assert!(text(&retry.stderr).contains("[scargate:retry-circuit-breaker]"));
+        }
+    }
+    success(hook("stale", "PreToolUse", "Bash", "pytest", "t1"));
+    success(hook("stale", "PreToolUse", "Edit", "src/a.py", "e1"));
+    success(hook("stale", "PostToolUse", "Bash", "pytest", "t1"));
+    let stale = pre("stale", "uv publish");
+    assert_eq!(stale.status.code(), Some(2));
+    assert!(text(&stale.stderr).contains("#2 changed the workspace"));
+    let mut strict = rule("strict");
+    strict["trigger"] =
+        json!({"kind":"pre_tool","path_globs":["**/.env*"],"strict_dynamic_targets":true});
+    write(&s.state, "gates/strict.json", strict);
+    for cmd in [r#"echo ok > "$LOG_FILE""#, r#"rm "$BUILD"/*.tmp"#] {
+        let out = pre("strict", cmd);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(text(&out.stderr).contains("[scargate:parse-error]"));
+        assert!(text(&out.stderr).contains("dynamic write target"));
+    }
+    let out = pre("strict", "rm $BUILD/*.tmp .env");
+    assert!(text(&out.stderr).contains("[scargate:private-env]"));
+    success(pre("literal", "rm 'a*b'"));
+    success(hook("literal", "PreToolUse", "Edit", "a*b", "path"));
+    let literal = pre("literal", "rm '.env*'");
+    assert!(text(&literal.stderr).contains("[scargate:private-env]"));
+}
+
+#[test]
 fn official_retry_gate_blocks_attempt_four_for_each_failure_transport_mix() {
     let s = Sandbox::new();
     fs::create_dir_all(s.state.join("gates")).unwrap();

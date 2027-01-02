@@ -12,7 +12,7 @@ use rusqlite::{
 use scar_core::engine::{GateEvaluation, GateOutcome};
 use scar_core::matcher::{canonical_tool, RuntimeEvent};
 use scar_core::redact::{redact, redact_cow};
-use scar_core::schema::{ClientId, Decision, Gate, Outcome, Playbook, Policy};
+use scar_core::schema::{ClientId, Decision, EventKind, Gate, Outcome, Playbook, Policy};
 use scar_core::shell::parse_shell_with_dialect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,6 +77,12 @@ pub struct RecordedEvent {
     pub event_id: i64,
     pub seq: u64,
     pub intervention_id: Option<i64>,
+}
+
+#[derive(Debug)]
+pub struct HistoryWindow {
+    pub events: Vec<RuntimeEvent>,
+    pub history_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +184,8 @@ fn sanitized_event(event: &RuntimeEvent) -> RuntimeEvent {
         &mut clean.output_text,
         &mut clean.parse_error,
         &mut clean.tool,
+        &mut clean.invocation_id,
+        &mut clean.outcome_source,
     ]
     .into_iter()
     .flatten()
@@ -331,7 +339,10 @@ impl Store {
             if input.gate.id != input.evaluation.gate_id {
                 return Err(StoreError::GateMismatch);
             }
-            if !shadow && matches!(input.evaluation.decision, Decision::Ask | Decision::Deny) {
+            if !shadow
+                && event.kind == EventKind::PreTool
+                && input.evaluation.decision == Decision::Deny
+            {
                 event.outcome = Outcome::Blocked;
             }
         }
@@ -409,26 +420,53 @@ impl Store {
         limit: usize,
         policy: &Policy,
     ) -> Result<Vec<RuntimeEvent>, StoreError> {
+        Ok(self
+            .load_policy_history_window(session_id, workspace_root, limit, policy)?
+            .events)
+    }
+
+    pub fn load_policy_history_window(
+        &self,
+        session_id: &str,
+        workspace_root: &str,
+        limit: usize,
+        policy: &Policy,
+    ) -> Result<HistoryWindow, StoreError> {
         let filter = serde_json::to_string(&policy.history_filter())?;
+        // Seek the first excluded sequence in the covering index. The range above it
+        // is bounded before filtering and already ordered, without sorting event JSON.
+        // The cutoff row signals truncation even if no candidates survive the filter.
         let mut stmt = self.conn.prepare_cached(
-            "WITH recent AS (
-                SELECT seq, kind, tool, outcome, event_json FROM events
-                WHERE session_id=?1 AND workspace_root=?2 ORDER BY seq DESC LIMIT ?3
+            "WITH cutoff AS MATERIALIZED (
+                SELECT seq FROM events WHERE session_id=?1 AND workspace_root=?2
+                ORDER BY seq DESC LIMIT 1 OFFSET ?3
              ), wanted(kind, tool) AS MATERIALIZED (
                 SELECT DISTINCT value ->> 0, value ->> 1 FROM json_each(?4)
              )
-             SELECT event_json FROM recent WHERE outcome!='blocked' AND EXISTS (
-                SELECT 1 FROM wanted WHERE wanted.kind=recent.kind AND (
-                    wanted.tool IS NULL OR wanted.tool=recent.tool
-                    OR instr(recent.event_json, '\"additional_tools\"')>0
-                )
-             ) ORDER BY seq ASC",
+             SELECT seq, event_json FROM events AS recent
+             WHERE session_id=?1 AND workspace_root=?2 AND seq>COALESCE((SELECT seq FROM cutoff),-1)
+               AND outcome!='blocked' AND EXISTS (
+                 SELECT 1 FROM wanted WHERE wanted.kind=recent.kind AND (
+                     wanted.tool IS NULL OR wanted.tool=recent.tool
+                     OR instr(recent.event_json, '\"additional_tools\"')>0
+                 )
+             )
+             UNION ALL SELECT seq, NULL FROM cutoff ORDER BY seq ASC",
         )?;
-        let rows = stmt
-            .query_and_then(params![session_id, workspace_root, limit, filter], |row| {
-                Ok::<_, StoreError>(serde_json::from_str(&row.get::<_, String>(0)?)?)
-            })?;
-        rows.collect()
+        let mut rows = stmt.query(params![session_id, workspace_root, limit, filter])?;
+        let mut events = Vec::new();
+        let mut history_truncated = false;
+        while let Some(row) = rows.next()? {
+            if let Some(json) = row.get::<_, Option<String>>(1)? {
+                events.push(serde_json::from_str(&json)?);
+            } else {
+                history_truncated = true;
+            }
+        }
+        Ok(HistoryWindow {
+            events,
+            history_truncated,
+        })
     }
 
     pub fn get_event(&self, id: i64) -> Result<RuntimeEvent, StoreError> {
@@ -494,7 +532,6 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    use scar_core::schema::EventKind;
     use tempfile::tempdir;
 
     use super::*;
@@ -703,6 +740,158 @@ mod tests {
             "EXPLAIN QUERY PLAN SELECT event_json FROM events WHERE session_id='s' AND workspace_root='/repo' ORDER BY seq DESC LIMIT 2",
             [], |r| r.get(3)).unwrap();
         assert!(plan.contains("events_history"), "{plan}");
+    }
+
+    #[test]
+    fn only_enforced_pre_tool_denials_overwrite_the_observed_outcome() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = gate("audit");
+        for (kind, observed) in [
+            (EventKind::PreTool, Outcome::Unobserved),
+            (EventKind::PostTool, Outcome::Ok),
+            (EventKind::PostTool, Outcome::Fail),
+            (EventKind::PostTool, Outcome::Unobserved),
+            (EventKind::PostToolFailure, Outcome::Fail),
+        ] {
+            for decision in [Decision::Deny, Decision::Ask] {
+                for shadow in [false, true] {
+                    let mut e = event(kind);
+                    e.outcome = observed;
+                    let mut action = evaluation(&g);
+                    action.decision = decision;
+                    let input = InterventionInput {
+                        gate: &g,
+                        evaluation: &action,
+                        playbook: None,
+                        elapsed_us: 1,
+                    };
+                    let row = store
+                        .record_hook(ClientId::Claude, &e, Some(input), shadow)
+                        .unwrap();
+                    let expected =
+                        if kind == EventKind::PreTool && !shadow && decision == Decision::Deny {
+                            Outcome::Blocked
+                        } else {
+                            observed
+                        };
+                    let (column,action):(String,String)=store.conn.query_row(
+                        "SELECT outcome,decision FROM events JOIN interventions ON events.id=event_id WHERE events.id=?1",
+                        [row.event_id], |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+                    assert_eq!(column, tag(expected), "{kind:?}, {decision:?}, {shadow}");
+                    assert_eq!(action, tag(decision));
+                    assert_eq!(store.get_event(row.event_id).unwrap().outcome, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn policy_history_window_preserves_lifecycle_pairs_and_counts_filtered_rows() {
+        use scar_core::engine::evaluate_policy;
+        use scar_core::schema::ClientCapabilities;
+        use serde_json::json;
+        let mut store = Store::open_in_memory().unwrap();
+        let caps = ClientCapabilities {
+            client: ClientId::Claude,
+            pre_ask: true,
+            post_outcome: true,
+            post_exit_code: false,
+            post_stderr: true,
+            post_tool_failure: true,
+        };
+        for (kind, tool, id, raw, outcome) in [
+            (
+                EventKind::PostTool,
+                "shell",
+                "fail",
+                "pytest",
+                Outcome::Fail,
+            ),
+            (
+                EventKind::PreTool,
+                "shell",
+                "t1",
+                "pytest",
+                Outcome::Unobserved,
+            ),
+            (EventKind::PreTool, "edit", "e1", "", Outcome::Unobserved),
+            (EventKind::PostToolFailure, "edit", "e1", "", Outcome::Fail),
+            (EventKind::PostTool, "shell", "t1", "pytest", Outcome::Ok),
+        ] {
+            let mut e = event(kind);
+            e.tool = Some(tool.into());
+            e.invocation_id = Some(id.into());
+            e.raw_command = (!raw.is_empty()).then(|| raw.into());
+            if tool == "edit" {
+                e.write_targets.push("src/lib.py".into());
+            }
+            e.outcome = outcome;
+            store
+                .record_event_and_intervention(ClientId::Claude, &e, None)
+                .unwrap();
+        }
+        let check =
+            json!({"kind":"post_tool","tool":"shell","outcome":"ok","command_regex":"^pytest"});
+        let write = json!({"kind":"pre_tool","effect":"workspace_write"});
+        let edit = json!({"kind":"pre_tool","tool":"edit"});
+        let history = store.load_recent_history("s", "/repo", 500).unwrap();
+        let current = event(EventKind::PreTool);
+        for condition in [
+            json!({"type":"require_latest","event":check,"invalidate_on":edit}),
+            json!({"type":"require_prior","event":check,"invalidate_on":write}),
+            json!({"type":"forbid_until","arm_event":edit,"release_event":check}),
+            json!({"type":"count","event":{"kind":"post_tool","tool":"shell","outcome":"fail"},
+                "threshold":1,"reset_event":write}),
+        ] {
+            let mut g = gate("release");
+            g.condition = serde_json::from_value(condition.clone()).unwrap();
+            let policy = Policy {
+                gates: vec![g],
+                playbooks: vec![],
+            };
+            let window = store
+                .load_policy_history_window("s", "/repo", 5, &policy)
+                .unwrap();
+            assert!(!window.history_truncated);
+            let full = evaluate_policy(&policy, &caps, &current, &history, None);
+            assert_eq!(full.decision, Decision::Deny, "{condition}");
+            assert_eq!(
+                evaluate_policy(&policy, &caps, &current, &window.events, None),
+                full,
+                "{condition}"
+            );
+        }
+        let mut g = gate("release");
+        g.condition = serde_json::from_value(
+            json!({"type":"require_latest","event":check,"invalidate_on":write}),
+        )
+        .unwrap();
+        let policy = Policy {
+            gates: vec![g],
+            playbooks: vec![],
+        };
+        for _ in 5..500 {
+            store
+                .record_event_and_intervention(ClientId::Claude, &event(EventKind::Stop), None)
+                .unwrap();
+        }
+        let window = store
+            .load_policy_history_window("s", "/repo", 500, &policy)
+            .unwrap();
+        assert!(!window.history_truncated);
+        assert_eq!(window.events.first().unwrap().seq, 1);
+        store
+            .record_event_and_intervention(ClientId::Claude, &event(EventKind::Stop), None)
+            .unwrap();
+        let window = store
+            .load_policy_history_window("s", "/repo", 500, &policy)
+            .unwrap();
+        assert!(window.history_truncated);
+        assert_eq!(window.events.first().unwrap().seq, 2);
+        let empty = store
+            .load_policy_history_window("s", "/repo", 1, &policy)
+            .unwrap();
+        assert!(empty.history_truncated && empty.events.is_empty());
     }
 
     #[test]
@@ -953,7 +1142,7 @@ mod tests {
         assert!(!text.contains("fake"), "{text}");
         assert_eq!(
             store.load_recent_history("s", "/repo", 1).unwrap()[0].outcome,
-            Outcome::Blocked
+            Outcome::Unobserved
         );
         assert_eq!(e.raw_command.as_deref(), Some(cmd));
         e.raw_command = None;

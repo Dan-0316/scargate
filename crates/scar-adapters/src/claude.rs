@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use scar_core::matcher::RuntimeEvent;
-use scar_core::schema::{ClientCapabilities, ClientId, Outcome};
+use scar_core::schema::{ClientCapabilities, ClientId};
 use serde_json::Value;
 
 use crate::{nonempty, ClientAdapter, MountScope};
@@ -32,24 +32,23 @@ impl ClientAdapter for ClaudeAdapter {
     }
 }
 
-pub(super) fn response_details(sources: [&Value; 2], event: &mut RuntimeEvent) {
-    for src in sources {
-        if nonempty(&src["error"]).is_some()
-            || nonempty(&src["hiddenRunFailure"]).is_some()
-            || src["hiddenRunFailure"] == true
-            || src["error"] == true
-            || src["error"].is_object()
-            || src["success"] == false
-            || src["interrupted"] == true
-        {
-            event.outcome = Outcome::Fail;
-        } else if event.outcome == Outcome::Unobserved
-            && (src["success"] == true || src["interrupted"] == false)
-        {
-            // Claude Code 2.1.358 reports successful Bash completion without an exit code.
-            event.outcome = Outcome::Ok;
-        }
+pub(super) fn response_signal(src: &Value) -> Option<(bool, &'static str)> {
+    if nonempty(&src["hiddenRunFailure"]).is_some() || src["hiddenRunFailure"] == true {
+        Some((true, "hidden_run_failure"))
+    } else if nonempty(&src["error"]).is_some() || src["error"] == true || src["error"].is_object()
+    {
+        Some((true, "error_field"))
+    } else if src["interrupted"] == true {
+        Some((true, "interrupted"))
+    } else if let Some(success) = src["success"].as_bool() {
+        Some((!success, "success_flag"))
+    } else {
+        // Claude Code can report successful Bash completion without an exit code.
+        (src["interrupted"] == false).then_some((false, "interrupted"))
     }
+}
+
+pub(super) fn response_details(sources: [&Value; 2], event: &mut RuntimeEvent) {
     for field in ["stderr", "error"] {
         if let Some(extra) = sources
             .iter()
@@ -66,7 +65,7 @@ pub(super) fn response_details(sources: [&Value; 2], event: &mut RuntimeEvent) {
 
 #[cfg(test)]
 mod tests {
-    use scar_core::schema::{Decision, EventKind};
+    use scar_core::schema::{Decision, EventKind, Outcome};
     use serde_json::json;
 
     use super::*;

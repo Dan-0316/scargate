@@ -453,6 +453,14 @@ fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEve
         cwd,
         workspace_root,
         kind,
+        invocation_id: match client {
+            ClientId::Claude => nonempty(&payload["tool_use_id"]),
+            ClientId::Codex => {
+                nonempty(&payload["call_id"]).or_else(|| nonempty(&payload["item_id"]))
+            }
+        }
+        .map(str::to_owned),
+        outcome_source: None,
         stop_hook_active: kind == EventKind::Stop && payload["stop_hook_active"] == true,
         tool: tool_name.map(canonical_tool),
         additional_tools: Vec::new(),
@@ -460,6 +468,7 @@ fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEve
         dialect: ShellDialect::Unknown,
         parsed_shell: None,
         write_targets: Vec::new(),
+        target_classes: Vec::new(),
         parse_ok: true,
         parse_error: None,
         outcome: Outcome::Unobserved,
@@ -494,6 +503,7 @@ fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEve
         _ => {}
     }
     event.parse_ok = event.parse_error.is_none();
+    event.classify_targets(None);
     event.signature = event
         .parsed_shell
         .as_ref()
@@ -608,8 +618,12 @@ fn add_command(event: &mut RuntimeEvent, cmd: &str) {
 fn read_response(client: ClientId, payload: &Value, event: &mut RuntimeEvent) {
     let response = &payload["tool_response"];
     let sources = [response, payload];
-    let mut failed = event.kind == EventKind::PostToolFailure;
-    let mut success = false;
+    let mut failure = (event.kind == EventKind::PostToolFailure).then_some("post_tool_failure");
+    let mut success = None;
+    let mut observe = |failed: bool, source: &'static str| {
+        let slot = if failed { &mut failure } else { &mut success };
+        slot.get_or_insert(source);
+    };
     for src in sources {
         for key in ["exit_code", "exitCode", "returncode"] {
             if key == "returncode" && client != ClientId::Claude {
@@ -617,18 +631,22 @@ fn read_response(client: ClientId, payload: &Value, event: &mut RuntimeEvent) {
             }
             if let Some(code) = src[key].as_i64().and_then(|n| i32::try_from(n).ok()) {
                 event.exit_code.get_or_insert(code);
-                failed |= code != 0;
-                success |= code == 0;
+                observe(code != 0, "exit_code");
             }
         }
         if let Some(error) = src["is_error"].as_bool() {
-            failed |= error;
-            success |= !error;
+            observe(error, "is_error");
+        }
+        if client == ClientId::Claude {
+            if let Some((failed, source)) = claude::response_signal(src) {
+                observe(failed, source);
+            }
         }
     }
-    event.outcome = if failed {
+    event.outcome_source = failure.or(success).map(str::to_owned);
+    event.outcome = if failure.is_some() {
         Outcome::Fail
-    } else if success {
+    } else if success.is_some() {
         Outcome::Ok
     } else {
         Outcome::Unobserved
@@ -655,6 +673,103 @@ mod tests {
 
     fn read_config(path: &Path) -> Value {
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn invocation_and_outcome_provenance_follow_the_decisive_signal() {
+        for (client, fields, want) in [
+            (
+                ClientId::Claude,
+                json!({"tool_use_id":"t1","call_id":"other"}),
+                Some("t1"),
+            ),
+            (
+                ClientId::Codex,
+                json!({"call_id":"c1","item_id":"other"}),
+                Some("c1"),
+            ),
+            (
+                ClientId::Codex,
+                json!({"call_id":" ","item_id":"i1"}),
+                Some("i1"),
+            ),
+            (ClientId::Claude, json!({"tool_use_id":"  "}), None),
+            (ClientId::Codex, json!({"tool_use_id":"t1"}), None),
+        ] {
+            for name in ["PreToolUse", "PostToolUse"] {
+                let e = normalize(client, name, &fields).unwrap();
+                assert_eq!(e.invocation_id.as_deref(), want);
+                assert_eq!(e.outcome_source, None);
+            }
+        }
+        for (response, source) in [
+            (json!({"exit_code":0}), "exit_code"),
+            (json!({"exitCode":1}), "exit_code"),
+            (json!({"is_error":true,"exit_code":0}), "is_error"),
+            (
+                json!({"hiddenRunFailure":"tests","interrupted":false}),
+                "hidden_run_failure",
+            ),
+            (json!({"interrupted":false}), "interrupted"),
+            (json!({"interrupted":true}), "interrupted"),
+            (json!({"success":true}), "success_flag"),
+            (json!({"error":"failed"}), "error_field"),
+        ] {
+            let payload = json!({"tool_use_id":"t1","tool_response":response});
+            let e = normalize(ClientId::Claude, "PostToolUse", &payload).unwrap();
+            assert_eq!(e.outcome_source.as_deref(), Some(source), "{payload}");
+            let f = normalize(ClientId::Claude, "PostToolUseFailure", &payload).unwrap();
+            assert_eq!(f.outcome_source.as_deref(), Some("post_tool_failure"));
+        }
+        let e = normalize(ClientId::Codex, "PostToolUse", &json!({"exit_code":1})).unwrap();
+        assert_eq!(e.outcome_source.as_deref(), Some("exit_code"));
+    }
+
+    #[test]
+    fn audit_classes_follow_the_exact_operands_including_literal_edits() {
+        let classify = |tool: &str, input: Value| {
+            let e = normalize(
+                ClientId::Claude,
+                "PreToolUse",
+                &json!({"tool_name":tool,
+                "cwd":"/repo", "tool_input":input}),
+            )
+            .unwrap();
+            json!(e)["target_classes"].clone()
+        };
+        for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            let field = if tool == "NotebookEdit" {
+                "notebook_path"
+            } else {
+                "file_path"
+            };
+            assert_eq!(
+                classify(tool, json!({(field):"a*b"})),
+                json!(["workspace"]),
+                "{tool}"
+            );
+        }
+        assert_eq!(
+            classify(
+                "Bash",
+                json!({"command":"rm '$X' \"$X\" /tmp/out 2>/dev/null"})
+            ),
+            json!(["sink", "workspace", "dynamic", "outside"])
+        );
+        assert_eq!(
+            classify(
+                "PowerShell",
+                json!({"command":"Set-Content a.py hi > $null"})
+            ),
+            json!(["sink", "workspace"])
+        );
+        assert_eq!(
+            classify(
+                "Bash",
+                json!({"command":"apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: src/a.py\n+x\n*** End Patch\nPATCH"})
+            ),
+            json!(["workspace"])
+        );
     }
 
     #[test]

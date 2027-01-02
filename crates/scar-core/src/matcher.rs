@@ -10,9 +10,9 @@ use regex::Regex;
 use regex_syntax::ast::{parse::Parser, Ast, RepetitionKind};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::path::{marker_key, CanonicalPath, PathError, PathMatcher, PathResolver};
+use crate::path::{marker_key, CanonicalPath, PathError, PathMatcher, PathResolver, TargetClass};
 use crate::schema::TriState::{Matched, NotMatched, Unknown};
-use crate::schema::{AppliesWhen, EventKind, EventSpec, Outcome, TriState};
+use crate::schema::{AppliesWhen, Effect, EventKind, EventSpec, Outcome, TriState};
 use crate::shell::{parse_shell_with_dialect, CommandSegment, ParsedShell, ShellDialect};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +22,10 @@ pub struct RuntimeEvent {
     pub workspace_root: String,
     pub cwd: String,
     pub kind: EventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_source: Option<String>,
     #[serde(default)]
     pub stop_hook_active: bool,
     #[serde(default, deserialize_with = "deserialize_tool")]
@@ -34,6 +38,9 @@ pub struct RuntimeEvent {
     pub dialect: ShellDialect,
     pub parsed_shell: Option<ParsedShell>,
     pub write_targets: Vec<String>,
+    /// Aligned with write_targets. A null entry means path resolution failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_classes: Vec<Option<TargetClass>>,
     pub parse_ok: bool,
     pub parse_error: Option<String>,
     pub outcome: Outcome,
@@ -62,6 +69,84 @@ fn deserialize_tool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D
 }
 
 impl RuntimeEvent {
+    pub fn classify_targets(&mut self, resolver: Option<&PathResolver>) {
+        if !self.write_targets.is_empty() {
+            self.target_classes = self
+                .resolved_targets(self.parsed_shell.as_ref(), resolver, false)
+                .map(|(class, _)| class)
+                .collect();
+        }
+    }
+
+    fn resolved_targets<'a>(
+        &'a self,
+        shell: Option<&'a ParsedShell>,
+        resolver: Option<&'a PathResolver>,
+        use_recorded: bool,
+    ) -> impl Iterator<Item = (Option<TargetClass>, Option<CanonicalPath>)> + 'a {
+        use TargetClass::*;
+        let segments = shell.into_iter().flat_map(|s| &s.segments);
+        let mut hints = segments.clone().flat_map(|segment| {
+            segment
+                .write_targets
+                .iter()
+                .enumerate()
+                .map(|(i, path)| (path, segment.target_hints.get(i).copied().flatten()))
+        });
+        let fallback = segments
+            .filter(|_| self.write_targets.is_empty())
+            .flat_map(|s| &s.write_targets);
+        self.write_targets
+            .iter()
+            .chain(fallback)
+            .enumerate()
+            .map(move |(i, target)| {
+                let shell_target = hints.next().filter(|(path, _)| *path == target);
+                // A link may have moved or disappeared since the original hook.
+                if use_recorded && self.seq != 0 {
+                    if let Some(class) = self.target_classes.get(i) {
+                        return (*class, None);
+                    }
+                }
+                // The inner shell that opened a redirect can have a different dialect.
+                let hint = match shell_target {
+                    // Legacy heredocs omitted the raw command as well as lexical hints.
+                    Some((_, None))
+                        if self.seq != 0
+                            && self.raw_command.is_none()
+                            && self.target_classes.is_empty() =>
+                    {
+                        TargetClass::special(
+                            target,
+                            self.dialect,
+                            target.contains(['$', '`', '*', '?', '[']),
+                        )
+                    }
+                    Some((_, hint)) => hint,
+                    None => TargetClass::special(target, self.dialect, false),
+                }
+                .or_else(|| self.target_classes.get(i).copied().flatten());
+                if matches!(hint, Some(Sink | Dynamic)) {
+                    return (hint, None);
+                }
+                let path = match resolver {
+                    Some(r) => r.resolve_from(&self.cwd, Path::new(target)),
+                    None => CanonicalPath::lexical(&self.workspace_root, &self.cwd, target),
+                };
+                match path {
+                    Ok(path) => {
+                        let class = if path.relative().is_some() {
+                            Workspace
+                        } else {
+                            Outside
+                        };
+                        (Some(class), Some(path))
+                    }
+                    Err(_) => (None, None),
+                }
+            })
+    }
+
     pub(crate) fn shell(&self) -> Option<Cow<'_, ParsedShell>> {
         if let Some(parsed) = &self.parsed_shell {
             return Some(Cow::Borrowed(parsed));
@@ -260,6 +345,7 @@ impl<'a> EventMatcher<'a> {
         }
         if !self.whole_event
             && self.spec.command_regex.is_none()
+            && self.spec.effect.is_none()
             && self.spec.path_globs.is_empty()
             && self.spec.exclude_globs.is_empty()
         {
@@ -272,53 +358,9 @@ impl<'a> EventMatcher<'a> {
         if self.whole_event && !(commands_complete && writes_complete) {
             return Unknown;
         }
-        if !self.spec.path_globs.is_empty() || !self.spec.exclude_globs.is_empty() {
-            let mut path_result = NotMatched;
-            let mut targets = event
-                .write_targets
-                .iter()
-                .chain(
-                    shell
-                        .iter()
-                        .filter(|_| event.write_targets.is_empty())
-                        .flat_map(|s| &s.segments)
-                        .flat_map(|s| &s.write_targets),
-                )
-                .peekable();
-            if writes_complete && targets.peek().is_none() {
-                return NotMatched;
-            }
-            let Some(paths) = self.paths.get_or_init(|| {
-                PathMatcher::new(&self.spec.path_globs, &self.spec.exclude_globs).ok()
-            }) else {
-                return Unknown;
-            };
-            for target in targets {
-                let resolved = match resolver {
-                    Some(r) => r.resolve_from(&event.cwd, Path::new(target)),
-                    None => CanonicalPath::lexical(&event.workspace_root, &event.cwd, target),
-                };
-                match resolved {
-                    Ok(path) if paths.is_match(&path) => {
-                        path_result = Matched;
-                        if !self.whole_event {
-                            break;
-                        }
-                    }
-                    Ok(_) if self.whole_event => return NotMatched,
-                    Ok(_) => {}
-                    Err(_) if self.whole_event => return Unknown,
-                    Err(_) => path_result = Unknown,
-                }
-            }
-            // Exclusions apply to one path at a time. A known hit survives partial parsing.
-            if path_result != Matched {
-                return if writes_complete {
-                    path_result
-                } else {
-                    Unknown
-                };
-            }
+        let writes = self.match_writes(event, shell.as_deref(), resolver, writes_complete);
+        if writes == NotMatched {
+            return NotMatched;
         }
         if let Some(source) = &self.spec.command_regex {
             let pattern = self.command.get_or_init(|| CommandPattern::new(source));
@@ -337,7 +379,75 @@ impl<'a> EventMatcher<'a> {
                 };
             }
         }
-        Matched
+        writes
+    }
+
+    fn match_writes(
+        &self,
+        event: &RuntimeEvent,
+        shell: Option<&ParsedShell>,
+        resolver: Option<&PathResolver>,
+        writes_complete: bool,
+    ) -> TriState {
+        let workspace = self.spec.effect == Some(Effect::WorkspaceWrite);
+        let filtered = !self.spec.path_globs.is_empty() || !self.spec.exclude_globs.is_empty();
+        if !workspace && !filtered {
+            return Matched;
+        }
+        let mut hit = false;
+        let mut uncertain =
+            !writes_complete || workspace && shell.is_some_and(|s| s.has_inline_script);
+        // Older rows stored dequoted operands. Recover expansion hints from the
+        // original command without replacing recorded status or parse evidence.
+        let legacy = event
+            .raw_command
+            .as_deref()
+            .filter(|_| {
+                event.seq != 0
+                    && event.target_classes.is_empty()
+                    && event.parsed_shell.is_some()
+                    && !event.write_targets.is_empty()
+            })
+            .map(|raw| parse_shell_with_dialect(raw, event.dialect));
+        let targets = legacy.as_ref().or(shell);
+        for (class, path) in event.resolved_targets(targets, resolver, !filtered) {
+            match class {
+                Some(TargetClass::Sink) => continue,
+                Some(TargetClass::Dynamic) => {
+                    uncertain |= workspace || self.spec.strict_dynamic_targets || self.whole_event;
+                    continue;
+                }
+                None => {
+                    uncertain = true;
+                    continue;
+                }
+                _ => {}
+            }
+            let mut matches = !workspace || class == Some(TargetClass::Workspace);
+            if filtered && matches {
+                let Some(paths) = self.paths.get_or_init(|| {
+                    PathMatcher::new(&self.spec.path_globs, &self.spec.exclude_globs).ok()
+                }) else {
+                    return Unknown;
+                };
+                matches = path.is_some_and(|p| paths.is_match(&p));
+            }
+            if matches {
+                if !self.whole_event {
+                    return Matched;
+                }
+                hit = true;
+            } else if self.whole_event {
+                return NotMatched;
+            }
+        }
+        if uncertain {
+            Unknown
+        } else if hit {
+            Matched
+        } else {
+            NotMatched
+        }
     }
 }
 
@@ -495,6 +605,8 @@ pub(crate) mod fixtures {
             workspace_root: "/repo".into(),
             cwd: "/repo".into(),
             kind,
+            invocation_id: None,
+            outcome_source: None,
             stop_hook_active: false,
             tool: (!tool.is_empty()).then(|| canonical_tool(tool)),
             additional_tools: vec![],
@@ -502,6 +614,7 @@ pub(crate) mod fixtures {
             dialect: ShellDialect::Unknown,
             parsed_shell: None,
             write_targets: Vec::new(),
+            target_classes: Vec::new(),
             parse_ok: true,
             parse_error: None,
             outcome: Outcome::Unobserved,
@@ -800,6 +913,209 @@ mod tests {
         let deep = tmp.path().join("d/".repeat(19));
         fs::create_dir_all(&deep).unwrap();
         assert_eq!(matches_applies_when(&scope, &deep).unwrap(), Unknown);
+    }
+
+    #[test]
+    fn legacy_shell_targets_recover_quote_context_from_the_recorded_command() {
+        let mut heredoc = to_value(shell(3, "cat <<'EOF' > /dev/null\nhi\nEOF")).unwrap();
+        heredoc["raw_command"] = json!(null);
+        heredoc["parsed_shell"]["segments"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("target_hints");
+        let old: RuntimeEvent = from_value(heredoc).unwrap();
+        let all: EventSpec = from_value(json!({"kind":"pre_tool","path_globs":["**"]})).unwrap();
+        assert_eq!(matches_event_spec(&all, &old, None), NotMatched);
+        let mut live_heredoc = shell(0, "cat > 'a*b' <<'EOF'\nhi\nEOF");
+        live_heredoc.raw_command = None;
+        assert!(live_heredoc.target_classes.is_empty());
+        assert_eq!(
+            matches_event_spec(&EventSpec::WORKSPACE_WRITE, &live_heredoc, None),
+            Matched
+        );
+        let mut legacy_heredoc = live_heredoc.clone();
+        legacy_heredoc.seq = 3;
+        assert_eq!(
+            matches_event_spec(&EventSpec::WORKSPACE_WRITE, &legacy_heredoc, None),
+            Unknown
+        );
+        for (cmd, expected) in [
+            (r#"echo hi > "$LOG""#, Unknown),
+            ("echo hi > '$LOG'", Matched),
+        ] {
+            let mut json = to_value(shell(3, cmd)).unwrap();
+            json["parsed_shell"]["segments"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("target_hints");
+            let old: RuntimeEvent = from_value(json).unwrap();
+            assert!(old.target_classes.is_empty());
+            assert!(old.invocation_id.is_none() && old.outcome_source.is_none());
+            assert_eq!(
+                matches_event_spec(&EventSpec::WORKSPACE_WRITE, &old, None),
+                expected,
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_effect_distinguishes_literals_expansions_and_uncertainty() {
+        let effect: EventSpec =
+            from_value(json!({"kind":"pre_tool","effect":"workspace_write"})).unwrap();
+        let protected: EventSpec =
+            from_value(json!({"kind":"pre_tool","path_globs":["**/.env*"]})).unwrap();
+        let strict: EventSpec = from_value(
+            json!({"kind":"pre_tool","path_globs":["**/.env*"],"strict_dynamic_targets":true}),
+        )
+        .unwrap();
+        for cmd in [
+            r#"echo ok > "$LOG_FILE""#,
+            "rm $BUILD/*.tmp",
+            "rm \"${BUILD}\"/*.tmp",
+            "tee $null",
+            "rm a?b",
+            "cp a [ab].out",
+            "mv *.a *.b",
+            "sed -i s/a/b/ $file",
+            "echo ok > $(echo dest)",
+            "rm `echo hi`",
+            "dd of=${_}",
+            "Set-Content -Path:$OUT x",
+        ] {
+            let e = shell(1, cmd);
+            assert!(e.parse_ok, "{cmd}");
+            for (spec, want) in [
+                (&effect, Unknown),
+                (&protected, NotMatched),
+                (&strict, Unknown),
+            ] {
+                assert_eq!(matches_event_spec(spec, &e, None), want, "{cmd}, {spec:?}");
+            }
+        }
+        for cmd in [
+            "echo x > file",
+            "cat >> src/a.py <<'EOF'\nhi\nEOF",
+            "sed -i s/a/b/ src/a.py",
+            "sed -i src/a.py",
+            "rm 'a*b'",
+            "tee \"a?b\"",
+            "rm 'file[1]'",
+            "rm '$file'",
+            r"echo x > \$escaped",
+            r"rm a\*b",
+            "rm $X '$X'",
+            "cp a dir/b",
+            "mv here /tmp/out",
+            "Set-Content src/a.py 'ok'",
+            "echo x > file; echo 'bad",
+            "python -c code > src/out",
+        ] {
+            assert_eq!(
+                matches_event_spec(&effect, &shell(1, cmd), None),
+                Matched,
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            "python -c 'print(1)'",
+            "python - <<'PY'\npass\nPY",
+            "node -e x > /tmp/out",
+            "echo 'bad",
+        ] {
+            assert_eq!(
+                matches_event_spec(&effect, &shell(1, cmd), None),
+                Unknown,
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            "cat <<'EOF'\nhi\nEOF",
+            "echo ok 2>/dev/null",
+            "echo ok > /tmp/probe.py",
+            "pwd",
+        ] {
+            assert_eq!(
+                matches_event_spec(&effect, &shell(1, cmd), None),
+                NotMatched,
+                "{cmd}"
+            );
+        }
+        for cmd in ["rm $BUILD/*.tmp .env", "rm .env $BUILD/*.tmp"] {
+            assert_eq!(
+                matches_event_spec(&strict, &shell(1, cmd), None),
+                Matched,
+                "{cmd}"
+            );
+        }
+        let mut edit = event(1, EventKind::PreTool, "edit");
+        edit.write_targets = vec!["$file".into(), "a*b".into()];
+        assert_eq!(matches_event_spec(&effect, &edit, None), Matched);
+        assert_eq!(matches_event_spec(&strict, &edit, None), NotMatched);
+    }
+
+    #[test]
+    fn nested_sink_rules_belong_to_the_shell_opening_the_target() {
+        let all: EventSpec = from_value(json!({"kind":"pre_tool","path_globs":["**"]})).unwrap();
+        for (cmd, expected) in [
+            ("pwsh -c 'echo x > $null'", NotMatched),
+            ("bash -c 'echo x > /dev/null'", NotMatched),
+            (
+                "pwsh -c 'echo x > /dev/null'",
+                if cfg!(windows) { Matched } else { NotMatched },
+            ),
+        ] {
+            assert_eq!(
+                matches_event_spec(&all, &shell(1, cmd), None),
+                expected,
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn null_sinks_bypass_resolution_and_respect_dialect_and_platform() {
+        use ShellDialect::{Bash, Cmd, PowerShell};
+        let effect: EventSpec =
+            from_value(json!({"kind":"pre_tool","effect":"workspace_write"})).unwrap();
+        let all: EventSpec = from_value(json!({"kind":"pre_tool","path_globs":["**"]})).unwrap();
+        let missing = PathResolver::lazy("nonexistent-root", "missing");
+        for (dialect, target, sink) in [
+            (Bash, "/dev/null", true),
+            (ShellDialect::Unknown, "/dev/null", true),
+            (Cmd, "/dev/null", !cfg!(windows)),
+            (PowerShell, "/dev/null", !cfg!(windows)),
+            (Bash, "/dev/NULL", false),
+            (Bash, "NUL", cfg!(windows)),
+            (Cmd, "nUl", true),
+            (PowerShell, r"\\.\NuL", true),
+            (PowerShell, "$NuLl", true),
+            (Bash, r"\\.\nul", cfg!(windows)),
+            (Bash, "$null", false),
+        ] {
+            let mut e = event(1, EventKind::PreTool, "shell");
+            e.dialect = dialect;
+            e.raw_command = Some(format!("echo ok > {target}"));
+            if sink {
+                for spec in [&effect, &all] {
+                    assert_eq!(
+                        matches_event_spec(spec, &e, Some(&missing)),
+                        NotMatched,
+                        "{dialect:?} {target}"
+                    );
+                }
+            } else if target == "NUL" {
+                assert_eq!(matches_event_spec(&effect, &e, None), Matched);
+            } else if target == "$null" {
+                assert_eq!(matches_event_spec(&effect, &e, None), Unknown);
+            } else {
+                assert_eq!(
+                    matches_event_spec(&all, &e, None),
+                    Matched,
+                    "{dialect:?} {target}"
+                );
+            }
+        }
     }
 
     #[test]

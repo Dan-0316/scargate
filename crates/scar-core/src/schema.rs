@@ -71,6 +71,12 @@ pub enum EventKind {
     Stop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    WorkspaceWrite,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventSpec {
@@ -83,6 +89,10 @@ pub struct EventSpec {
     pub exclude_globs: Vec<String>,
     pub outcome: Option<Outcome>,
     pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<Effect>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_dynamic_targets: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,18 +279,36 @@ impl AppliesWhen {
 }
 
 impl EventSpec {
+    pub(crate) const POST_RESULTS: &[EventKind] =
+        &[EventKind::PostTool, EventKind::PostToolFailure];
+
+    pub(crate) const WORKSPACE_WRITE: Self = Self {
+        kind: EventKind::PreTool,
+        effect: Some(Effect::WorkspaceWrite),
+        tool: None,
+        command_regex: None,
+        path_globs: Vec::new(),
+        exclude_globs: Vec::new(),
+        outcome: None,
+        exit_code: None,
+        strict_dynamic_targets: false,
+    };
+
     /// Candidate transports include failed attempts even for a success prerequisite.
     /// The legacy failure selector remains specific to its original callback.
     pub fn candidate_event_kinds(&self) -> &[EventKind] {
         if self.kind == EventKind::PostTool {
-            &[EventKind::PostTool, EventKind::PostToolFailure]
+            Self::POST_RESULTS
         } else {
             std::slice::from_ref(&self.kind)
         }
     }
 
     fn has_tool_filter(&self) -> bool {
-        self.tool.is_some() || self.command_regex.is_some() || !self.path_globs.is_empty()
+        self.tool.is_some()
+            || self.command_regex.is_some()
+            || !self.path_globs.is_empty()
+            || self.effect.is_some()
     }
 
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -615,6 +643,37 @@ mod tests {
         ] {
             assert!(from_value::<Condition>(condition).unwrap().validate().is_err());
         }
+    }
+
+    #[test]
+    fn workspace_write_filters_only_tool_events_and_defaults_preserve_snapshots() {
+        let old = gate();
+        let snapshot = serde_json::to_value(&old).unwrap();
+        for name in ["effect", "strict_dynamic_targets"] {
+            assert!(snapshot["trigger"].get(name).is_none());
+        }
+        for kind in [
+            "pre_tool",
+            "post_tool",
+            "post_tool_failure",
+            "stop",
+            "user_prompt_submit",
+        ] {
+            let spec: EventSpec = from_value(json!({
+                "kind":kind, "effect":"workspace_write", "strict_dynamic_targets":true
+            }))
+            .unwrap();
+            assert_eq!(spec.validate().is_ok(), kind.contains("tool"), "{kind}");
+            if kind == "pre_tool" {
+                MustAllow {
+                    event: spec,
+                    reason: "workspace".into(),
+                }
+                .validate(&old.trigger)
+                .unwrap();
+            }
+        }
+        assert!(from_value::<EventSpec>(json!({"kind":"pre_tool","effect":"read"})).is_err());
     }
 
     #[test]

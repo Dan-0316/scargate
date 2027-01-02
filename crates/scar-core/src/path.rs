@@ -6,7 +6,37 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::shell::ShellDialect;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetClass {
+    Workspace,
+    Outside,
+    Sink,
+    Dynamic,
+}
+
+impl TargetClass {
+    // Device names and expansions must never reach filesystem canonicalization.
+    pub(crate) fn special(path: &str, dialect: ShellDialect, dynamic: bool) -> Option<Self> {
+        use ShellDialect::*;
+        let posix = !cfg!(windows) || matches!(dialect, Bash | Unknown);
+        let windows = cfg!(windows) || matches!(dialect, Cmd | PowerShell);
+        if posix && path == "/dev/null"
+            || windows
+                && (path.eq_ignore_ascii_case("nul") || path.eq_ignore_ascii_case(r"\\.\nul"))
+            || dialect == PowerShell && dynamic && path.eq_ignore_ascii_case("$null")
+        {
+            Some(Self::Sink)
+        } else {
+            dynamic.then_some(Self::Dynamic)
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum PathError {
@@ -217,6 +247,15 @@ fn resolve_target(path: &Path) -> Result<PathBuf, PathError> {
 
 fn canonical_prefix(path: &Path) -> Result<PathBuf, PathError> {
     let mut prefix = path;
+    // Only literal operands reach here. Windows rejects '*' and '?' even for
+    // missing files. Resolve links in the valid parent and keep the literal suffix.
+    #[cfg(windows)]
+    if let Some(index) = path.to_str().and_then(|text| text.find(['*', '?'])) {
+        prefix = path
+            .ancestors()
+            .find(|parent| parent.as_os_str().len() <= index)
+            .ok_or_else(|| PathError::InvalidPath(path.to_owned()))?;
+    }
     loop {
         match fs::canonicalize(prefix) {
             Ok(mut resolved) => {
@@ -605,6 +644,12 @@ mod tests {
         };
         for (command, decision, lookups) in [
             ("git status", Decision::Allow, 0),
+            ("git status 2>/dev/null", Decision::Allow, 0),
+            ("echo x > \"$LOG_FILE\"", Decision::Allow, 0),
+            ("rm 'a*b'", Decision::Allow, 1),
+            ("rm 'dir?/file'", Decision::Allow, 1),
+            ("rm '.env*'", Decision::Deny, 1),
+            ("echo x > NUL", Decision::Allow, usize::from(!cfg!(windows))),
             ("echo x > .env", Decision::Deny, 1),
             ("echo x > .env.example", Decision::Allow, 1),
         ] {
@@ -788,6 +833,20 @@ mod tests {
             assert!(output.status.success(), "{output:?}");
         }
         let paths = PathResolver::new(&root, ".").unwrap();
+        let mut write = crate::matcher::fixtures::shell(1, "echo x > link/missing.txt");
+        write.workspace_root = root.to_str().unwrap().into();
+        write.cwd = ".".into();
+        write.classify_targets(Some(&paths));
+        assert_eq!(write.target_classes, [Some(TargetClass::Outside)]);
+        // Replaying without the original filesystem must not turn an outside write into a reset.
+        assert_eq!(
+            crate::matcher::matches_event_spec(
+                &crate::schema::EventSpec::WORKSPACE_WRITE,
+                &write,
+                None
+            ),
+            crate::schema::TriState::NotMatched
+        );
         for tail in [".env", "missing/deep/.env"] {
             let actual = paths.resolve(link.join(tail)).unwrap();
             assert_eq!(actual, paths.resolve(external.join(tail)).unwrap());

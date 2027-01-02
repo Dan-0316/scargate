@@ -19,7 +19,7 @@ use scar_core::matcher::canonical_tool;
 use scar_core::path::PathResolver;
 use scar_core::playbook::format_recovery_message;
 use scar_core::redact::redact;
-use scar_core::schema::{Condition, Decision, EventKind, Outcome, Policy};
+use scar_core::schema::{Condition, Decision, Effect, EventKind, Outcome, Policy};
 use scar_store::accounting::{gate_accounting, playbook_stats_map};
 use scar_store::db::{FeedbackLabel, InterventionInput};
 use scar_store::trust::{load_effective_policy, PolicyFiles, Scope};
@@ -210,13 +210,14 @@ fn evidence_detail(reason: &EvidenceFailure, condition: &Condition) -> String {
             format!("Event #{seq} changed the workspace. Rerun the check after the change.")
         }
         UncertainMutation { seq } => format!(
-            "Event #{seq} may have changed the workspace. Review the changes and rerun the check."
+            "Event #{seq} may have changed the workspace. Scargate could not verify the effects of an inline script or uncertain write. Review the changes and rerun the check before releasing."
         ),
         RetryLimitReached { observed, threshold } => {
             if matches!(condition,
                 Condition::Count { event, reset_event: Some(reset), .. }
                 if (event.kind == EventKind::PostToolFailure || event.outcome == Some(Outcome::Fail))
-                    && reset.tool.as_deref().is_some_and(|t| canonical_tool(t) == "edit")
+                    && (reset.effect == Some(Effect::WorkspaceWrite)
+                        || reset.tool.as_deref().is_some_and(|t| canonical_tool(t) == "edit"))
             ) {
                 let noun = if *observed == 1 { "failure" } else { "failures" };
                 return format!(
@@ -250,7 +251,7 @@ fn hook(
         return Ok(HookOutput::default());
     }
     let adapter = client.adapter();
-    let event = adapter.normalize_hook_payload(name, &payload)?;
+    let mut event = adapter.normalize_hook_payload(name, &payload)?;
     if event.stop_hook_active {
         store.record_event_and_intervention(adapter.id(), &event, None)?;
         return Ok(HookOutput::default());
@@ -271,11 +272,24 @@ fn hook(
     } else {
         None
     };
+    if resolver.is_some() {
+        event.classify_targets(resolver.as_ref());
+    }
+    let mut history_truncated = false;
     let report = try_evaluate_policy(
         policy,
         &adapter.capabilities(),
         &event,
-        || store.load_policy_history(&event.session_id, &event.workspace_root, 500, policy),
+        || {
+            let window = store.load_policy_history_window(
+                &event.session_id,
+                &event.workspace_root,
+                500,
+                policy,
+            )?;
+            history_truncated = window.history_truncated;
+            Ok::<_, StoreError>(window.events)
+        },
         resolver.as_ref(),
     )?;
     let shadow = matches!(mode, Mode::Shadow);
@@ -317,7 +331,11 @@ fn hook(
                 let mut text = format!("[scargate:{}] {}", rule.id, rule.message);
                 if let Some(reason) = &evaluation.reason {
                     text.push(' ');
-                    text.push_str(&evidence_detail(reason, &rule.condition));
+                    if history_truncated && matches!(reason, EvidenceFailure::MissingPrerequisite) {
+                        text.push_str("No matching prerequisite was found in the last 500 events. Earlier history was truncated. Rerun the required check.");
+                    } else {
+                        text.push_str(&evidence_detail(reason, &rule.condition));
+                    }
                 }
                 Some(text)
             }

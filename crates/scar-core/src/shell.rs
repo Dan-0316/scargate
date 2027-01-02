@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::path::TargetClass;
+
 const MAX_CHARS: usize = 65_536;
 const MAX_SHELL_DEPTH: usize = 4;
 const MAX_GROUP_DEPTH: usize = 24;
@@ -53,6 +55,9 @@ pub struct CommandSegment {
     pub connector_after: Option<Connector>,
     pub redirections: Vec<Redirection>,
     pub write_targets: Vec<String>,
+    /// Sink and expansion hints by operand position, before quote removal loses provenance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_hints: Vec<Option<TargetClass>>,
     pub is_nested: bool,
     /// A successful shell result proves this command ran and succeeded.
     #[serde(default)]
@@ -213,9 +218,14 @@ struct Parser {
 struct Word {
     text: String,
     expansions: Vec<std::ops::Range<usize>>,
+    dynamic: bool,
 }
 
 impl Word {
+    fn target(&self) -> (String, bool) {
+        (self.text.clone(), self.dynamic)
+    }
+
     // Outer-shell substitutions already produced their own segments. Only their
     // unknown output reaches the nested interpreter, never their source text.
     fn script(mut self) -> String {
@@ -236,6 +246,7 @@ struct Command {
     words: Vec<Word>,
     raw: Vec<String>,
     redirects: Vec<Redirection>,
+    targets: Vec<(String, bool)>,
     // Kept only until the declaration line ends. Never serialize the input body.
     inputs: Vec<(usize, HereInput)>,
     children: Vec<CommandSegment>,
@@ -531,6 +542,7 @@ impl Parser {
         let before = *s;
         let inputs_before = self.here_inputs;
         let word = self.word(s, end, depth, cmd);
+        let dynamic = word.dynamic;
         let token = &before[..before.len() - s.len()];
         let kind = op.trim_start_matches(|c: char| c.is_ascii_digit() || c == '*');
         let index = cmd.redirects.len();
@@ -574,6 +586,13 @@ impl Parser {
             &start[..start.len() - s.len()]
         };
         cmd.raw.push(raw.into());
+        if op.contains('>')
+            && !target.is_empty()
+            && !(op.ends_with(">&")
+                && (target == "-" || target.bytes().all(|c| c.is_ascii_digit())))
+        {
+            cmd.targets.push((target.clone(), dynamic));
+        }
         cmd.redirects.push(Redirection {
             operator: op.into(),
             target,
@@ -725,6 +744,7 @@ impl Parser {
     fn word(&mut self, s: &mut &str, end: Option<char>, depth: usize, cmd: &mut Command) -> Word {
         let mut value = String::new();
         let mut expansions = Vec::new();
+        let mut dynamic = false;
         let mut quote = None;
         let mut windows = false;
         let mut braces = 0usize;
@@ -742,6 +762,7 @@ impl Parser {
                 if c == '$' && matches!(self.dialect, ShellDialect::Bash | ShellDialect::Unknown) {
                     // The second dollar in Bash's PID parameter cannot start a quote.
                     if let Some(rest) = s.strip_prefix("$$") {
+                        dynamic = true;
                         value.push_str("$$");
                         *s = rest;
                         continue;
@@ -801,6 +822,7 @@ impl Parser {
                     value.push_str("$(...)");
                 }
                 expansions.push(offset..value.len());
+                dynamic = true;
             } else if matches!(c, '\\' | '`') {
                 if c == '\\' {
                     if !windows {
@@ -818,6 +840,12 @@ impl Parser {
                 }
                 value.push(take_char(s));
             } else {
+                // Double quotes suppress globbing but still expand parameters.
+                dynamic |= quote.is_none() && matches!(c, '*' | '?' | '[')
+                    || c == '$'
+                        && s.as_bytes()
+                            .get(1)
+                            .is_some_and(|b| b.is_ascii_alphanumeric() || b"_{@*#?$!-".contains(b));
                 value.push(take_char(s));
             }
         }
@@ -827,6 +855,7 @@ impl Parser {
         Word {
             text: value,
             expansions,
+            dynamic,
         }
     }
 
@@ -839,23 +868,21 @@ impl Parser {
         out: &mut Vec<CommandSegment>,
     ) {
         let negated = cmd.words.first().is_some_and(|w| w.text == "!");
-        let (program, args) = self.unwrap(cmd.words, depth);
-        let mut targets: Vec<_> = cmd
-            .redirects
-            .iter()
-            .filter(|r| {
-                r.operator.contains('>')
-                    && !(r.operator.ends_with(">&")
-                        && (r.target == "-" || r.target.bytes().all(|c| c.is_ascii_digit())))
-            })
-            .map(|r| r.target.clone())
-            .collect();
+        let (program, words) = self.unwrap(cmd.words, depth);
+        write_targets(&program, &words, &mut cmd.targets);
+        let args: Vec<String> = match program.as_str() {
+            "bash" | "sh" | "dash" | "zsh" | "pwsh" | "powershell" | "cmd" => {
+                words.into_iter().map(Word::script).collect()
+            }
+            _ => words.into_iter().map(|w| w.text).collect(),
+        };
 
         let start = out.len();
         if program == "apply_patch" {
             if let Some(body) = &stdin {
                 let patch = crate::patch::parse_patch_body(body);
-                targets.extend(patch.paths);
+                cmd.targets
+                    .extend(patch.paths.into_iter().map(|path| (path, false)));
                 if !patch.parse_ok {
                     self.error.get_or_insert("invalid apply_patch body");
                 }
@@ -883,22 +910,32 @@ impl Parser {
         }
         if start < out.len() {
             out[start].redirections.extend(cmd.redirects);
-            out[start].write_targets.extend(targets);
             if after.is_some() {
                 out.last_mut().unwrap().connector_after = after;
             }
         } else if !program.is_empty() || !cmd.redirects.is_empty() {
-            write_targets(&program, &args, &mut targets);
             out.push(CommandSegment {
                 program,
                 args,
                 raw_tokens: cmd.raw,
                 connector_after: after,
                 redirections: cmd.redirects,
-                write_targets: targets,
+                write_targets: Vec::new(),
+                target_hints: Vec::new(),
                 is_nested: depth != 0,
                 status_attributable: true,
             });
+        }
+        if let Some(segment) = out.get_mut(start) {
+            for (path, dynamic) in cmd.targets {
+                if let Some(class) = TargetClass::special(&path, self.dialect, dynamic) {
+                    segment
+                        .target_hints
+                        .resize(segment.write_targets.len(), None);
+                    segment.target_hints.push(Some(class));
+                }
+                segment.write_targets.push(path);
+            }
         }
         out.extend(cmd.children);
         if negated {
@@ -906,7 +943,7 @@ impl Parser {
         }
     }
 
-    fn unwrap(&mut self, words: Vec<Word>, depth: usize) -> (String, Vec<String>) {
+    fn unwrap(&mut self, words: Vec<Word>, depth: usize) -> (String, Vec<Word>) {
         let mut words = std::collections::VecDeque::from(words);
         while let Some(word) = words.pop_front() {
             if word.text.split_once('=').is_some_and(|(k, _)| {
@@ -938,10 +975,7 @@ impl Parser {
                 ],
                 "command" | "builtin" | "nohup" => &[],
                 "do" | "then" | "else" | "if" | "!" => continue,
-                "bash" | "sh" | "dash" | "zsh" | "pwsh" | "powershell" | "cmd" => {
-                    return (name, words.into_iter().map(Word::script).collect())
-                }
-                _ => return (name, words.into_iter().map(|w| w.text).collect()),
+                _ => return (name, words.into()),
             };
             while words.front().is_some_and(|a| a.text.starts_with('-')) {
                 let flag = words.pop_front().unwrap().script();
@@ -1069,67 +1103,68 @@ fn file_method(name: &str) -> bool {
         || name.eq_ignore_ascii_case("[system.io.file]::writealltext")
 }
 
-fn write_targets(program: &str, args: &[String], out: &mut Vec<String>) {
+fn write_targets(program: &str, args: &[Word], out: &mut Vec<(String, bool)>) {
     match program {
         "sed" => sed_targets(args, out),
-        "dd" => out.extend(
-            args.iter()
-                .filter_map(|a| a.strip_prefix("of="))
-                .map(str::to_owned),
-        ),
+        "dd" => out.extend(args.iter().filter_map(|a| {
+            a.text
+                .strip_prefix("of=")
+                .map(|path| (path.to_owned(), a.dynamic))
+        })),
         "cp" | "mv" | "rm" | "unlink" | "tee" | "truncate" => {
             let mut args = args.iter();
             let mut operands = Vec::new();
             let mut target_dir = None;
             while let Some(arg) = args.next() {
-                if arg == "--" {
+                if arg.text == "--" {
                     operands.extend(args);
                     break;
                 }
                 if matches!(program, "mv" | "cp") {
-                    if matches!(arg.as_str(), "-t" | "--target-directory") {
-                        target_dir = args.next().map(String::as_str);
+                    if matches!(arg.text.as_str(), "-t" | "--target-directory") {
+                        target_dir = args.next().map(Word::target);
                         continue;
                     }
                     if let Some(dir) = arg
+                        .text
                         .strip_prefix("-t")
-                        .or_else(|| arg.strip_prefix("--target-directory="))
+                        .or_else(|| arg.text.strip_prefix("--target-directory="))
                     {
-                        target_dir = Some(dir);
+                        target_dir = Some((dir.to_owned(), arg.dynamic));
                         continue;
                     }
-                    if matches!(arg.as_str(), "-S" | "--suffix") {
+                    if matches!(arg.text.as_str(), "-S" | "--suffix") {
                         args.next();
                         continue;
                     }
                 }
                 if program == "truncate"
-                    && matches!(arg.as_str(), "-s" | "--size" | "-r" | "--reference")
+                    && matches!(arg.text.as_str(), "-s" | "--size" | "-r" | "--reference")
                 {
                     args.next();
-                } else if !arg.starts_with('-') || arg == "-" {
+                } else if !arg.text.starts_with('-') || arg.text == "-" {
                     operands.push(arg);
                 }
             }
             if program != "cp" {
-                out.extend(operands.iter().copied().cloned());
+                out.extend(operands.into_iter().map(Word::target));
             } else if target_dir.is_none() {
-                out.extend(operands.last().copied().cloned());
+                out.extend(operands.last().map(|word| word.target()));
             }
-            out.extend(target_dir.map(str::to_owned));
+            out.extend(target_dir);
         }
-        name if file_method(name) => out.extend(args.first().cloned()),
+        name if file_method(name) => out.extend(args.first().map(Word::target)),
         _ => powershell_targets(program, args, out),
     }
 }
 
-fn sed_targets(args: &[String], out: &mut Vec<String>) {
+fn sed_targets(args: &[Word], out: &mut Vec<(String, bool)>) {
     let mut inplace = false;
     let mut script = false;
     let mut operands = Vec::new();
     let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
+        match arg.text.as_str() {
             "--" => {
                 operands.extend(iter);
                 break;
@@ -1138,7 +1173,7 @@ fn sed_targets(args: &[String], out: &mut Vec<String>) {
                 inplace = true;
                 if iter
                     .peek()
-                    .is_some_and(|a| a.is_empty() || a.as_str() == ".bak")
+                    .is_some_and(|a| a.text.is_empty() || a.text == ".bak")
                 {
                     iter.next();
                 }
@@ -1165,11 +1200,13 @@ fn sed_targets(args: &[String], out: &mut Vec<String>) {
         }
     }
     if inplace {
-        out.extend(operands.into_iter().skip(usize::from(!script)).cloned());
+        // Keep the sole operand in the abbreviated "sed -i path" form.
+        let skip = usize::from(!script && operands.len() > 1);
+        out.extend(operands.into_iter().skip(skip).map(Word::target));
     }
 }
 
-fn powershell_targets(program: &str, args: &[String], out: &mut Vec<String>) {
+fn powershell_targets(program: &str, args: &[Word], out: &mut Vec<(String, bool)>) {
     let (copy, move_item, remove) = match program {
         "copy-item" | "cpi" => (true, false, false),
         "move-item" | "mi" | "rename-item" | "rni" => (false, true, false),
@@ -1181,17 +1218,17 @@ fn powershell_targets(program: &str, args: &[String], out: &mut Vec<String>) {
     let mut paths = Vec::new();
     let mut dest = None;
     let mut positionals = Vec::new();
-    let mut args = args.iter().map(String::as_str);
-    while let Some(arg) = args.next() {
+    let mut args = args.iter().map(|word| (word.text.as_str(), word.dynamic));
+    while let Some((arg, dynamic)) = args.next() {
         let Some(flag) = arg.strip_prefix('-') else {
-            positionals.push(arg);
+            positionals.push((arg, dynamic));
             continue;
         };
         let (key, attached) = flag
             .split_once(':')
             .map_or((flag, None), |(k, v)| (k, Some(v)));
         let key = key.to_ascii_lowercase();
-        let mut value = || attached.or_else(|| args.next());
+        let mut value = || attached.map(|v| (v, dynamic)).or_else(|| args.next());
         match key.as_str() {
             "path" | "pa" | "p" | "literalpath" | "lp" | "filepath" | "file" | "pspath" => {
                 paths.extend(value());
@@ -1214,9 +1251,13 @@ fn powershell_targets(program: &str, args: &[String], out: &mut Vec<String>) {
         dest = dest.or_else(|| positionals.next());
     }
     if !copy {
-        out.extend(paths.into_iter().map(str::to_owned));
+        out.extend(
+            paths
+                .into_iter()
+                .map(|(path, dynamic)| (path.to_owned(), dynamic)),
+        );
     }
-    out.extend(dest.map(str::to_owned));
+    out.extend(dest.map(|(path, dynamic)| (path.to_owned(), dynamic)));
 }
 
 #[cfg(test)]

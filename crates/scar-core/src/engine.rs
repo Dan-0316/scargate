@@ -1,6 +1,7 @@
 //! Evaluate one event without mutating policy or history.
 
 use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::matcher::{
     canonical_tool, matches_applies_when, matches_event_spec, EventMatcher, RuntimeEvent,
 };
-use crate::path::PathResolver;
+use crate::path::{PathResolver, TargetClass};
 use crate::schema::TriState::{Matched, NotMatched, Unknown};
 use crate::schema::{
     ClientCapabilities, Condition, CountBy, Decision, EventKind, EventSpec, Gate, MustAllow,
@@ -88,6 +89,30 @@ impl Policy {
                     filters.push((kind, spec.tool.as_deref().map(canonical_tool)));
                 }
             }
+            // Invocation IDs join callbacks, even when the post omits the tool or its inputs.
+            match &gate.condition {
+                Condition::RequireLatest {
+                    event,
+                    invalidate_on: Some(_),
+                }
+                | Condition::RequirePrior {
+                    event,
+                    invalidate_on: Some(_),
+                }
+                | Condition::ForbidUntil {
+                    release_event: event,
+                    ..
+                } if event.kind == EventKind::PostTool => {
+                    filters.push((EventKind::PreTool, None));
+                }
+                Condition::Count {
+                    reset_event: Some(reset),
+                    ..
+                } if reset.kind == EventKind::PreTool => {
+                    filters.extend(EventSpec::POST_RESULTS.iter().map(|&kind| (kind, None)));
+                }
+                _ => {}
+            }
         }
         filters
     }
@@ -148,6 +173,42 @@ fn same_bucket(by: CountBy, current: &RuntimeEvent, past: &RuntimeEvent) -> bool
     }
 }
 
+fn mutation_reason(
+    invalidate: &EventMatcher<'_>,
+    event: &RuntimeEvent,
+    resolver: Option<&PathResolver>,
+) -> Option<EvidenceFailure> {
+    let seq = event.seq;
+    match invalidate.matches(event, resolver) {
+        Matched => Some(EvidenceFailure::WorkspaceChanged { seq }),
+        Unknown => Some(EvidenceFailure::UncertainMutation { seq }),
+        NotMatched => None,
+    }
+}
+
+// A result can arrive after a write even though the check ran against older files.
+fn mutation_during_check(
+    before: &[&RuntimeEvent],
+    result: &RuntimeEvent,
+    invalidate: &EventMatcher<'_>,
+    resolver: Option<&PathResolver>,
+) -> Option<EvidenceFailure> {
+    if result.kind != EventKind::PostTool || result.outcome != Outcome::Ok {
+        return None;
+    }
+    let id = result
+        .invocation_id
+        .as_deref()
+        .filter(|id| !id.is_empty())?;
+    let start = before
+        .iter()
+        .rposition(|e| e.kind == EventKind::PreTool && e.invocation_id.as_deref() == Some(id))?;
+    before[start + 1..]
+        .iter()
+        .rev()
+        .find_map(|e| mutation_reason(invalidate, e, resolver))
+}
+
 fn condition_reason(
     condition: &Condition,
     current: &RuntimeEvent,
@@ -170,14 +231,10 @@ fn condition_reason(
             let invalidate = invalidate_on.as_ref().map(EventMatcher::new);
             let mut newest_failure = None;
             let mut invalidated = None;
-            for &past in history.iter().rev() {
+            for (index, &past) in history.iter().enumerate().rev() {
                 let seq = past.seq;
                 if let Some(invalidate) = invalidate.as_ref().filter(|_| invalidated.is_none()) {
-                    invalidated = match invalidate.matches(past, resolver) {
-                        Matched => Some(WorkspaceChanged { seq }),
-                        Unknown => Some(UncertainMutation { seq }),
-                        NotMatched => None,
-                    };
+                    invalidated = mutation_reason(invalidate, past, resolver);
                     if invalidated.is_some() && newest_failure.is_some() {
                         break;
                     }
@@ -201,7 +258,14 @@ fn condition_reason(
                     },
                 };
                 let Some(failure) = failure else {
-                    return invalidated;
+                    return invalidated.or_else(|| {
+                        mutation_during_check(
+                            &history[..index],
+                            past,
+                            invalidate.as_ref()?,
+                            resolver,
+                        )
+                    });
                 };
                 if latest {
                     return invalidated.or(Some(failure));
@@ -218,15 +282,31 @@ fn condition_reason(
         } => {
             let counted = EventMatcher::new(event);
             let reset = reset_event.as_ref().map(EventMatcher::new);
+            let pair_resets = reset_event
+                .as_ref()
+                .is_some_and(|e| e.kind == EventKind::PreTool);
+            let mut failed = HashSet::new();
             // Include the current attempt only if the counted event itself matches.
             let mut count = u32::from(
                 current.outcome != Outcome::Blocked
                     && counted.matches(current, resolver) == Matched,
             );
             for &past in history.iter().rev() {
+                if pair_resets
+                    && past.outcome == Outcome::Fail
+                    && EventSpec::POST_RESULTS.contains(&past.kind)
+                {
+                    if let Some(id) = past.invocation_id.as_deref() {
+                        failed.insert(id);
+                    }
+                }
                 if reset
                     .as_ref()
                     .is_some_and(|m| m.matches(past, resolver) == Matched)
+                    && !past
+                        .invocation_id
+                        .as_deref()
+                        .is_some_and(|id| failed.contains(id))
                 {
                     break;
                 }
@@ -245,13 +325,25 @@ fn condition_reason(
         } => {
             let arm = EventMatcher::new(arm_event);
             let release = EventMatcher::new(release_event);
-            for &past in history.iter().rev() {
+            let mut stale = None;
+            for (index, &past) in history.iter().enumerate().rev() {
                 if arm.matches(past, resolver) == Matched {
-                    return Some(ArmedBy { seq: past.seq });
+                    return stale.or(Some(ArmedBy { seq: past.seq }));
                 }
                 if release.matches(past, resolver) == Matched
                     && evidence_failure_for(past, Some(&release)).is_none()
                 {
+                    // ForbidUntil has no separate invalidate_on. A successful release
+                    // check must still cover writes made while it was running.
+                    if let Some(reason) = mutation_during_check(
+                        &history[..index],
+                        past,
+                        &EventMatcher::new(&EventSpec::WORKSPACE_WRITE),
+                        resolver,
+                    ) {
+                        stale.get_or_insert(reason);
+                        continue;
+                    }
                     return None;
                 }
             }
@@ -360,6 +452,11 @@ pub fn try_evaluate_policy<H: AsRef<[RuntimeEvent]>, E>(
             };
             let reason = if scope == Unknown {
                 "workspace scope is unresolved".to_owned()
+            } else if event.parse_ok
+                && gate.trigger.strict_dynamic_targets
+                && event.target_classes.contains(&Some(TargetClass::Dynamic))
+            {
+                "a dynamic write target cannot be verified. Specify a literal path".to_owned()
             } else {
                 event
                     .parse_error
@@ -478,6 +575,114 @@ mod tests {
 
     fn push(gate: &Gate, history: &[RuntimeEvent]) -> Decision {
         evaluate(gate, &shell(10, "git push"), history).decision
+    }
+
+    #[test]
+    fn passing_check_must_start_after_the_last_mutation() {
+        let check =
+            json!({"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"});
+        let mutation = json!({"kind":"pre_tool","effect":"workspace_write"});
+        let mut start = shell(2, "pytest");
+        let mut end = post(4, "pytest", Outcome::Ok);
+        start.invocation_id = Some("t1".into());
+        end.invocation_id = start.invocation_id.clone();
+        let armed = edit(1, "first");
+        for condition in [
+            json!({"type":"require_latest","event":check,"invalidate_on":mutation}),
+            json!({"type":"require_prior","event":check,"invalidate_on":mutation}),
+            json!({"type":"forbid_until","arm_event":mutation,"release_event":check}),
+        ] {
+            let rule = gate(condition);
+            for (change, reason) in [
+                (
+                    edit(3, "src/a.py"),
+                    EvidenceFailure::WorkspaceChanged { seq: 3 },
+                ),
+                (
+                    shell(3, "rm $BUILD/*.tmp"),
+                    EvidenceFailure::UncertainMutation { seq: 3 },
+                ),
+                (
+                    shell(3, "python -c 'print(1)'"),
+                    EvidenceFailure::UncertainMutation { seq: 3 },
+                ),
+            ] {
+                let mut history = vec![armed.clone(), start.clone(), change, end.clone()];
+                let report = evaluate(&rule, &shell(10, "git push"), &history);
+                assert_eq!(report.decision, Decision::Deny, "{:?}", rule.condition);
+                assert_eq!(report.evaluations[0].reason, Some(reason));
+                history.push(post(5, "pytest", Outcome::Ok));
+                assert_eq!(push(&rule, &history), Decision::Allow);
+                history.pop();
+                history[1].invocation_id = Some("other".into());
+                assert_eq!(push(&rule, &history), Decision::Allow);
+                history[1] = start.clone();
+                history[1].session_id = "outside".into();
+                assert_eq!(push(&rule, &history), Decision::Allow);
+                history[1] = start.clone();
+                history[1].workspace_root = "/elsewhere".into();
+                assert_eq!(push(&rule, &history), Decision::Allow);
+            }
+            let mut blocked = edit(3, "src/a.py");
+            blocked.outcome = Outcome::Blocked;
+            for harmless in [
+                blocked,
+                shell(3, "echo x > /tmp/a"),
+                shell(3, "echo x 2>/dev/null"),
+            ] {
+                assert_eq!(
+                    push(
+                        &rule,
+                        &[armed.clone(), start.clone(), harmless, end.clone()]
+                    ),
+                    Decision::Allow
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn retry_reset_requires_a_confirmed_write_without_a_correlated_failure() {
+        let rule = gate(json!({"type":"count","threshold":1,
+            "event":{"kind":"post_tool","command_regex":"^pytest","outcome":"fail"},
+            "reset_event":{"kind":"pre_tool","effect":"workspace_write"}}));
+        let failed = post(1, "pytest", Outcome::Fail);
+        for mut write in [edit(2, "lib.py"), shell(2, "echo x > lib.py")] {
+            write.invocation_id = Some("e1".into());
+            assert_eq!(
+                push(&rule, &[failed.clone(), write.clone()]),
+                Decision::Allow
+            );
+            for kind in [EventKind::PostTool, EventKind::PostToolFailure] {
+                let mut end = write.clone();
+                end.seq = 3;
+                end.kind = kind;
+                end.outcome = Outcome::Fail;
+                let mut history = [failed.clone(), write.clone(), end];
+                assert_eq!(push(&rule, &history), Decision::Deny);
+                history[2].invocation_id = Some("different".into());
+                assert_eq!(push(&rule, &history), Decision::Allow);
+                history[2].invocation_id = write.invocation_id.clone();
+                history[2].kind = EventKind::PostTool;
+                history[2].outcome = Outcome::Ok;
+                assert_eq!(push(&rule, &history), Decision::Allow);
+            }
+            write.outcome = Outcome::Blocked;
+            assert_eq!(push(&rule, &[failed.clone(), write]), Decision::Deny);
+        }
+        for cmd in [
+            "echo x > /tmp/out",
+            "echo x > /dev/null",
+            "echo x > $LOG",
+            "node -e x",
+            "echo 'bad",
+        ] {
+            assert_eq!(
+                push(&rule, &[failed.clone(), shell(2, cmd)]),
+                Decision::Deny,
+                "{cmd}"
+            );
+        }
     }
 
     #[test]
