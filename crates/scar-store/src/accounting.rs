@@ -39,7 +39,7 @@ pub fn gate_accounting(
     Ok(store.conn.query_row(
         "WITH recent AS (
            SELECT id FROM interventions
-           WHERE gate_id=?1 AND gate_sha256=?2 AND decision!='allow' AND outcome_kind!='allowed_by_exception'
+           WHERE gate_id=?1 AND gate_sha256=?2 AND decision!='allow' AND outcome_kind='triggered'
            ORDER BY created_at_ms DESC, id DESC LIMIT ?3
          )
          SELECT COUNT(*), COUNT(*) FILTER(WHERE f.label='false_positive'),
@@ -48,8 +48,14 @@ pub fn gate_accounting(
            SELECT id FROM feedback WHERE intervention_id=r.id AND gate_id=?1 AND gate_sha256=?2
            ORDER BY id DESC LIMIT 1
          )",
-        params![gate_id,current_gate_sha256,window_size],
-        |row| Ok(GateAccounting { interventions: row.get(0)?, false_positives: row.get(1)?, true_positives: row.get(2)? })
+        params![gate_id, current_gate_sha256, window_size],
+        |row| {
+            Ok(GateAccounting {
+                interventions: row.get(0)?,
+                false_positives: row.get(1)?,
+                true_positives: row.get(2)?,
+            })
+        },
     )?)
 }
 
@@ -164,7 +170,7 @@ pub fn evaluate_turn_recoveries(
                 COALESCE(json_extract(i.playbook_snapshot_json,'$.resolved_by'),
                          json_extract(i.gate_snapshot_json,'$.resolved_by'))
          FROM events e LEFT JOIN interventions i ON i.event_id=e.id
-            AND i.shadow=0 AND i.decision IN ('deny','ask') AND i.outcome_kind!='allowed_by_exception'
+            AND i.shadow=0 AND i.decision IN ('deny','ask') AND i.outcome_kind='triggered'
          WHERE e.session_id=?1 AND e.workspace_root=?2 ORDER BY e.seq",
     )?;
     let mut rows = stmt.query(params![session_id, workspace_root])?;
@@ -219,7 +225,8 @@ pub fn playbook_stats_map<'a>(
     let mut stats = HashMap::new();
     let mut stmt = store.conn.prepare_cached(
         "SELECT DISTINCT session_id,workspace_root FROM interventions
-         WHERE playbook_id=?1 AND playbook_sha256=?2 AND shadow=0 AND decision IN ('ask','deny')",
+         WHERE playbook_id=?1 AND playbook_sha256=?2 AND shadow=0 AND decision IN ('ask','deny')
+           AND outcome_kind='triggered'",
     )?;
     for book in current_playbooks {
         let digest = book.snapshot_sha256();
@@ -498,6 +505,39 @@ mod tests {
                 total: 1
             }
         );
+    }
+
+    #[test]
+    fn historical_parse_errors_stay_auditable_but_never_count_as_business_recovery() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = gate("guard");
+        let p = book("repair");
+        // Older hooks could attach a business playbook to a parse error.
+        let id = block(&mut store, &g, Some(&p));
+        store
+            .conn
+            .execute(
+                "UPDATE interventions SET outcome_kind='parse_error' WHERE id=?1",
+                [id],
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_intervention(id).unwrap().unwrap().outcome_kind,
+            "parse_error"
+        );
+        assert!(recoveries(&store).is_empty());
+        assert_eq!(
+            gate_accounting(&store, &g.id, &g.snapshot_sha256(), 10)
+                .unwrap()
+                .interventions,
+            0
+        );
+        block(&mut store, &g, None);
+        block(&mut store, &g, Some(&p));
+        let results = recoveries(&store);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].recovery_source, RecoverySource::Organic);
+        assert_eq!(playbook_stats_map(&store, &[p]).unwrap()["repair"].total, 1);
     }
 
     #[test]

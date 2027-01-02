@@ -14,11 +14,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use scar_adapters::{
     ClaudeAdapter, ClientAdapter, CodexAdapter, HookOutput, MountMode, MountScope,
 };
-use scar_core::engine::{try_evaluate_policy, GateOutcome};
+use scar_core::engine::{try_evaluate_policy, EvidenceFailure, GateOutcome};
+use scar_core::matcher::canonical_tool;
 use scar_core::path::PathResolver;
 use scar_core::playbook::format_recovery_message;
 use scar_core::redact::redact;
-use scar_core::schema::{Decision, Policy};
+use scar_core::schema::{Condition, Decision, EventKind, Outcome, Policy};
 use scar_store::accounting::{gate_accounting, playbook_stats_map};
 use scar_store::db::{FeedbackLabel, InterventionInput};
 use scar_store::trust::{load_effective_policy, PolicyFiles, Scope};
@@ -189,6 +190,53 @@ fn open_store(state: &Path) -> Result<Store> {
     }
 }
 
+fn evidence_detail(reason: &EvidenceFailure, condition: &Condition) -> String {
+    use EvidenceFailure::*;
+    match reason {
+        MissingPrerequisite => {
+            "No matching prerequisite was recorded. Run the required check first.".into()
+        }
+        FailedCheck { seq } => format!("Check #{seq} failed. Fix the failure and rerun it."),
+        UnobservedResult { seq } => format!(
+            "The required result of check #{seq} was not observed. Rerun it in the foreground."
+        ),
+        MaskedStatus { seq } => format!(
+            "The shell masked the result of check #{seq}. Run it alone in the foreground without piping."
+        ),
+        UnparsedCheck { seq } => format!(
+            "Scargate could not parse event #{seq}. Rerun the check as a separate command."
+        ),
+        WorkspaceChanged { seq } => {
+            format!("Event #{seq} changed the workspace. Rerun the check after the change.")
+        }
+        UncertainMutation { seq } => format!(
+            "Event #{seq} may have changed the workspace. Review the changes and rerun the check."
+        ),
+        RetryLimitReached { observed, threshold } => {
+            if matches!(condition,
+                Condition::Count { event, reset_event: Some(reset), .. }
+                if (event.kind == EventKind::PostToolFailure || event.outcome == Some(Outcome::Fail))
+                    && reset.tool.as_deref().is_some_and(|t| canonical_tool(t) == "edit")
+            ) {
+                let noun = if *observed == 1 { "failure" } else { "failures" };
+                return format!(
+                    "{observed} {noun} without an intervening edit (limit {threshold}). \
+                     Inspect the failure and edit the code before retrying."
+                );
+            }
+            format!(
+                "Observed {observed} matching events (limit {threshold}). Review earlier attempts before retrying."
+            )
+        }
+        ArmedBy { seq } => format!(
+            "Event #{seq} activated this restriction. Complete the required release step first."
+        ),
+        SequenceMatched => {
+            "The restricted sequence matched. Review the preceding actions before retrying.".into()
+        }
+    }
+}
+
 fn hook(
     state: &Path,
     client: Client,
@@ -232,8 +280,15 @@ fn hook(
     )?;
     let shadow = matches!(mode, Mode::Shadow);
     let gate = report.winning_gate.as_ref();
+    // An exception without a winner still belongs in the audit trail.
+    let evaluation = report
+        .evaluations
+        .iter()
+        .find(|e| gate.is_none_or(|g| g.id == e.gate_id));
     let selected = if let Some(gate) = gate.filter(|_| {
-        matches!(report.decision, Decision::Deny | Decision::Ask) && !policy.playbooks.is_empty()
+        matches!(report.decision, Decision::Deny | Decision::Ask)
+            && !policy.playbooks.is_empty()
+            && evaluation.is_some_and(|e| matches!(e.outcome, GateOutcome::Triggered))
     }) {
         effective.select_playbook_with(&event, gate, &cwd, |books| {
             playbook_stats_map(&store, books.iter().copied())
@@ -244,22 +299,30 @@ fn hook(
     let recovery = selected
         .map(|p| format_recovery_message(p, report.decision))
         .filter(|s| !s.is_empty());
-    // If all applicable gates yielded exceptions there is no winning gate,
-    // but the exception still belongs in the audit trail.
-    let evaluation = report
-        .evaluations
-        .iter()
-        .find(|e| gate.is_none_or(|g| g.id == e.gate_id));
     let mut message = None;
     let intervention = if let Some(evaluation) = evaluation {
         let rule = gate
             .or_else(|| policy.gates.iter().find(|g| g.id == evaluation.gate_id))
             .ok_or("missing evaluated gate")?;
-        let mut text = format!("[scargate:{}] {}", rule.id, rule.message);
-        if let GateOutcome::ParseError { reason, .. } = &evaluation.outcome {
-            text.push_str(&format!(" (parse error: {reason})"));
-        }
-        message = Some(text);
+        message = match &evaluation.outcome {
+            GateOutcome::ParseError { reason, .. } => {
+                let advice = if reason == "workspace scope is unresolved" {
+                    "Check the working directory and retry from the project root."
+                } else {
+                    "Fix the input or split the command into simpler steps and retry."
+                };
+                Some(format!("[scargate:parse-error] Scargate could not verify this action ({reason}). {advice}"))
+            }
+            GateOutcome::Triggered => {
+                let mut text = format!("[scargate:{}] {}", rule.id, rule.message);
+                if let Some(reason) = &evaluation.reason {
+                    text.push(' ');
+                    text.push_str(&evidence_detail(reason, &rule.condition));
+                }
+                Some(text)
+            }
+            GateOutcome::AllowedByException { .. } => None,
+        };
         Some(InterventionInput {
             evaluation,
             gate: rule,

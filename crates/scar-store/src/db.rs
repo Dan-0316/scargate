@@ -314,7 +314,9 @@ impl Store {
         let mut event = sanitized_event(event);
         // Keep hashing and policy redaction outside the serialized write transaction.
         let gate = intervention.map(|i| i.gate);
-        let book = intervention.and_then(|i| i.playbook);
+        let book = intervention
+            .filter(|i| matches!(i.evaluation.outcome, GateOutcome::Triggered))
+            .and_then(|i| i.playbook);
         let gate_json = gate
             .map(sanitized_snapshot)
             .transpose()?
@@ -352,8 +354,8 @@ impl Store {
             let InterventionInput {
                 gate,
                 evaluation,
-                playbook,
                 elapsed_us,
+                ..
             } = input;
             let kind = match evaluation.outcome {
                 GateOutcome::Triggered => "triggered",
@@ -367,7 +369,7 @@ impl Store {
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)")?.insert(params![
                 event_id, event.session_id, event.workspace_root, gate.id, gate_sha256,
                 gate_json, tag(evaluation.decision), kind,
-                playbook.map(|b| &b.id), book_sha256, book_json, elapsed_us, now, shadow
+                book.map(|b| &b.id), book_sha256, book_json, elapsed_us, now, shadow
             ])?)
         } else {
             None
@@ -797,6 +799,40 @@ mod tests {
     }
 
     #[test]
+    fn parse_errors_never_persist_a_supplied_playbook() {
+        let mut store = Store::open_in_memory().unwrap();
+        let gate = gate("guard");
+        let mut action = evaluation(&gate);
+        action.outcome = GateOutcome::ParseError {
+            policy: scar_core::schema::OnParseError::Deny,
+            reason: "unclosed shell quote".into(),
+        };
+        let row = store
+            .record_event_and_intervention(
+                ClientId::Claude,
+                &event(EventKind::PreTool),
+                Some(InterventionInput {
+                    gate: &gate,
+                    evaluation: &action,
+                    playbook: Some(&book("unrelated")),
+                    elapsed_us: 1,
+                }),
+            )
+            .unwrap();
+        let audit = store
+            .get_intervention(row.intervention_id.unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(audit.outcome_kind, "parse_error");
+        assert_eq!(audit.gate_sha256, gate.snapshot_sha256());
+        assert!(
+            audit.playbook_id.is_none()
+                && audit.playbook_sha256.is_none()
+                && audit.playbook_snapshot_json.is_none()
+        );
+    }
+
+    #[test]
     fn stored_text_tokens_snapshots_and_feedback_do_not_leak_secrets() {
         let mut store = Store::open_in_memory().unwrap();
         let mut e = event(EventKind::PreTool);
@@ -811,10 +847,6 @@ mod tests {
         p.steps.push("API_KEY='fake secret'".into());
         let mut action = evaluation(&g);
         action.decision = Decision::Ask;
-        action.outcome = GateOutcome::ParseError {
-            policy: scar_core::schema::OnParseError::Ask,
-            reason: "unknown".into(),
-        };
         let input = InterventionInput {
             gate: &g,
             evaluation: &action,
@@ -833,7 +865,7 @@ mod tests {
         );
         assert_eq!(row.gate_sha256, g.snapshot_sha256());
         assert_eq!(row.playbook_sha256, Some(p.snapshot_sha256()));
-        assert_eq!(row.outcome_kind, "parse_error");
+        assert_eq!(row.outcome_kind, "triggered");
         assert_eq!(row.decision, "ask");
         store
             .record_feedback(id, FeedbackLabel::TruePositive, Some(cmd))

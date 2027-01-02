@@ -252,15 +252,18 @@ impl<'a> EventMatcher<'a> {
                 return NotMatched;
             }
         }
-        if self.spec.command_regex.is_none()
+        if !self.whole_event
+            && self.spec.command_regex.is_none()
             && self.spec.path_globs.is_empty()
             && self.spec.exclude_globs.is_empty()
         {
             return Matched;
         }
         let shell = event.shell();
-        let complete = event.parse_ok && shell.as_ref().is_none_or(|s| s.parse_ok);
-        if self.whole_event && !complete {
+        let coverage = shell.as_deref().map(ParsedShell::coverage);
+        let commands_complete = event.parse_ok && coverage.is_none_or(|c| c.commands_complete);
+        let writes_complete = event.parse_ok && coverage.is_none_or(|c| c.writes_complete);
+        if self.whole_event && !(commands_complete && writes_complete) {
             return Unknown;
         }
         if !self.spec.path_globs.is_empty() || !self.spec.exclude_globs.is_empty() {
@@ -276,7 +279,7 @@ impl<'a> EventMatcher<'a> {
                         .flat_map(|s| &s.write_targets),
                 )
                 .peekable();
-            if complete && targets.peek().is_none() {
+            if writes_complete && targets.peek().is_none() {
                 return NotMatched;
             }
             let Some(paths) = self.paths.get_or_init(|| {
@@ -304,13 +307,14 @@ impl<'a> EventMatcher<'a> {
             }
             // Exclusions apply to one path at a time. A known hit survives partial parsing.
             if path_result != Matched {
-                return if complete { path_result } else { Unknown };
+                return if writes_complete {
+                    path_result
+                } else {
+                    Unknown
+                };
             }
         }
         if let Some(source) = &self.spec.command_regex {
-            if !complete && self.spec.path_globs.is_empty() {
-                return Unknown;
-            }
             let pattern = self.command.get_or_init(|| CommandPattern::new(source));
             let Some(matched) = pattern.matches(
                 event.raw_command.as_deref(),
@@ -320,7 +324,11 @@ impl<'a> EventMatcher<'a> {
                 return Unknown;
             };
             if !matched {
-                return if complete { NotMatched } else { Unknown };
+                return if commands_complete {
+                    NotMatched
+                } else {
+                    Unknown
+                };
             }
         }
         Matched
@@ -867,9 +875,25 @@ mod tests {
         e.write_targets = patch.paths;
         assert_eq!(matches_event_spec(&spec, &e, None), Matched);
         let command = from_value(json!({"kind":"pre_tool","command_regex":"rm"})).unwrap();
+        let partial = shell(1, "rm .env; echo 'bad");
+        assert_eq!(matches_event_spec(&command, &partial, None), Matched);
         assert_eq!(
-            matches_event_spec(&command, &shell(1, "rm .env; echo 'bad"), None),
+            EventMatcher::exception(&command).matches(&partial, None),
             Unknown
+        );
+        assert_eq!(
+            matches_event_spec(&command, &shell(1, "echo 'bad"), None),
+            Unknown
+        );
+        let push =
+            from_value(json!({"kind":"pre_tool","command_regex":"^git push --force"})).unwrap();
+        assert_eq!(
+            matches_event_spec(
+                &push,
+                &shell(1, "cd dir && git push --force; echo 'bad"),
+                None
+            ),
+            Matched
         );
     }
 }

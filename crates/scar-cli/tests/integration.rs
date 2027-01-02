@@ -350,7 +350,10 @@ fn hook_parse_policy_and_stop_guard_reach_the_real_binary() {
         "tool_input":"tools.apply_patch(dynamic)"}),
     );
     assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert!(text(&out.stderr).contains("parse error"));
+    let error = text(&out.stderr);
+    assert!(error.starts_with("[scargate:parse-error] "), "{error}");
+    assert!(error.contains("dynamic code_mode tool call"));
+    assert!(!error.contains("Private file"));
     assert_eq!(
         data(s.run(&["explain", "1", "--json"]))["outcome_kind"],
         "parse_error"
@@ -369,6 +372,240 @@ fn hook_parse_policy_and_stop_guard_reach_the_real_binary() {
     assert_eq!(failed.status.code(), Some(2));
     assert!(text(&failed.stderr).contains("scargate:internal"));
     assert!(!success(s.edit(".env", "shadow")).stderr.is_empty());
+}
+
+#[test]
+fn parse_diagnostics_keep_the_audit_gate_without_business_recovery() {
+    let s = Sandbox::new();
+    write(
+        &s.state,
+        "gates/checks.json",
+        json!([
+            {"id":"test-before-release","trigger":{"kind":"pre_tool","tool":"shell","command_regex":"^uv publish"},
+                "condition":{"type":"require_latest","event":{"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"}},
+                "decision":"deny","on_parse_error":"deny","message":"Run the business check."},
+            {"id":"git-history","trigger":{"kind":"pre_tool","tool":"shell","command_regex":"^git push --force"},
+                "condition":{"type":"match"},"decision":"deny","on_parse_error":"deny","message":"Preserve history."},
+            {"id":"private-env","trigger":{"kind":"pre_tool","path_globs":["**/.env"]},
+                "condition":{"type":"match"},"decision":"deny","on_parse_error":"deny","message":"Leave private files alone."}
+        ]),
+    );
+    write(
+        &s.state,
+        "playbooks/check.json",
+        json!({
+            "id":"business-book","trigger":{"kind":"pre_tool","tool":"shell"},"steps":["Business recovery step"]
+        }),
+    );
+    let invoke = |cmd: &str| {
+        let out = s.hook(
+            "claude",
+            "PreToolUse",
+            "enforce",
+            json!({
+                "cwd":s.project,"tool_name":"Bash","tool_input":{"command":cmd}
+            }),
+        );
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    for (index, (raw, reason)) in [
+        ("cat <<'EOF'\nhi", "unterminated heredoc"),
+        ("echo 'bad", "unclosed shell quote"),
+        ("cat <(ls)", "unsupported process substitution"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let message = invoke(raw);
+        assert!(message.starts_with("[scargate:parse-error] "), "{message}");
+        assert!(
+            message.contains(reason) && message.contains("split"),
+            "{message}"
+        );
+        for unrelated in [
+            "test-before-release",
+            "business check",
+            "[recovery:",
+            "Business recovery step",
+        ] {
+            assert!(!message.contains(unrelated), "{message}");
+        }
+        let audit = data(s.run(&["explain", &(index + 1).to_string(), "--json"]));
+        assert_eq!(audit["outcome_kind"], "parse_error");
+        assert_eq!(audit["gate_id"], "test-before-release");
+        assert_eq!(audit["gate_snapshot"]["message"], "Run the business check.");
+        assert!(audit["playbook_id"].is_null() && audit["playbook_snapshot"].is_null());
+    }
+    let status = s.status();
+    assert_eq!(status["recent_intervention_count"], 3);
+    assert_eq!(status["playbooks"][0]["stats"]["total"], 0);
+    for (raw, expected) in [
+        (
+            "git push --force; echo 'bad",
+            "[scargate:git-history] Preserve history.",
+        ),
+        (
+            "rm .env; echo 'bad",
+            "[scargate:private-env] Leave private files alone.",
+        ),
+    ] {
+        let message = invoke(raw);
+        assert_eq!(message.lines().next(), Some(expected));
+        assert!(message.contains("[recovery:business-book]"));
+    }
+    assert_eq!(s.status()["playbooks"][0]["stats"]["total"], 2);
+}
+
+#[test]
+fn unresolved_scope_asks_for_workspace_details_without_a_playbook() {
+    let s = Sandbox::new();
+    let mut gate = rule("private");
+    gate["applies_when"] = json!({"workspace_markers_any":["Cargo.toml"]});
+    gate["on_parse_error"] = json!("ask");
+    write(&s.state, "gates/private.json", gate);
+    write(&s.state, "playbooks/repair.json", book("repair"));
+    let output = data(s.hook(
+        "claude",
+        "PreToolUse",
+        "enforce",
+        json!({
+            "cwd":s.project.join("missing"), "workspace_root":s.project,
+            "tool_name":"Edit","tool_input":{"file_path":".env"}
+        }),
+    ));
+    let details = &output["hookSpecificOutput"];
+    assert_eq!(details["permissionDecision"], "ask");
+    let message = details["permissionDecisionReason"].as_str().unwrap();
+    assert!(message.starts_with("[scargate:parse-error] "));
+    assert!(message.contains("workspace scope is unresolved"));
+    assert!(message.contains("working directory"));
+    assert!(!message.contains("Private file") && !message.contains("[recovery:"));
+}
+
+#[test]
+fn stateful_gate_messages_explain_the_relevant_history_on_stderr() {
+    let s = Sandbox::new();
+    let check = json!({"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"});
+    let edit = json!({"kind":"pre_tool","tool":"edit","path_globs":["**/*.py"]});
+    let fail = json!({"kind":"post_tool_failure","tool":"shell","outcome":"fail"});
+    let mut gates = Vec::new();
+    for (name, condition) in [
+        (
+            "release",
+            json!({"type":"require_latest","event":check,"invalidate_on":edit}),
+        ),
+        (
+            "prior",
+            json!({"type":"require_prior","event":check,"invalidate_on":edit}),
+        ),
+        (
+            "retry",
+            json!({"type":"count","event":fail,"threshold":3,"reset_event":edit}),
+        ),
+        (
+            "armed",
+            json!({"type":"forbid_until","arm_event":edit,"release_event":check}),
+        ),
+        ("ordered", json!({"type":"sequence","events":[edit,fail]})),
+    ] {
+        gates.push(json!({"id":name,"trigger":{"kind":"pre_tool","tool":"shell","command_regex":format!("^{name}$")},
+            "decision":"deny","message":"Follow project rules.","on_parse_error":"deny","condition":condition}));
+    }
+    write(&s.state, "gates/checks.json", json!(gates));
+    let hook = |session: &str, kind: &str, cmd: &str, response: Value| {
+        s.hook(
+            "claude",
+            kind,
+            "enforce",
+            json!({"cwd":s.project, "session_id":session,
+            "tool_name":"Bash","tool_input":{"command":cmd},"tool_response":response}),
+        )
+    };
+    let deny = |session: &str, cmd: &str, details: &[&str]| {
+        let out = hook(session, "PreToolUse", cmd, Value::Null);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let message = text(&out.stderr);
+        assert!(
+            message.starts_with(&format!("[scargate:{cmd}] Follow project rules. ")),
+            "{message}"
+        );
+        for detail in details {
+            assert!(
+                message.contains(detail),
+                "{detail:?} missing from {message}"
+            );
+        }
+    };
+    deny("empty", "release", &["No matching prerequisite"]);
+    success(s.edit("src/lib.py", "enforce"));
+    deny("session", "release", &["No matching prerequisite"]);
+    for (session, raw, response, detail) in [
+        ("failed", "pytest", json!({"exit_code":1}), "failed"),
+        ("unknown", "pytest", json!({}), "not observed"),
+        (
+            "masked",
+            "pytest | tail -5",
+            json!({"exit_code":0}),
+            "without piping",
+        ),
+        (
+            "unparsed",
+            "echo 'bad",
+            json!({"exit_code":0}),
+            "could not parse",
+        ),
+    ] {
+        success(hook(session, "PostToolUse", raw, response));
+        for gate in ["release", "prior"] {
+            deny(session, gate, &["#1", detail]);
+        }
+    }
+    for (session, input, detail) in [
+        (
+            "edited",
+            json!({"file_path":"src/lib.py"}),
+            "changed the workspace",
+        ),
+        ("uncertain", json!({}), "may have changed the workspace"),
+    ] {
+        success(hook(
+            session,
+            "PostToolUse",
+            "pytest",
+            json!({"exit_code":0}),
+        ));
+        success(s.hook(
+            "claude",
+            "PreToolUse",
+            "enforce",
+            json!({
+                "cwd":s.project,"session_id":session,"tool_name":"Edit","tool_input":input
+            }),
+        ));
+        deny(session, "release", &["#2", detail]);
+    }
+    deny("edited", "armed", &["#2", "activated"]);
+    for _ in 0..3 {
+        success(hook("edited", "PostToolUseFailure", "pytest", json!({})));
+    }
+    deny(
+        "edited",
+        "retry",
+        &["3 failures", "without an intervening edit", "limit 3"],
+    );
+    deny("edited", "ordered", &["sequence"]);
+    for cmd in ["pytest", "cat <<'EOF'\npytest || true\nEOF"] {
+        success(hook("heredoc", "PostToolUse", cmd, json!({"exit_code":0})));
+    }
+    success(hook("heredoc", "PreToolUse", "release", Value::Null));
+    success(hook(
+        "heredoc",
+        "PostToolUse",
+        "echo 'bad",
+        json!({"exit_code":0}),
+    ));
+    deny("heredoc", "release", &["could not parse", "#4"]);
 }
 
 #[test]

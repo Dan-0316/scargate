@@ -81,6 +81,7 @@ mod fixtures {
             gate_id: gate.id.clone(),
             decision: Decision::Deny,
             outcome: GateOutcome::Triggered,
+            reason: None,
         }
     }
 

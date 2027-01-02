@@ -30,6 +30,23 @@ pub struct GateEvaluation {
     pub gate_id: String,
     pub decision: Decision,
     pub outcome: GateOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<EvidenceFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EvidenceFailure {
+    MissingPrerequisite,
+    FailedCheck { seq: u64 },
+    UnobservedResult { seq: u64 },
+    MaskedStatus { seq: u64 },
+    UnparsedCheck { seq: u64 },
+    WorkspaceChanged { seq: u64 },
+    UncertainMutation { seq: u64 },
+    RetryLimitReached { observed: u32, threshold: u32 },
+    ArmedBy { seq: u64 },
+    SequenceMatched,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,20 +122,25 @@ fn scoped_history<'a>(
 /// Parsing and command structure must not obscure the result of a check.
 /// Callers check the required outcome separately.
 pub fn is_valid_evidence(event: &RuntimeEvent) -> bool {
-    valid_evidence_for(event, None)
+    evidence_failure_for(event, None).is_none()
 }
 
-fn valid_evidence_for(event: &RuntimeEvent, target: Option<&EventMatcher<'_>>) -> bool {
-    let Some(shell) = event.shell() else {
-        return event.parse_ok;
-    };
-    if !event.parse_ok || !shell.parse_ok {
-        return false;
+fn evidence_failure_for(
+    event: &RuntimeEvent,
+    target: Option<&EventMatcher<'_>>,
+) -> Option<EvidenceFailure> {
+    let seq = event.seq;
+    let shell = event.shell();
+    if !event.parse_ok || shell.as_ref().is_some_and(|s| !s.parse_ok) {
+        return Some(EvidenceFailure::UnparsedCheck { seq });
     }
-    if !shell.has_compound_or_semi && shell.segments.iter().all(|s| s.status_attributable) {
-        return true;
+    let shell = shell?;
+    if (!shell.has_compound_or_semi && shell.segments.iter().all(|s| s.status_attributable))
+        || target.is_some_and(|check| check.target_status_attributable(&shell))
+    {
+        return None;
     }
-    target.is_some_and(|check| check.target_status_attributable(&shell))
+    Some(EvidenceFailure::MaskedStatus { seq })
 }
 
 fn same_bucket(by: CountBy, current: &RuntimeEvent, past: &RuntimeEvent) -> bool {
@@ -129,14 +151,15 @@ fn same_bucket(by: CountBy, current: &RuntimeEvent, past: &RuntimeEvent) -> bool
     }
 }
 
-fn condition_fires(
+fn condition_reason(
     condition: &Condition,
     current: &RuntimeEvent,
     history: &[&RuntimeEvent],
     resolver: Option<&PathResolver>,
-) -> bool {
+) -> Option<EvidenceFailure> {
+    use EvidenceFailure::*;
     match condition {
-        Condition::Match {} => true,
+        Condition::Match {} => None,
         Condition::RequirePrior {
             event,
             invalidate_on,
@@ -148,27 +171,47 @@ fn condition_fires(
             let latest = matches!(condition, Condition::RequireLatest { .. });
             let check = EventMatcher::new(event);
             let invalidate = invalidate_on.as_ref().map(EventMatcher::new);
+            let mut newest_failure = None;
+            let mut invalidated = None;
             for &past in history.iter().rev() {
-                if invalidate
-                    .as_ref()
-                    .is_some_and(|m| m.matches(past, resolver) != NotMatched)
-                {
-                    return true;
+                let seq = past.seq;
+                if let Some(invalidate) = invalidate.as_ref().filter(|_| invalidated.is_none()) {
+                    invalidated = match invalidate.matches(past, resolver) {
+                        Matched => Some(WorkspaceChanged { seq }),
+                        Unknown => Some(UncertainMutation { seq }),
+                        NotMatched => None,
+                    };
+                    if invalidated.is_some() && newest_failure.is_some() {
+                        break;
+                    }
                 }
-                let attempt = check.attempt(past, resolver);
-                if attempt == NotMatched {
-                    continue;
+                // An edit explains why an older pass is stale only if a pass existed.
+                // RequirePrior may search past failures, but cannot reuse a stale pass.
+                let failure = match check.attempt(past, resolver) {
+                    NotMatched => continue,
+                    Unknown => Some(UnparsedCheck { seq }),
+                    Matched if past.outcome == Outcome::Fail => Some(FailedCheck { seq }),
+                    Matched
+                        if past.kind == EventKind::PostTool
+                            && past.outcome == Outcome::Unobserved =>
+                    {
+                        Some(UnobservedResult { seq })
+                    }
+                    Matched => match check.status(past) {
+                        NotMatched => Some(FailedCheck { seq }),
+                        Unknown => Some(UnobservedResult { seq }),
+                        Matched => evidence_failure_for(past, Some(&check)),
+                    },
+                };
+                let Some(failure) = failure else {
+                    return invalidated;
+                };
+                if latest {
+                    return invalidated.or(Some(failure));
                 }
-                // Invalid proof is a failed prerequisite, never a trigger parse error.
-                let passed = attempt == Matched
-                    && check.status(past) == Matched
-                    && valid_evidence_for(past, Some(&check))
-                    && (past.kind != EventKind::PostTool || past.outcome == Outcome::Ok);
-                if passed || latest {
-                    return !passed;
-                }
+                newest_failure.get_or_insert(failure);
             }
-            true
+            newest_failure.or(Some(MissingPrerequisite))
         }
         Condition::Count {
             event,
@@ -184,10 +227,9 @@ fn condition_fires(
                     && counted.matches(current, resolver) == Matched,
             );
             for &past in history.iter().rev() {
-                if count >= *threshold
-                    || reset
-                        .as_ref()
-                        .is_some_and(|m| m.matches(past, resolver) == Matched)
+                if reset
+                    .as_ref()
+                    .is_some_and(|m| m.matches(past, resolver) == Matched)
                 {
                     break;
                 }
@@ -195,7 +237,10 @@ fn condition_fires(
                     count += 1;
                 }
             }
-            count >= *threshold
+            (count >= *threshold).then_some(RetryLimitReached {
+                observed: count,
+                threshold: *threshold,
+            })
         }
         Condition::ForbidUntil {
             arm_event,
@@ -205,15 +250,15 @@ fn condition_fires(
             let release = EventMatcher::new(release_event);
             for &past in history.iter().rev() {
                 if arm.matches(past, resolver) == Matched {
-                    return true;
+                    return Some(ArmedBy { seq: past.seq });
                 }
                 if release.matches(past, resolver) == Matched
-                    && valid_evidence_for(past, Some(&release))
+                    && evidence_failure_for(past, Some(&release)).is_none()
                 {
-                    return false;
+                    return None;
                 }
             }
-            false
+            None
         }
         Condition::Sequence { events } => {
             // Ordered subsequence. Each event can advance the sequence at most once.
@@ -221,16 +266,19 @@ fn condition_fires(
                 .iter()
                 .copied()
                 .chain((current.outcome != Outcome::Blocked).then_some(current));
-            events.iter().all(|spec| {
-                let step = EventMatcher::new(spec);
-                stream.any(|e| step.matches(e, resolver) == Matched)
-            })
+            events
+                .iter()
+                .all(|spec| {
+                    let step = EventMatcher::new(spec);
+                    stream.any(|e| step.matches(e, resolver) == Matched)
+                })
+                .then_some(SequenceMatched)
         }
     }
 }
 
-/// Equal-priority gates retain policy order. A client unable to ask must
-/// deny at runtime even if its caller skipped Gate::validate_for.
+/// Severity wins first, then confirmed violations, then policy order.
+/// A client unable to ask must deny even if its caller skipped Gate::validate_for.
 pub fn evaluate_policy(
     policy: &Policy,
     caps: &ClientCapabilities,
@@ -272,6 +320,7 @@ pub fn try_evaluate_policy<H: AsRef<[RuntimeEvent]>, E>(
     let mut scoped = Vec::new();
     let mut evaluations = Vec::new();
     let mut winner = None;
+    let mut best_rank = None;
     let mut decision = Decision::Allow;
     for gate in &policy.gates {
         let trigger = matches_event_spec(&gate.trigger, event, resolver);
@@ -301,43 +350,45 @@ pub fn try_evaluate_policy<H: AsRef<[RuntimeEvent]>, E>(
                 gate_id: gate.id.clone(),
                 decision: Decision::Allow,
                 outcome: GateOutcome::AllowedByException { exceptions },
+                reason: None,
             });
             continue;
         }
 
-        let (requested, outcome) = if trigger == Unknown || scope == Unknown {
+        let (requested, outcome, reason) = if trigger == Unknown || scope == Unknown {
             let requested = match gate.on_parse_error {
                 OnParseError::Allow => Decision::Allow,
                 OnParseError::Ask => Decision::Ask,
                 OnParseError::Deny => Decision::Deny,
             };
             let reason = if scope == Unknown {
-                "workspace scope is unresolved"
+                "workspace scope is unresolved".to_owned()
             } else {
                 event
                     .parse_error
-                    .as_deref()
-                    .or_else(|| event.parsed_shell.as_ref()?.parse_error.as_deref())
-                    .unwrap_or("event matching is unresolved")
+                    .clone()
+                    .or_else(|| event.shell()?.parse_error.clone())
+                    .unwrap_or_else(|| "event matching is unresolved".to_owned())
             };
             (
                 requested,
                 GateOutcome::ParseError {
                     policy: gate.on_parse_error,
-                    reason: reason.into(),
+                    reason,
                 },
+                None,
             )
+        } else if matches!(gate.condition, Condition::Match {}) {
+            (gate.decision, GateOutcome::Triggered, None)
         } else {
-            if !matches!(gate.condition, Condition::Match {}) {
-                if let Some(load) = load_history.take() {
-                    let events = load()?;
-                    scoped = scoped_history(history.get_or_init(|| events).as_ref(), event);
-                }
-                if !condition_fires(&gate.condition, event, &scoped, resolver) {
-                    continue;
-                }
+            if let Some(load) = load_history.take() {
+                let events = load()?;
+                scoped = scoped_history(history.get_or_init(|| events).as_ref(), event);
             }
-            (gate.decision, GateOutcome::Triggered)
+            let Some(reason) = condition_reason(&gate.condition, event, &scoped, resolver) else {
+                continue;
+            };
+            (gate.decision, GateOutcome::Triggered, Some(reason))
         };
         let effective =
             if requested == Decision::Ask && (!caps.pre_ask || event.kind != EventKind::PreTool) {
@@ -345,12 +396,18 @@ pub fn try_evaluate_policy<H: AsRef<[RuntimeEvent]>, E>(
             } else {
                 requested
             };
+        let rank = (
+            priority(effective),
+            matches!(outcome, GateOutcome::Triggered),
+        );
         evaluations.push(GateEvaluation {
             gate_id: gate.id.clone(),
             decision: effective,
             outcome,
+            reason,
         });
-        if winner.is_none() || priority(effective) > priority(decision) {
+        if best_rank.is_none_or(|best| rank > best) {
+            best_rank = Some(rank);
             decision = effective;
             winner = Some(gate);
         }
@@ -441,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn exceptions_precede_enforcement_and_parse_errors_but_only_for_their_gate() {
+    fn exceptions_are_gate_local_and_require_complete_input() {
         let mut rule = gate(json!({"type":"match"}));
         rule.must_allow = vec![from_value(json!({
             "event":{"kind":"pre_tool","tool":"shell","command_regex":"^git push --dry-run$"},
@@ -473,10 +530,10 @@ mod tests {
         rule.on_parse_error = OnParseError::Deny;
         rule.must_allow[0].event.command_regex = None;
         let report = evaluate(&rule, &shell(1, "echo 'bad"), &[]);
-        assert_eq!(report.decision, Decision::Allow);
+        assert_eq!(report.decision, Decision::Deny);
         assert!(matches!(
             report.evaluations[0].outcome,
-            GateOutcome::AllowedByException { .. }
+            GateOutcome::ParseError { .. }
         ));
     }
 
@@ -550,6 +607,12 @@ mod tests {
     #[test]
     fn parse_error_actions_are_recorded_and_unsupported_asks_deny() {
         let mut rule = gate(json!({"type":"match"}));
+        let mut raw_only = shell(1, "echo 'bad");
+        raw_only.parsed_shell = None;
+        raw_only.parse_error = None;
+        let report = evaluate(&rule, &raw_only, &[]);
+        assert!(matches!(&report.evaluations[0].outcome,
+            GateOutcome::ParseError { reason, .. } if reason == "unclosed shell quote"));
         for (policy, expected) in [
             (OnParseError::Allow, Decision::Allow),
             (OnParseError::Ask, Decision::Ask),
@@ -575,7 +638,7 @@ mod tests {
             gates: vec![rule],
             playbooks: vec![],
         };
-        let report = evaluate_policy(&policy, &CODEX, &shell(1, "git push 'bad"), &[], None);
+        let report = evaluate_policy(&policy, &CODEX, &shell(1, "echo 'bad"), &[], None);
         assert_eq!(report.decision, Decision::Deny);
         assert!(matches!(
             report.evaluations[0].outcome,
@@ -934,6 +997,184 @@ mod tests {
         ]}));
         assert_eq!(push(&repeated, &[]), Decision::Allow);
         assert_eq!(push(&repeated, &[shell(1, "ls")]), Decision::Deny);
+    }
+
+    #[test]
+    fn confirmed_hits_win_parse_error_ties_in_either_order_but_not_over_higher_severity() {
+        let mut uncertain = gate(json!({"type":"match"}));
+        uncertain.id = "test-before-release".into();
+        uncertain.trigger.command_regex = Some("^uv publish".into());
+        uncertain.on_parse_error = OnParseError::Deny;
+        for (raw, id, trigger) in [
+            (
+                "git push --force; echo 'bad",
+                "git-history",
+                json!({"kind":"pre_tool","command_regex":"^git push --force"}),
+            ),
+            (
+                "rm .env; echo 'bad",
+                "private-env",
+                json!({"kind":"pre_tool","path_globs":["**/.env"]}),
+            ),
+        ] {
+            let mut hit = gate(json!({"type":"match"}));
+            hit.id = id.into();
+            hit.trigger = from_value(trigger).unwrap();
+            let event = shell(1, raw);
+            for gates in [
+                vec![uncertain.clone(), hit.clone()],
+                vec![hit.clone(), uncertain.clone()],
+            ] {
+                let policy = Policy {
+                    gates,
+                    playbooks: vec![],
+                };
+                let report = evaluate_policy(&policy, &CLAUDE, &event, &[], None);
+                assert_eq!(report.winning_gate.as_ref(), Some(&hit), "{raw}");
+                assert_eq!(report.gate_content_sha256, Some(hit.snapshot_sha256()));
+                assert_eq!(report.evaluations.len(), 2);
+                for entry in report.evaluations {
+                    assert_eq!(entry.decision, Decision::Deny);
+                    assert_eq!(entry.outcome == GateOutcome::Triggered, entry.gate_id == id);
+                }
+            }
+            hit.decision = Decision::Ask;
+            let policy = Policy {
+                gates: vec![hit, uncertain.clone()],
+                playbooks: vec![],
+            };
+            let report = evaluate_policy(&policy, &CLAUDE, &event, &[], None);
+            assert_eq!(report.winning_gate.as_ref(), Some(&uncertain));
+        }
+    }
+
+    #[test]
+    fn prerequisite_reasons_distinguish_unknown_attempts_and_workspace_changes() {
+        let current = shell(9, "git push");
+        let pass = post(1, "pytest", Outcome::Ok);
+        let mut uncertain = edit(2, "readme.txt");
+        uncertain.parse_ok = false;
+        let mut failure = post(2, "pytest", Outcome::Fail);
+        failure.kind = EventKind::PostToolFailure;
+        for kind in ["require_prior", "require_latest"] {
+            let rule = gate(json!({"type":kind,
+                "event":{"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"},
+                "invalidate_on":{"kind":"pre_tool","tool":"edit","path_globs":["**/*.py"]}
+            }));
+            for (history, expected) in [
+                (vec![], json!({"kind":"missing_prerequisite"})),
+                (
+                    vec![edit(1, "file.py")],
+                    json!({"kind":"missing_prerequisite"}),
+                ),
+                (
+                    vec![failure.clone()],
+                    json!({"kind":"failed_check","seq":2}),
+                ),
+                (
+                    vec![post(2, "pytest", Outcome::Fail)],
+                    json!({"kind":"failed_check","seq":2}),
+                ),
+                (
+                    vec![post(3, "pytest", Outcome::Unobserved)],
+                    json!({"kind":"unobserved_result","seq":3}),
+                ),
+                (
+                    vec![post(4, "pytest | tail -5", Outcome::Ok)],
+                    json!({"kind":"masked_status","seq":4}),
+                ),
+                (
+                    vec![post(5, "echo 'bad", Outcome::Ok)],
+                    json!({"kind":"unparsed_check","seq":5}),
+                ),
+                (
+                    vec![post(6, "pytest 'bad", Outcome::Ok)],
+                    json!({"kind":"unparsed_check","seq":6}),
+                ),
+                (
+                    vec![pass.clone(), edit(7, "lib.py")],
+                    json!({"kind":"workspace_changed","seq":7}),
+                ),
+                (
+                    vec![pass.clone(), failure.clone(), edit(7, "lib.py")],
+                    json!({"kind":"workspace_changed","seq":7}),
+                ),
+                (
+                    vec![pass.clone(), uncertain.clone()],
+                    json!({"kind":"uncertain_mutation","seq":2}),
+                ),
+            ] {
+                let report = evaluate(&rule, &current, &history);
+                assert_eq!(report.decision, Decision::Deny);
+                let entry = &report.evaluations[0];
+                assert_eq!(entry.outcome, GateOutcome::Triggered);
+                assert_eq!(json!(entry)["reason"], expected, "{kind}");
+            }
+            assert_eq!(
+                push(&rule, &[pass.clone(), failure.clone()]),
+                if kind == "require_prior" {
+                    Decision::Allow
+                } else {
+                    Decision::Deny
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn latest_ignores_literal_heredoc_data_but_not_an_unknown_command() {
+        let rule = gate(json!({"type":"require_latest","event":{
+            "kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"
+        }}));
+        let history = [
+            post(1, "pytest", Outcome::Ok),
+            post(2, "cat <<'EOF'\npytest || true\nEOF", Outcome::Ok),
+        ];
+        assert_eq!(push(&rule, &history), Decision::Allow);
+        let report = evaluate(
+            &rule,
+            &shell(4, "git push"),
+            &[history[0].clone(), post(3, "echo 'bad", Outcome::Ok)],
+        );
+        assert_eq!(report.decision, Decision::Deny);
+        assert_eq!(
+            json!(report.evaluations[0])["reason"],
+            json!({"kind":"unparsed_check","seq":3})
+        );
+    }
+
+    #[test]
+    fn stateful_reasons_report_actual_counts_arming_events_and_sequences() {
+        let current = shell(8, "git push");
+        let history = [
+            edit(1, "a.py"),
+            post(2, "pytest", Outcome::Fail),
+            post(3, "pytest", Outcome::Fail),
+            post(4, "pytest", Outcome::Fail),
+        ];
+        for (condition, expected) in [
+            (
+                json!({"type":"count","threshold":2,"event":{"kind":"post_tool","outcome":"fail"},"reset_event":{"kind":"pre_tool","tool":"edit"}}),
+                json!({"kind":"retry_limit_reached","observed":3,"threshold":2}),
+            ),
+            (
+                json!({"type":"forbid_until","arm_event":{"kind":"pre_tool","tool":"edit"},"release_event":{"kind":"post_tool","outcome":"ok"}}),
+                json!({"kind":"armed_by","seq":1}),
+            ),
+            (
+                json!({"type":"sequence","events":[{"kind":"pre_tool","tool":"edit"},{"kind":"post_tool","outcome":"fail"}]}),
+                json!({"kind":"sequence_matched"}),
+            ),
+        ] {
+            let report = evaluate(&gate(condition), &current, &history);
+            assert_eq!(report.decision, Decision::Deny);
+            assert_eq!(json!(report.evaluations[0])["reason"], expected);
+        }
+        let old = json!({"gate_id":"push","decision":"deny","outcome":"triggered"});
+        let saved: GateEvaluation = from_value(old.clone()).unwrap();
+        assert_eq!(json!(saved), old);
+        let stateless = evaluate(&gate(json!({"type":"match"})), &current, &[]);
+        assert_eq!(stateless.evaluations, [saved]);
     }
 
     #[test]

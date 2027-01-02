@@ -78,6 +78,23 @@ pub struct ParsedShell {
     pub primary_signature: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisCoverage {
+    pub commands_complete: bool,
+    pub writes_complete: bool,
+}
+
+impl ParsedShell {
+    pub fn coverage(&self) -> AnalysisCoverage {
+        // A syntax error can hide both commands and redirects. Known hits survive
+        // either gap, and proof of success still belongs to individual segments.
+        AnalysisCoverage {
+            commands_complete: self.parse_ok,
+            writes_complete: self.parse_ok,
+        }
+    }
+}
+
 pub fn parse_shell(raw: &str) -> ParsedShell {
     parse_shell_with_dialect(raw, ShellDialect::Unknown)
 }
@@ -1481,6 +1498,23 @@ mod tests {
             let test = p.segments.iter().find(|s| s.program == "pytest").unwrap();
             assert_eq!(test.status_attributable, expected, "{raw}");
         }
+    }
+
+    #[test]
+    fn analysis_coverage_is_independent_of_status_attribution() {
+        for raw in [
+            "pytest | tail",
+            "cat <<'EOF'\na > b\nEOF",
+            "python -c 'print(1)'",
+        ] {
+            let coverage = parsed(raw).coverage();
+            assert!(
+                coverage.commands_complete && coverage.writes_complete,
+                "{raw}"
+            );
+        }
+        let partial = parse_shell("rm .env; echo 'bad").coverage();
+        assert!(!partial.commands_complete && !partial.writes_complete);
     }
 
     #[test]

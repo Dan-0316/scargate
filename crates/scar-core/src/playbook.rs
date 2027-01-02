@@ -276,7 +276,14 @@ mod tests {
         assert_eq!(pick(&scope), "global");
         assert!(select_playbook(&books, &stats, &shell(1, "git status"), &scope, &cwd).is_none());
         assert!(
-            select_playbook(&books, &stats, &shell(1, "git push 'bad"), &scope, &cwd).is_none()
+            select_playbook(&books, &stats, &shell(1, "git status 'bad"), &scope, &cwd).is_none()
+        );
+        assert_eq!(
+            select_playbook(&books, &stats, &shell(1, "git push 'bad"), &scope, &cwd)
+                .unwrap()
+                .playbook
+                .id,
+            "global"
         );
     }
 
