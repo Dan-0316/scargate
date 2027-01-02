@@ -54,6 +54,8 @@ pub enum ClientId {
 pub struct ClientCapabilities {
     pub client: ClientId,
     pub pre_ask: bool,
+    #[serde(default)]
+    pub post_outcome: bool,
     pub post_exit_code: bool,
     pub post_stderr: bool,
     pub post_tool_failure: bool,
@@ -210,7 +212,13 @@ pub enum ValidationError {
     IdenticalEvents,
     #[error("ask is only available at pre_tool")]
     InvalidAsk,
-    #[error("{client:?} lacks capability {capability}")]
+    #[error("{client:?} lacks capability {capability}{hint}", hint =
+        if *client == ClientId::Claude && *capability == "post_exit_code" {
+            r#". Use outcome = "ok" for success or outcome = "fail" for failure."#
+        } else {
+            ""
+        }
+    )]
     Unsupported {
         client: ClientId,
         capability: &'static str,
@@ -261,6 +269,16 @@ impl AppliesWhen {
 }
 
 impl EventSpec {
+    /// Candidate transports include failed attempts even for a success prerequisite.
+    /// The legacy failure selector remains specific to its original callback.
+    pub fn candidate_event_kinds(&self) -> &[EventKind] {
+        if self.kind == EventKind::PostTool {
+            &[EventKind::PostTool, EventKind::PostToolFailure]
+        } else {
+            std::slice::from_ref(&self.kind)
+        }
+    }
+
     fn has_tool_filter(&self) -> bool {
         self.tool.is_some() || self.command_regex.is_some() || !self.path_globs.is_empty()
     }
@@ -311,13 +329,19 @@ impl EventSpec {
                 capability: "post_tool_failure",
             });
         }
-        let needs_status = self.exit_code.is_some()
-            || (self.kind == EventKind::PostTool
-                && matches!(self.outcome, Some(Outcome::Ok | Outcome::Fail)));
-        if needs_status && !caps.post_exit_code {
+        if self.exit_code.is_some() && !caps.post_exit_code {
             return Err(ValidationError::Unsupported {
                 client: caps.client,
                 capability: "post_exit_code",
+            });
+        }
+        if self.kind == EventKind::PostTool
+            && matches!(self.outcome, Some(Outcome::Ok | Outcome::Fail))
+            && !caps.post_outcome
+        {
+            return Err(ValidationError::Unsupported {
+                client: caps.client,
+                capability: "post_outcome",
             });
         }
         Ok(())
@@ -381,6 +405,12 @@ impl MustAllow {
 }
 
 impl Gate {
+    fn live_events(&self) -> impl Iterator<Item = &EventSpec> {
+        std::iter::once(&self.trigger)
+            .chain(self.condition.events())
+            .chain(self.must_allow.iter().map(|exception| &exception.event))
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         nonempty("gate.id", &self.id)?;
         nonempty("gate.message", &self.message)?;
@@ -401,11 +431,8 @@ impl Gate {
 
     pub fn validate_for(&self, caps: &ClientCapabilities) -> Result<(), ValidationError> {
         self.validate()?;
-        self.trigger.check_capabilities(caps)?;
-        self.condition.events().try_for_each(|event| event.check_capabilities(caps))?;
-        for exception in &self.must_allow {
-            exception.event.check_capabilities(caps)?;
-        }
+        self.live_events()
+            .try_for_each(|event| event.check_capabilities(caps))?;
         if self.trigger.kind == EventKind::PreTool
             && !caps.pre_ask
             && (self.decision == Decision::Ask || self.on_parse_error == OnParseError::Ask)
@@ -444,6 +471,18 @@ impl Playbook {
 }
 
 impl Policy {
+    /// All selectors, including offline recovery predicates.
+    pub fn event_specs(&self) -> impl Iterator<Item = &EventSpec> {
+        self.gates
+            .iter()
+            .flat_map(|gate| gate.live_events().chain(&gate.resolved_by))
+            .chain(
+                self.playbooks
+                    .iter()
+                    .flat_map(|book| std::iter::once(&book.trigger).chain(&book.resolved_by)),
+            )
+    }
+
     /// Combining two validated policies only introduces new ID collisions.
     pub fn validate_ids(&self) -> Result<(), ValidationError> {
         distinct("gate.id", self.gates.iter().map(|gate| &gate.id))?;
@@ -465,6 +504,7 @@ mod tests {
     const CODEX: ClientCapabilities = ClientCapabilities {
         client: ClientId::Codex,
         pre_ask: false,
+        post_outcome: false,
         post_exit_code: false,
         post_stderr: false,
         post_tool_failure: false,
@@ -586,20 +626,51 @@ mod tests {
         ));
         rule.on_parse_error = OnParseError::Deny;
         rule.validate_for(&CODEX).unwrap();
-        rule.condition = from_value(json!({
-            "type":"require_latest", "event":{"kind":"post_tool","outcome":"ok"}
-        })).unwrap();
-        assert!(matches!(
-            rule.validate_for(&CODEX),
-            Err(ValidationError::Unsupported { capability: "post_exit_code", .. })
-        ));
-        rule.validate_for(&ClientCapabilities {
+        let claude = ClientCapabilities {
             client: ClientId::Claude,
             pre_ask: true,
-            post_exit_code: true,
+            post_outcome: true,
+            post_exit_code: false,
             post_stderr: true,
             post_tool_failure: true,
-        }).unwrap();
+        };
+        for outcome in ["ok", "fail"] {
+            rule.condition = from_value(json!({
+                "type":"count", "threshold":1, "event":{"kind":"post_tool","outcome":outcome}
+            }))
+            .unwrap();
+            rule.validate_for(&claude).unwrap();
+            assert!(matches!(
+                rule.validate_for(&CODEX),
+                Err(ValidationError::Unsupported {
+                    capability: "post_outcome",
+                    ..
+                })
+            ));
+        }
+        rule.condition = from_value(json!({
+            "type":"require_latest", "event":{"kind":"post_tool","exit_code":0}
+        }))
+        .unwrap();
+        let error = rule.validate_for(&claude).unwrap_err().to_string();
+        assert!(error.contains("post_exit_code") && error.contains(r#"outcome = "ok""#));
+        rule.validate_for(&ClientCapabilities {
+            post_exit_code: true,
+            ..CODEX
+        })
+        .unwrap();
+        rule.condition = from_value(json!({
+            "type":"count", "threshold":1, "event":{"kind":"post_tool_failure"}
+        }))
+        .unwrap();
+        rule.validate_for(&claude).unwrap();
+        assert!(matches!(
+            rule.validate_for(&CODEX),
+            Err(ValidationError::Unsupported {
+                capability: "post_tool_failure",
+                ..
+            })
+        ));
     }
 
     #[test]

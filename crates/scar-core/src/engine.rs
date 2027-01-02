@@ -11,8 +11,8 @@ use crate::matcher::{
 use crate::path::PathResolver;
 use crate::schema::TriState::{Matched, NotMatched, Unknown};
 use crate::schema::{
-    ClientCapabilities, Condition, CountBy, Decision, EventKind, Gate, MustAllow, OnParseError,
-    Outcome, Policy,
+    ClientCapabilities, Condition, CountBy, Decision, EventKind, EventSpec, Gate, MustAllow,
+    OnParseError, Outcome, Policy,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,18 +83,9 @@ impl Policy {
     pub fn history_filter(&self) -> Vec<(EventKind, Option<String>)> {
         let mut filters = Vec::new();
         for gate in &self.gates {
-            let condition = &gate.condition;
-            for spec in condition.events() {
-                filters.push((spec.kind, spec.tool.as_deref().map(canonical_tool)));
-            }
-            if let Condition::RequireLatest { event, .. } | Condition::RequirePrior { event, .. } =
-                condition
-            {
-                if event.kind == EventKind::PostTool {
-                    filters.push((
-                        EventKind::PostToolFailure,
-                        event.tool.as_deref().map(canonical_tool),
-                    ));
+            for spec in gate.condition.events() {
+                for &kind in spec.candidate_event_kinds() {
+                    filters.push((kind, spec.tool.as_deref().map(canonical_tool)));
                 }
             }
         }
@@ -125,6 +116,12 @@ pub fn is_valid_evidence(event: &RuntimeEvent) -> bool {
     evidence_failure_for(event, None).is_none()
 }
 
+/// Check a declared recovery against the observed result, including its command attribution.
+pub fn matches_recovery(spec: &EventSpec, event: &RuntimeEvent) -> bool {
+    let check = EventMatcher::new(spec);
+    check.matches(event, None) == Matched && evidence_failure_for(event, Some(&check)).is_none()
+}
+
 fn evidence_failure_for(
     event: &RuntimeEvent,
     target: Option<&EventMatcher<'_>>,
@@ -136,7 +133,7 @@ fn evidence_failure_for(
     }
     let shell = shell?;
     if (!shell.has_compound_or_semi && shell.segments.iter().all(|s| s.status_attributable))
-        || target.is_some_and(|check| check.target_status_attributable(&shell))
+        || target.is_some_and(|check| check.target_status_attributable(&shell, event.outcome))
     {
         return None;
     }
@@ -431,13 +428,15 @@ mod tests {
     const CLAUDE: ClientCapabilities = ClientCapabilities {
         client: ClientId::Claude,
         pre_ask: true,
-        post_exit_code: true,
+        post_outcome: true,
+        post_exit_code: false,
         post_stderr: true,
         post_tool_failure: true,
     };
     const CODEX: ClientCapabilities = ClientCapabilities {
         client: ClientId::Codex,
         pre_ask: false,
+        post_outcome: false,
         post_exit_code: false,
         post_stderr: false,
         post_tool_failure: false,
@@ -862,6 +861,108 @@ mod tests {
             push(&rule, &[pass, post(2, "other", Outcome::Fail)]),
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn mixed_failure_callbacks_share_conditions_without_turning_pipes_into_passes() {
+        let fail =
+            json!({"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"fail"});
+        let ok =
+            json!({"kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"});
+        let pass = post(1, "pytest", Outcome::Ok);
+        let mut direct = post(2, "pytest", Outcome::Fail);
+        direct.kind = EventKind::PostToolFailure;
+        direct.exit_code = None;
+        let mut piped = post(3, "pytest | tail -5", Outcome::Fail);
+        piped.exit_code = None;
+        let masked = post(4, "pytest | tail -5", Outcome::Ok);
+        let failures = [direct.clone(), piped.clone()];
+        let count = gate(json!({"type":"count","event":fail,"threshold":2}));
+        assert_eq!(push(&count, &failures), Decision::Deny);
+        assert_eq!(
+            push(&count, &[direct.clone(), masked.clone()]),
+            Decision::Allow
+        );
+        let sequence = gate(json!({"type":"sequence","events":[fail,fail]}));
+        assert_eq!(push(&sequence, &failures), Decision::Deny);
+        let latest = gate(json!({"type":"require_latest","event":ok}));
+        let prior = gate(json!({"type":"require_prior","event":ok}));
+        let invalidate = gate(json!({"type":"require_prior","event":ok,"invalidate_on":fail}));
+        let arm = gate(json!({"type":"forbid_until","arm_event":fail,"release_event":ok}));
+        assert_eq!(
+            push(&latest, &[pass.clone(), masked.clone()]),
+            Decision::Deny
+        );
+        for failure in failures {
+            let history = [pass.clone(), failure.clone()];
+            assert_eq!(push(&latest, &history), Decision::Deny);
+            assert_eq!(push(&prior, &history), Decision::Allow);
+            assert_eq!(push(&invalidate, &history), Decision::Deny);
+            assert_eq!(
+                push(&arm, &[failure.clone(), masked.clone()]),
+                Decision::Deny
+            );
+            assert_eq!(
+                push(&arm, &[failure, post(5, "pytest", Outcome::Ok)]),
+                Decision::Allow
+            );
+        }
+        let mixed = [pass, direct, piped];
+        assert_eq!(push(&latest, &mixed), Decision::Deny);
+        assert_eq!(push(&arm, &mixed), Decision::Deny);
+    }
+
+    #[test]
+    fn legacy_failure_selectors_remain_transport_specific_in_permissive_positions() {
+        let change = edit(1, "lib.py");
+        let mut direct = post(2, "pytest", Outcome::Fail);
+        direct.kind = EventKind::PostToolFailure;
+        let hidden = post(2, "pytest | tail", Outcome::Fail);
+        let edit_spec = json!({"kind":"pre_tool","tool":"edit"});
+        let mut masked_direct = hidden.clone();
+        masked_direct.kind = EventKind::PostToolFailure;
+        let legacy_release = gate(json!({"type":"forbid_until","arm_event":edit_spec,
+            "release_event":{"kind":"post_tool_failure","tool":"shell","outcome":"fail"}}));
+        assert_eq!(
+            push(&legacy_release, &[change.clone(), masked_direct]),
+            Decision::Deny
+        );
+        for (kind, expected) in [
+            ("post_tool_failure", Decision::Deny),
+            ("post_tool", Decision::Allow),
+        ] {
+            let failure = json!({"kind":kind,"outcome":"fail","tool":"shell"});
+            for condition in [
+                json!({"type":"count","event":edit_spec,"threshold":1,"reset_event":failure}),
+                json!({"type":"forbid_until","arm_event":edit_spec,"release_event":failure}),
+            ] {
+                let rule = gate(condition);
+                assert_eq!(
+                    push(&rule, &[change.clone(), direct.clone()]),
+                    Decision::Allow
+                );
+                assert_eq!(
+                    push(&rule, &[change.clone(), hidden.clone()]),
+                    expected,
+                    "{kind}: {:?}",
+                    rule.condition
+                );
+            }
+        }
+        let mut rule = gate(json!({"type":"match"}));
+        rule.trigger = from_value(json!({"kind":"post_tool_failure","tool":"shell"})).unwrap();
+        rule.must_allow.push(
+            from_value(json!({
+                "event":{"kind":"post_tool_failure","tool":"shell","command_regex":"^pytest"},
+                "reason":"direct callback only"
+            }))
+            .unwrap(),
+        );
+        assert!(evaluate(&rule, &hidden, &[]).evaluations.is_empty());
+        assert!(matches!(
+            evaluate(&rule, &direct, &[]).evaluations[0].outcome,
+            GateOutcome::AllowedByException { .. }
+        ));
     }
 
     #[test]

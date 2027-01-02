@@ -31,7 +31,7 @@ scar status --project .
 scar ui --project .
 ```
 
-打开 `scar ui` 打印的一次性本机链接，即可查看规则、信任状态、干预记录和反馈。外部修改项目规则后，先复核，再运行 `scar trust .`。钩子通过文件名、大小和修改时间判断能否复用已验证的内容。替换文件时若三项都没变，仍可能沿用旧规则，直到重新信任或更新文件时间。
+打开 `scar ui` 打印的一次性本机链接，即可查看规则、信任状态、干预记录和反馈。外部修改项目规则后，先复核，再运行 `scar trust .`。钩子通过策略缓存版本、文件名、大小和修改时间判断能否复用已验证的规则。缓存版本变化时，钩子会按原审批摘要重新核验项目文件。同一版本下，替换文件时若大小和修改时间都没变，仍可能沿用旧规则，直到重新信任或更新文件时间。
 
 正式拦截时，把对应 `init` 命令的模式改为 `--mode enforce`。`scar pause` 和 `scar resume` 控制当前状态目录的暂停与恢复。运行 `scar uninstall --client claude` 或 `scar uninstall --client codex` 可移除托管的钩子。若只为当前项目安装钩子，安装和卸载时都加上 `--project .`。安装项目钩子和信任项目规则是两个独立操作。
 
@@ -41,8 +41,12 @@ scar ui --project .
 |---|---|---|
 | 全局配置 | `~/.claude/settings.json` | `~/.codex/hooks.json` |
 | 调用前决策 | 放行、提示、询问、拒绝 | 放行、提示、拒绝。`pre_ask = false` |
-| 调用后结果 | 可读取客户端提供的退出码和标准错误 | 无可靠的退出码和标准错误。`post_exit_code = false` |
+| 成功或失败（`post_outcome`） | 支持 | 不支持 |
+| 保证返回数字退出码（`post_exit_code`） | 不支持 | 不支持 |
+| 标准错误（`post_stderr`） | 支持 | 不支持 |
 | 独立的工具失败事件 | 支持 | 不支持 |
+
+Claude 规则用 `{ kind = "post_tool", outcome = "fail" }` 同时匹配独立失败回调和 `PostToolUse` 报告的失败，包括管道中的 `hiddenRunFailure`。要求成功时使用 `outcome = "ok"`。`pytest | tail -5` 这类管道无法证明 `pytest` 通过。`scar validate` 会提醒旧写法 `post_tool_failure` 已弃用，它仍只匹配独立失败回调。迁移前请检查重置、解除和例外条件。
 
 两者都支持 `UserPromptSubmit` 和 `Stop`。缺少执行结果时保留 `Unobserved`，不会推定成功。Codex 适配器会读取 `~/.codex/config.toml` 中的 `features.hooks` 或旧版 `features.codex_hooks`。任一开关显式设为 `false` 时优先告警。缺少有效设置时也会提示，检查过程不会修改文件。`scar validate --client codex` 会指出依赖缺失能力的规则。[发布前测试示例](eval/policies/claude_release.toml) 只适合单独供 Claude 使用的策略集。其他客户端见[后续适配计划](docs/adapter_specs/FUTURE_CLIENTS.md)。
 

@@ -598,7 +598,8 @@ mod tests {
         let caps = ClientCapabilities {
             client: ClientId::Claude,
             pre_ask: true,
-            post_exit_code: true,
+            post_outcome: true,
+            post_exit_code: false,
             post_stderr: true,
             post_tool_failure: true,
         };

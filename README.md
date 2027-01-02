@@ -31,7 +31,7 @@ scar status --project .
 scar ui --project .
 ```
 
-Open the one-time loopback URL printed by `scar ui`. The console shows current policy, trust, activity and feedback. Re-run `scar trust .` after reviewing external changes. The hook uses a file-name, size and modification-time fingerprint to reuse previously verified content. If replacement files preserve all three, the previous rules may remain active until you refresh trust or change the timestamp.
+Open the one-time loopback URL printed by `scar ui`. The console shows current policy, trust, activity and feedback. Re-run `scar trust .` after reviewing external changes. The hook reuses verified rules while the policy cache version, file names, sizes and modification times match. A cache version change rechecks files against the existing approval. Within one version, replacing a file without changing its size or timestamp can leave the previous rules active until you refresh trust or change the timestamp.
 
 To start blocking, re-run the selected `init` command with `--mode enforce`. Use `scar pause` and `scar resume` for the current state directory. `scar uninstall --client claude` or `scar uninstall --client codex` removes the managed entries. Use `--project .` on both installation and removal for project-scoped hooks. Project hook placement and project policy trust are separate.
 
@@ -41,8 +41,12 @@ To start blocking, re-run the selected `init` command with `--mode enforce`. Use
 |---|---|---|
 | Global configuration | `~/.claude/settings.json` | `~/.codex/hooks.json` |
 | Pre-tool decisions | Allow, hint, ask, deny | Allow, hint, deny. `pre_ask = false` |
-| Post-tool data | Exit code and stderr when supplied | No reliable exit code or stderr. `post_exit_code = false` |
+| Success or failure (`post_outcome`) | Yes | No |
+| Guaranteed numeric exit code (`post_exit_code`) | No | No |
+| Standard error (`post_stderr`) | Yes | No |
 | Separate tool-failure event | Yes | No |
+
+Use `{ kind = "post_tool", outcome = "fail" }` for Claude failures. It covers both direct failure callbacks and failures reported by `PostToolUse`, including `hiddenRunFailure` in a pipeline. Use `outcome = "ok"` for success. A pipeline such as `pytest | tail -5` cannot prove that `pytest` passed. `scar validate` warns about the deprecated `post_tool_failure` selector, which still matches only direct failure callbacks. Review reset, release and exception rules before migrating.
 
 Both adapters accept `UserPromptSubmit` and `Stop`. A missing result stays `Unobserved`. The Codex adapter reads `features.hooks` or the older `features.codex_hooks` from `~/.codex/config.toml`. An explicit `false` takes precedence. Missing or invalid settings produce a warning. The check never edits the file. `scar validate --client codex` flags rules that rely on unavailable capabilities. Keep [the test-before-release example](eval/policies/claude_release.toml) in a policy set used exclusively by Claude. See [deferred clients](docs/adapter_specs/FUTURE_CLIENTS.md).
 

@@ -23,6 +23,7 @@ impl ClientAdapter for CodexAdapter {
         ClientCapabilities {
             client: self.id(),
             pre_ask: false,
+            post_outcome: false,
             post_exit_code: false,
             post_stderr: false,
             post_tool_failure: false,
@@ -179,7 +180,11 @@ mod tests {
         let caps = CodexAdapter.capabilities();
         assert_eq!(caps.client, ClientId::Codex);
         assert!(
-            !caps.pre_ask && !caps.post_exit_code && !caps.post_stderr && !caps.post_tool_failure
+            !caps.pre_ask
+                && !caps.post_outcome
+                && !caps.post_exit_code
+                && !caps.post_stderr
+                && !caps.post_tool_failure
         );
         assert!(CodexAdapter
             .normalize_hook_payload("PostToolUseFailure", &json!({}))

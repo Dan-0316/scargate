@@ -231,8 +231,13 @@ fn hash_header(hash: &mut Sha256, name: &str, size: u64) {
     hash.update(size.to_be_bytes());
 }
 
+// Bump when policy semantics change. Both caches use this fingerprint, while
+// the approved bundle digest depends only on file names and contents.
+const POLICY_CACHE_VERSION: &[u8] = b"scargate-policy-cache-v2";
+
 fn fingerprint(files: &[Entry]) -> String {
     let mut hash = Sha256::new();
+    hash.update(POLICY_CACHE_VERSION);
     for file in files {
         hash_header(&mut hash, &file.name, file.size);
         hash.update(file.modified.to_be_bytes());
@@ -407,8 +412,9 @@ fn verified_project(
         .map(sanitized_snapshot)
         .transpose()?
         .and_then(|(json, changed)| (!changed).then_some(json));
+    // A trust-only refresh must not associate an old policy with the new fingerprint.
     store.conn.execute(
-        "UPDATE trusted_projects SET fast_fingerprint=?1,policy_json=COALESCE(?2,policy_json)
+        "UPDATE trusted_projects SET fast_fingerprint=?1,policy_json=?2
          WHERE workspace_root=?3 AND bundle_sha256=?4",
         params![fast, cache, key, approved],
     )?;
@@ -674,6 +680,105 @@ mod tests {
     }
 
     #[test]
+    fn v1_global_cache_is_reparsed_even_when_metadata_is_unchanged() {
+        let global = tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let dir = global.path();
+        write(
+            dir,
+            "gates/a.json",
+            serde_json::to_vec(&gate("actual")).unwrap(),
+        );
+        let expected = global_policy(dir, &store).unwrap();
+        let mut old = Sha256::new();
+        old.update(path_text(dir).unwrap().as_bytes());
+        old.update(v1_fingerprint(dir));
+        store
+            .conn
+            .execute(
+                "UPDATE control_state SET value=json_set(value, '$.fast_fingerprint', ?1,
+             '$.policy.gates[0].id', 'stale') WHERE key='global_policy'",
+                [hex(old)],
+            )
+            .unwrap();
+        assert_eq!(global_policy(dir, &store).unwrap(), expected);
+        let writes = store.conn.total_changes();
+        assert_eq!(global_policy(dir, &store).unwrap(), expected);
+        assert_eq!(store.conn.total_changes(), writes);
+    }
+
+    fn v1_fingerprint(dir: &Path) -> String {
+        let mut hash = Sha256::new();
+        for file in scan(dir).unwrap() {
+            hash_header(&mut hash, &file.name, file.size);
+            hash.update(file.modified.to_be_bytes());
+        }
+        hex(hash)
+    }
+
+    #[test]
+    fn v1_project_cache_refresh_preserves_approval_and_interventions() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join(".scargate");
+        let mut store = Store::open_in_memory().unwrap();
+        let g = gate("approved");
+        write(&dir, "gates/a.json", serde_json::to_vec(&g).unwrap());
+        trust_project(&store, root.path()).unwrap();
+        let expected = verified_project(&store, root.path(), true).unwrap();
+        assert_eq!(expected.0, TrustStatus::Trusted);
+        let input = crate::db::InterventionInput {
+            gate: &g,
+            evaluation: &evaluation(&g),
+            playbook: None,
+            elapsed_us: 10,
+        };
+        let id = store
+            .record_event_and_intervention(
+                ClientId::Claude,
+                &event(EventKind::PreTool),
+                Some(input),
+            )
+            .unwrap()
+            .intervention_id
+            .unwrap();
+        let audit = store.get_intervention(id).unwrap().unwrap();
+        let approval = || {
+            store
+                .conn
+                .query_row(
+                    "SELECT bundle_sha256,trusted_at_ms FROM trusted_projects",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .unwrap()
+        };
+        let original = approval();
+        assert_eq!(original.0, PolicyFiles::read(&dir).unwrap().sha256());
+        for verify_first in [false, true] {
+            store
+                .conn
+                .execute(
+                    "UPDATE trusted_projects SET fast_fingerprint=?1,
+                 policy_json=json_set(policy_json, '$.gates[0].id', 'stale')",
+                    [v1_fingerprint(&dir)],
+                )
+                .unwrap();
+            if verify_first {
+                assert_eq!(
+                    verify_project_trust(&store, root.path()).unwrap(),
+                    TrustStatus::Trusted
+                );
+            }
+            assert_eq!(
+                verified_project(&store, root.path(), true).unwrap(),
+                expected
+            );
+            assert_eq!(approval(), original);
+            assert_eq!(store.get_intervention(id).unwrap().unwrap(), audit);
+        }
+    }
+
+    #[test]
     fn global_cache_uses_verified_bytes_and_refreshes_changed_sources() {
         let global = tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
@@ -862,7 +967,8 @@ mod tests {
         let caps = ClientCapabilities {
             client: ClientId::Claude,
             pre_ask: true,
-            post_exit_code: true,
+            post_outcome: true,
+            post_exit_code: false,
             post_stderr: true,
             post_tool_failure: true,
         };

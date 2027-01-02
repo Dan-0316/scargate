@@ -360,6 +360,7 @@ def test_codex_track_b_is_never_launched(tmp_path, monkeypatch):
     )
     rows = run_cli(monkeypatch, tmp_path, "codex", "--track", "B", "--arm", "all5")
     assert len(rows) == 15 and {r["task"] for r in rows} == {"B1", "B2", "N4"}
+    assert "post_outcome" in runner.GATED
     assert all(r["status"] == "capability_gated" and r["reason"] == runner.GATED for r in rows)
 
 
@@ -725,6 +726,7 @@ def test_merge_scorecards_and_report_strict_pairs(tmp_path, monkeypatch, capsys)
     for phrase in (
         "Wilson 95%",
         "capability-gated",
+        "post_outcome",
         "missing_hooks",
         "offline timing reference",
         "1 wins",

@@ -216,7 +216,7 @@ def test_codex_capability_boundary_and_unobserved_result(root, tmp_path):
     p = subprocess.run(
         [SCAR, "--state-dir", tmp_path, "validate", "--client", "codex"], capture_output=True, cwd=root
     )
-    assert p.returncode == 1 and b"post_exit_code" in p.stderr
+    assert p.returncode == 1 and b"post_outcome" in p.stderr
     profile = "codex", tmp_path
     submit(
         profile,

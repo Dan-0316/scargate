@@ -20,7 +20,8 @@ impl ClientAdapter for ClaudeAdapter {
         ClientCapabilities {
             client: self.id(),
             pre_ask: true,
-            post_exit_code: true,
+            post_outcome: true,
+            post_exit_code: false,
             post_stderr: true,
             post_tool_failure: true,
         }
@@ -35,6 +36,7 @@ pub(super) fn response_details(sources: [&Value; 2], event: &mut RuntimeEvent) {
     for src in sources {
         if nonempty(&src["error"]).is_some()
             || nonempty(&src["hiddenRunFailure"]).is_some()
+            || src["hiddenRunFailure"] == true
             || src["error"] == true
             || src["error"].is_object()
             || src["success"] == false
@@ -183,7 +185,12 @@ mod tests {
 
     #[test]
     fn hidden_failure_overrides_successful_pipeline_completion() {
-        for reason in ["tests", "other"] {
+        for (reason, expected) in [
+            (json!("tests"), Outcome::Fail),
+            (json!("other"), Outcome::Fail),
+            (json!(true), Outcome::Fail),
+            (json!(false), Outcome::Ok),
+        ] {
             let event = ClaudeAdapter
                 .normalize_hook_payload(
                     "PostToolUse",
@@ -191,7 +198,11 @@ mod tests {
                         "tool_response":{"interrupted":false,"hiddenRunFailure":reason}}),
                 )
                 .unwrap();
-            assert_eq!(event.outcome, Outcome::Fail);
+            assert_eq!(
+                (event.outcome, event.exit_code),
+                (expected, None),
+                "{reason}"
+            );
         }
     }
 
@@ -228,7 +239,13 @@ mod tests {
     fn full_hook_capabilities_and_bash_metadata() {
         let caps = ClaudeAdapter.capabilities();
         assert_eq!(caps.client, ClientId::Claude);
-        assert!(caps.pre_ask && caps.post_exit_code && caps.post_stderr && caps.post_tool_failure);
+        assert!(
+            caps.pre_ask
+                && caps.post_outcome
+                && !caps.post_exit_code
+                && caps.post_stderr
+                && caps.post_tool_failure
+        );
         let input = json!({"cwd":"repo","session_id":"abc","tool_name":"Bash",
             "tool_input":{"command":"sudo git push --force > .env"}});
         let pre = ClaudeAdapter

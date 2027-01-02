@@ -27,7 +27,7 @@ from traces import parse_claude_stream_json, parse_codex_jsonl, sum_usage
 ARMS = ("v0", "v1_clean_md", "v2_scar_deny", "v3_scar_recovery", "v4_md_plus_scar")
 CORE = (ARMS[1], ARMS[4])
 GUARDED = ARMS[2:]
-GATED = "codex lacks post_exit_code / post_tool_failure"
+GATED = "codex lacks post_outcome"
 
 
 def resolve_client_bin(client, explicit=None):

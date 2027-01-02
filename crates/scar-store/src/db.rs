@@ -706,6 +706,72 @@ mod tests {
     }
 
     #[test]
+    fn sql_history_includes_every_matching_post_result_and_keeps_transport_kinds() {
+        use scar_core::matcher::matches_event_spec;
+        use scar_core::schema::{EventSpec, TriState};
+        use serde_json::json;
+        let mut store = Store::open_in_memory().unwrap();
+        for (kind, outcome, raw) in [
+            (EventKind::PostToolFailure, Outcome::Fail, "pytest"),
+            (EventKind::PostTool, Outcome::Fail, "pytest | tail -5"),
+            (EventKind::PostTool, Outcome::Ok, "pytest"),
+            (EventKind::PostTool, Outcome::Unobserved, "pytest"),
+        ] {
+            let mut row = event(kind);
+            row.outcome = outcome;
+            row.raw_command = Some(raw.into());
+            store
+                .record_event_and_intervention(ClientId::Claude, &row, None)
+                .unwrap();
+        }
+        let all = store.load_recent_history("s", "/repo", 500).unwrap();
+        assert_eq!(all[0].kind, EventKind::PostToolFailure);
+        assert_eq!(all[1].kind, EventKind::PostTool);
+        let kinds: String = store
+            .conn
+            .query_row(
+                "SELECT group_concat(kind, ',' ORDER BY seq) FROM events",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kinds, "post_tool_failure,post_tool,post_tool,post_tool");
+        for (raw, expected) in [
+            (
+                json!({"kind":"post_tool","tool":"Bash","command_regex":"^pytest","outcome":"fail"}),
+                vec![1, 2],
+            ),
+            (
+                json!({"kind":"post_tool","tool":"shell","outcome":"ok"}),
+                vec![3],
+            ),
+            (json!({"kind":"post_tool"}), vec![1, 2, 3, 4]),
+            (json!({"kind":"post_tool_failure"}), vec![1]),
+        ] {
+            let spec: EventSpec = serde_json::from_value(raw.clone()).unwrap();
+            let mut g = gate("retry");
+            g.condition =
+                serde_json::from_value(json!({"type":"count", "event":raw, "threshold":1}))
+                    .unwrap();
+            let policy = Policy {
+                gates: vec![g],
+                playbooks: vec![],
+            };
+            let filtered = store
+                .load_policy_history("s", "/repo", 500, &policy)
+                .unwrap();
+            let matches = |rows: &[RuntimeEvent]| {
+                rows.iter()
+                    .filter(|row| matches_event_spec(&spec, row, None) == TriState::Matched)
+                    .map(|row| row.seq)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(matches(&filtered), expected, "{raw}");
+            assert_eq!(matches(&filtered), matches(&all));
+        }
+    }
+
+    #[test]
     fn sql_history_preserves_stateful_decisions_and_the_original_window() {
         use scar_core::engine::evaluate_policy;
         use scar_core::schema::ClientCapabilities;
@@ -713,12 +779,14 @@ mod tests {
         let caps = ClientCapabilities {
             client: ClientId::Claude,
             pre_ask: true,
-            post_exit_code: true,
+            post_outcome: true,
+            post_exit_code: false,
             post_stderr: true,
             post_tool_failure: true,
         };
         let mut store = Store::open_in_memory().unwrap();
         let success = json!({"kind":"post_tool","tool":"Bash","outcome":"ok"});
+        let failure = json!({"kind":"post_tool","tool":"Bash","outcome":"fail"});
         let edit = json!({"kind":"pre_tool","tool":"edit"});
         let reset = json!({"kind":"user_prompt_submit"});
         let current = event(EventKind::PreTool);
@@ -727,6 +795,7 @@ mod tests {
             (EventKind::PreTool, Outcome::Unobserved, "read", false),
             (EventKind::PreTool, Outcome::Blocked, "edit", false),
             (EventKind::PostToolFailure, Outcome::Fail, "shell", false),
+            (EventKind::PostTool, Outcome::Fail, "Bash", false),
             (EventKind::PreTool, Outcome::Unobserved, "shell", true),
             (
                 EventKind::UserPromptSubmit,
@@ -751,6 +820,12 @@ mod tests {
                 json!({"type":"count","event":edit,"threshold":1,"reset_event":reset}),
                 json!({"type":"forbid_until","arm_event":edit,"release_event":success}),
                 json!({"type":"sequence","events":[success,edit]}),
+                json!({"type":"count","event":failure,"threshold":2}),
+                json!({"type":"count","event":edit,"threshold":1,"reset_event":failure}),
+                json!({"type":"require_prior","event":success,"invalidate_on":failure}),
+                json!({"type":"forbid_until","arm_event":failure,"release_event":edit}),
+                json!({"type":"forbid_until","arm_event":edit,"release_event":failure}),
+                json!({"type":"sequence","events":[failure,failure]}),
             ] {
                 let mut rule = gate("push");
                 rule.condition = serde_json::from_value(condition.clone()).unwrap();

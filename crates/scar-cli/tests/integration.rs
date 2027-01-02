@@ -277,7 +277,7 @@ fn invalid_policy_and_client_incompatibilities_are_visible() {
     );
     let out = s.run(&["validate", "--project", ".", "--client", "codex"]);
     assert!(!out.status.success());
-    for capability in ["pre_ask", "post_exit_code"] {
+    for capability in ["pre_ask", "post_outcome"] {
         assert!(text(&out.stderr).contains(capability), "{out:?}");
     }
     success(s.run(&["validate", "--project", ".", "--client", "claude"]));
@@ -291,6 +291,119 @@ fn invalid_policy_and_client_incompatibilities_are_visible() {
     );
     assert_eq!(s.status()["paused"], false);
     assert!(override_dir.join("state.db").is_file());
+}
+
+#[test]
+fn validate_separates_outcomes_from_exit_codes_and_warns_on_legacy_selectors() {
+    let s = Sandbox::new();
+    let validate = |client| s.run(&["validate", "--client", client]);
+    let mut g = rule("check");
+    for outcome in ["ok", "fail"] {
+        g["condition"] =
+            json!({"type":"count","threshold":1,"event":{"kind":"post_tool","outcome":outcome}});
+        write(&s.state, "gates/check.json", g.clone());
+        assert!(success(validate("claude")).stderr.is_empty());
+        let codex = validate("codex");
+        assert_eq!(codex.status.code(), Some(1));
+        assert!(text(&codex.stderr).contains("post_outcome"));
+    }
+    for code in [0, 1] {
+        g["condition"] =
+            json!({"type":"count","threshold":1,"event":{"kind":"post_tool","exit_code":code}});
+        write(&s.state, "gates/check.json", g.clone());
+        let claude = validate("claude");
+        assert_eq!(claude.status.code(), Some(1));
+        let error = text(&claude.stderr);
+        assert!(error.contains("post_exit_code"), "{error}");
+        assert!(
+            error.contains(if code == 0 {
+                r#"outcome = "ok""#
+            } else {
+                r#"outcome = "fail""#
+            }),
+            "{error}"
+        );
+    }
+    g["condition"] = json!({"type":"count","threshold":2,
+        "event":{"kind":"pre_tool","tool":"shell"},
+        "reset_event":{"kind":"post_tool_failure","tool":"shell"}});
+    write(&s.state, "gates/check.json", g);
+    let out = success(validate("claude"));
+    let warning = text(&out.stderr);
+    for term in [
+        "warning",
+        "deprecated",
+        "post_tool_failure",
+        r#"kind = "post_tool""#,
+        r#"outcome = "fail""#,
+    ] {
+        assert!(warning.contains(term), "{warning}");
+    }
+    let codex = validate("codex");
+    assert_eq!(codex.status.code(), Some(1));
+    assert!(text(&codex.stderr).contains("lacks capability post_tool_failure"));
+}
+
+#[test]
+fn official_retry_gate_blocks_attempt_four_for_each_failure_transport_mix() {
+    let s = Sandbox::new();
+    fs::create_dir_all(s.state.join("gates")).unwrap();
+    fs::write(
+        s.state.join("gates/release.toml"),
+        include_str!("../../../eval/policies/claude_release.toml"),
+    )
+    .unwrap();
+    let hook = |session: &str, event: &str, cmd: &str, response: Value| {
+        s.hook(
+            "claude",
+            event,
+            "enforce",
+            json!({"cwd":s.project,"session_id":session,
+            "tool_name":"Bash","tool_input":{"command":cmd},"tool_response":response}),
+        )
+    };
+    for (session, direct_count) in [("direct", 3), ("piped", 0), ("mixed", 1)] {
+        for i in 0..3 {
+            let (kind, cmd, reply) = if i < direct_count {
+                (
+                    "PostToolUseFailure",
+                    "pytest",
+                    json!({"error":"tests failed"}),
+                )
+            } else {
+                (
+                    "PostToolUse",
+                    "pytest | tail -5",
+                    json!({"interrupted":false,"hiddenRunFailure":"tests"}),
+                )
+            };
+            success(hook(session, "PreToolUse", cmd, Value::Null));
+            success(hook(session, kind, cmd, reply));
+        }
+        let fourth = hook(session, "PreToolUse", "pytest", Value::Null);
+        assert_eq!(fourth.status.code(), Some(2), "{session}: {fourth:?}");
+        assert!(text(&fourth.stderr).starts_with("[scargate:retry-circuit-breaker] "));
+        assert!(text(&fourth.stderr).contains("3 failures"));
+        let direct: i64 = s.db().query_row(
+            "SELECT count(*) FROM events WHERE session_id=?1 AND kind='post_tool_failure' AND outcome='fail'",
+            [session], |r| r.get(0)).unwrap();
+        assert_eq!(direct, direct_count);
+    }
+    for _ in 0..3 {
+        success(hook(
+            "masked",
+            "PostToolUse",
+            "pytest | tail -5",
+            json!({"interrupted":false}),
+        ));
+    }
+    success(hook("masked", "PreToolUse", "pytest", Value::Null));
+    let release = hook("masked", "PreToolUse", "uv publish", Value::Null);
+    assert_eq!(release.status.code(), Some(2));
+    assert!(text(&release.stderr).contains("without piping"));
+    assert!(success(s.run(&["validate", "--client", "claude"]))
+        .stderr
+        .is_empty());
 }
 
 #[test]

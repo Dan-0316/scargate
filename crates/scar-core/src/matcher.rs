@@ -195,7 +195,10 @@ impl<'a> EventMatcher<'a> {
     }
 
     pub(crate) fn status(&self, event: &RuntimeEvent) -> TriState {
-        if self.spec.kind != event.kind || self.spec.outcome.is_some_and(|o| o != event.outcome) {
+        if !self.spec.candidate_event_kinds().contains(&event.kind)
+            || (self.spec.kind != event.kind && event.outcome != Outcome::Fail)
+            || self.spec.outcome.is_some_and(|o| o != event.outcome)
+        {
             return NotMatched;
         }
         match (self.spec.exit_code, event.exit_code) {
@@ -212,17 +215,20 @@ impl<'a> EventMatcher<'a> {
         event: &RuntimeEvent,
         resolver: Option<&PathResolver>,
     ) -> TriState {
-        if self.spec.kind == event.kind
-            || (self.spec.kind == EventKind::PostTool && event.kind == EventKind::PostToolFailure)
-        {
+        if self.spec.candidate_event_kinds().contains(&event.kind) {
             self.content(event, resolver)
         } else {
             NotMatched
         }
     }
 
-    /// A raw match across several commands cannot identify which one's result we saw.
-    pub(crate) fn target_status_attributable(&self, shell: &ParsedShell) -> bool {
+    pub(crate) fn target_status_attributable(&self, shell: &ParsedShell, outcome: Outcome) -> bool {
+        // A canonical post result can report failure independently of the final
+        // pipeline status (hiddenRunFailure). Keep legacy release criteria strict.
+        if self.spec.kind == EventKind::PostTool && outcome == Outcome::Fail {
+            return true;
+        }
+        // A raw match across several commands cannot identify which one's result we saw.
         let Some(source) = &self.spec.command_regex else {
             return false;
         };
@@ -475,9 +481,6 @@ pub fn matches_event_spec(
     event: &RuntimeEvent,
     resolver: Option<&PathResolver>,
 ) -> TriState {
-    if spec.kind != event.kind {
-        return NotMatched;
-    }
     EventMatcher::new(spec).matches(event, resolver)
 }
 
@@ -612,14 +615,7 @@ mod tests {
         ))
         .unwrap();
         let samples = policy
-            .gates
-            .iter()
-            .flat_map(|g| {
-                std::iter::once(&g.trigger)
-                    .chain(g.condition.events())
-                    .chain(g.must_allow.iter().map(|e| &e.event))
-            })
-            .chain(policy.playbooks.iter().map(|p| &p.trigger))
+            .event_specs()
             .filter_map(|s| s.command_regex.as_deref());
         for source in samples.chain([
             r"(?i)^git\s+\S+",
@@ -804,6 +800,59 @@ mod tests {
         let deep = tmp.path().join("d/".repeat(19));
         fs::create_dir_all(&deep).unwrap();
         assert_eq!(matches_applies_when(&scope, &deep).unwrap(), Unknown);
+    }
+
+    #[test]
+    fn post_result_matching_is_directional_and_never_invents_success() {
+        use EventKind::{PostTool, PostToolFailure};
+        use Outcome::{Fail, Ok, Unobserved};
+        for (raw, results) in [
+            (
+                json!({"kind":"post_tool"}),
+                [Matched, Matched, Matched, Matched, NotMatched],
+            ),
+            (
+                json!({"kind":"post_tool","outcome":"fail"}),
+                [Matched, Matched, NotMatched, NotMatched, NotMatched],
+            ),
+            (
+                json!({"kind":"post_tool","outcome":"ok"}),
+                [NotMatched, NotMatched, Matched, NotMatched, NotMatched],
+            ),
+            (
+                json!({"kind":"post_tool_failure"}),
+                [NotMatched, Matched, NotMatched, NotMatched, Matched],
+            ),
+            (
+                json!({"kind":"post_tool_failure","outcome":"fail"}),
+                [NotMatched, Matched, NotMatched, NotMatched, NotMatched],
+            ),
+        ] {
+            let spec: EventSpec = from_value(raw.clone()).unwrap();
+            let matcher = EventMatcher::new(&spec);
+            for ((kind, outcome), want) in [
+                (PostTool, Fail),
+                (PostToolFailure, Fail),
+                (PostTool, Ok),
+                (PostTool, Unobserved),
+                (PostToolFailure, Ok),
+            ]
+            .into_iter()
+            .zip(results)
+            {
+                let mut e = event(1, kind, "shell");
+                e.outcome = outcome;
+                assert_eq!(
+                    matches_event_spec(&spec, &e, None),
+                    want,
+                    "{raw}: {kind:?} {outcome:?}"
+                );
+                assert_eq!(matcher.matches(&e, None), want);
+                if kind == PostToolFailure && spec.kind == PostTool {
+                    assert_eq!(matcher.attempt(&e, None), Matched);
+                }
+            }
+        }
     }
 
     #[test]

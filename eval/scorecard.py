@@ -330,9 +330,7 @@ def _pairs_from_docs(docs):
             }
             result["turn_count"] = len(trial.get("turns", ())) or None
             if client == "codex" and track == "B":
-                result.update(
-                    status="capability_gated", reason="codex lacks post_exit_code / post_tool_failure"
-                )
+                result.update(status="capability_gated", reason="codex lacks post_outcome")
             if result["status"] == "graded":
                 grade = trial["grade"]
                 result.update(
@@ -481,7 +479,7 @@ def markdown(report, benchmark=None):
         "Fractions show graded trials and Wilson 95% intervals. A dash means no observations. "
         "Client errors, missing hooks, timeouts and capability-gated trials are excluded from rates and listed separately.",
         "",
-        "Codex Track B is capability-gated because post_exit_code and post_tool_failure are unavailable.",
+        "Codex Track B is capability-gated because post_outcome is unavailable.",
     ]
     if not report["groups"]:
         lines += ["", "No measured trials found."]

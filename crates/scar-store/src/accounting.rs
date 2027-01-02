@@ -3,10 +3,10 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
-use scar_core::engine::is_valid_evidence;
-use scar_core::matcher::{matches_event_spec, RuntimeEvent};
+use scar_core::engine::matches_recovery;
+use scar_core::matcher::RuntimeEvent;
 use scar_core::playbook::PlaybookStats;
-use scar_core::schema::{EventSpec, Playbook, TriState};
+use scar_core::schema::{EventSpec, Playbook};
 use serde::{Deserialize, Serialize};
 
 use crate::{Store, StoreError};
@@ -135,11 +135,8 @@ impl Turn {
     }
 
     fn check_evidence(&mut self, event: &RuntimeEvent, results: &mut [Recovery]) {
-        if !is_valid_evidence(event) {
-            return;
-        }
         self.checks.retain(|_, pending| {
-            if matches_event_spec(&pending.spec, event, None) != TriState::Matched {
+            if !matches_recovery(&pending.spec, event) {
                 return true;
             }
             for &i in &pending.indices {
@@ -201,7 +198,7 @@ pub fn evaluate_turn_recoveries(
             ) {
                 turn.blocks_before_last_action = results.len();
             }
-            if outcome == "ok" && !turn.checks.is_empty() {
+            if matches!(outcome.as_str(), "ok" | "fail") && !turn.checks.is_empty() {
                 let event = serde_json::from_str(&row.get::<_, String>(2)?)?;
                 turn.check_evidence(&event, &mut results);
             }
@@ -368,6 +365,38 @@ mod tests {
             gate_accounting(&store, "check", &original, 2).unwrap(),
             accounting
         );
+    }
+
+    #[test]
+    fn explicit_failure_recovery_matches_both_transports_but_legacy_stays_exact() {
+        for (kind, raw) in [
+            (EventKind::PostToolFailure, "pytest"),
+            (EventKind::PostTool, "pytest | tail"),
+        ] {
+            let mut store = Store::open_in_memory().unwrap();
+            let mut g = gate("guard");
+            let mut p = book("repair");
+            g.resolved_by = Some(
+                from_value(json!({"kind":"post_tool","outcome":"fail","command_regex":"^pytest"}))
+                    .unwrap(),
+            );
+            p.resolved_by = Some(
+                from_value(
+                    json!({"kind":"post_tool_failure","outcome":"fail","command_regex":"^pytest"}),
+                )
+                .unwrap(),
+            );
+            block(&mut store, &g, None);
+            block(&mut store, &g, Some(&p));
+            record(&mut store, &post("pytest | tail", Outcome::Ok));
+            assert!(recoveries(&store).iter().all(|r| !r.verified));
+            let mut failure = post(raw, Outcome::Fail);
+            failure.kind = kind;
+            record(&mut store, &failure);
+            let results = recoveries(&store);
+            assert!(results[0].verified, "{kind:?}");
+            assert_eq!(results[1].verified, kind == EventKind::PostToolFailure);
+        }
     }
 
     #[test]

@@ -538,6 +538,16 @@ fn execute(cli: Cli, start: Instant) -> Result<ExitCode> {
         Action::Validate { project, client } => {
             let (global, local) = policy_files(&state, project.as_deref())?;
             let policy = combined(&global, &local)?;
+            if policy
+                .event_specs()
+                .any(|spec| spec.kind == EventKind::PostToolFailure)
+            {
+                eprintln!(
+                    "warning: kind = \"post_tool_failure\" is deprecated and matches only direct failure callbacks. \
+                     Use kind = \"post_tool\", outcome = \"fail\" to include failures reported by PostToolUse. \
+                     Review reset, release and exception rules before widening them."
+                );
+            }
             let mut incompatible = false;
             for c in clients(client) {
                 for issue in compatibility(&policy, c) {
