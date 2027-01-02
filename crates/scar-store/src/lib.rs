@@ -55,6 +55,7 @@ mod fixtures {
             tool: Some("shell".into()),
             additional_tools: vec![],
             raw_command: Some("git push".into()),
+            dialect: Default::default(),
             parsed_shell: None,
             write_targets: vec![],
             parse_ok: true,

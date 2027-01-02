@@ -10,7 +10,7 @@ use scar_core::matcher::{canonical_tool, RuntimeEvent};
 use scar_core::patch::{extract_edit_targets, is_patch_heredoc, parse_apply_patch};
 use scar_core::schema::{ClientCapabilities, ClientId, Decision, EventKind, Outcome};
 use scar_core::sha256_hex;
-use scar_core::shell::parse_shell;
+use scar_core::shell::{parse_shell_with_dialect, ShellDialect};
 use serde_json::{json, Value};
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -457,6 +457,7 @@ fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEve
         tool: tool_name.map(canonical_tool),
         additional_tools: Vec::new(),
         raw_command: None,
+        dialect: ShellDialect::Unknown,
         parsed_shell: None,
         write_targets: Vec::new(),
         parse_ok: true,
@@ -471,10 +472,14 @@ fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEve
         Some("exec" | "code_mode") if client == ClientId::Codex => {
             codex::code_mode(input, &mut event)
         }
-        Some("shell") => match command_text(input) {
-            Some(cmd) if !cmd.trim().is_empty() => add_command(&mut event, &cmd),
-            _ => event.parse_error = Some("missing or invalid shell command".into()),
-        },
+        Some("shell") => {
+            let tool = tool_name.unwrap();
+            event.dialect = ShellDialect::from_program(tool.strip_prefix("tools.").unwrap_or(tool));
+            match command_text(input, &mut event.dialect) {
+                Some(cmd) if !cmd.trim().is_empty() => add_command(&mut event, &cmd),
+                _ => event.parse_error = Some("missing or invalid shell command".into()),
+            }
+        }
         Some("edit" | "write") => {
             event.tool = Some("edit".into());
             let targets = extract_edit_targets(tool_name.unwrap(), input);
@@ -512,7 +517,7 @@ fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEve
 
 // argv is already tokenized. Quote each argument so a nested -c payload stays
 // one word and literal metacharacters do not become new commands.
-fn command_text(input: &Value) -> Option<String> {
+fn command_text(input: &Value, dialect: &mut ShellDialect) -> Option<String> {
     let cmd = input
         .get("cmd")
         .or_else(|| input.get("command"))
@@ -520,8 +525,18 @@ fn command_text(input: &Value) -> Option<String> {
     if let Some(s) = cmd.as_str() {
         return Some(s.to_owned());
     }
+    let argv = cmd.as_array()?;
+    let wrapper = ShellDialect::from_program(argv.first()?.as_str()?);
+    if wrapper != ShellDialect::Unknown {
+        *dialect = wrapper;
+    }
+    let escape = if *dialect == ShellDialect::PowerShell {
+        "''"
+    } else {
+        "'\\''"
+    };
     let mut command = String::new();
-    for part in cmd.as_array()? {
+    for part in argv {
         let arg = part.as_str()?;
         if !command.is_empty() {
             command.push(' ');
@@ -534,7 +549,7 @@ fn command_text(input: &Value) -> Option<String> {
             command.push_str(arg);
         } else {
             command.push('\'');
-            command.push_str(&arg.replace('\'', "'\\''"));
+            command.push_str(&arg.replace('\'', escape));
             command.push('\'');
         }
     }
@@ -544,7 +559,7 @@ fn command_text(input: &Value) -> Option<String> {
 fn add_command(event: &mut RuntimeEvent, cmd: &str) {
     let mut parsed = if is_patch_heredoc(cmd) {
         let patch = parse_apply_patch(cmd);
-        let mut shell = parse_shell("apply_patch");
+        let mut shell = parse_shell_with_dialect("apply_patch", event.dialect);
         shell.parse_ok = patch.parse_ok;
         shell.parse_error = patch.parse_error;
         shell.segments[0].write_targets = patch.paths;
@@ -553,7 +568,7 @@ fn add_command(event: &mut RuntimeEvent, cmd: &str) {
         }
         shell
     } else {
-        parse_shell(cmd)
+        parse_shell_with_dialect(cmd, event.dialect)
     };
     if event.parse_error.is_none() {
         event.parse_error = parsed.parse_error.clone();

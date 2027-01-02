@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::path::{marker_key, CanonicalPath, PathError, PathMatcher, PathResolver};
 use crate::schema::TriState::{Matched, NotMatched, Unknown};
 use crate::schema::{AppliesWhen, EventKind, EventSpec, Outcome, TriState};
-use crate::shell::{parse_shell, ParsedShell};
+use crate::shell::{parse_shell_with_dialect, CommandSegment, ParsedShell, ShellDialect};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeEvent {
@@ -30,6 +30,8 @@ pub struct RuntimeEvent {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_tools: Vec<String>,
     pub raw_command: Option<String>,
+    #[serde(default)]
+    pub dialect: ShellDialect,
     pub parsed_shell: Option<ParsedShell>,
     pub write_targets: Vec<String>,
     pub parse_ok: bool,
@@ -44,7 +46,8 @@ pub struct RuntimeEvent {
 pub fn canonical_tool(name: &str) -> String {
     let name = name.to_ascii_lowercase();
     match name.strip_prefix("tools.").unwrap_or(&name) {
-        "bash" | "sh" | "powershell" | "pwsh" | "exec_command" | "shell_command" => "shell".into(),
+        "bash" | "sh" | "powershell" | "pwsh" | "cmd" | "shell" | "exec_command"
+        | "shell_command" => "shell".into(),
         "apply_patch" | "multiedit" | "notebookedit" => "edit".into(),
         "read_file" => "read".into(),
         "write_file" => "write".into(),
@@ -64,7 +67,8 @@ impl RuntimeEvent {
             return Some(Cow::Borrowed(parsed));
         }
         let raw = self.raw_command.as_deref()?;
-        (canonical_tool(self.tool.as_deref()?) == "shell").then(|| Cow::Owned(parse_shell(raw)))
+        (canonical_tool(self.tool.as_deref()?) == "shell")
+            .then(|| Cow::Owned(parse_shell_with_dialect(raw, self.dialect)))
     }
 }
 
@@ -215,6 +219,20 @@ impl<'a> EventMatcher<'a> {
         } else {
             NotMatched
         }
+    }
+
+    /// A raw match across several commands cannot identify which one's result we saw.
+    pub(crate) fn target_status_attributable(&self, shell: &ParsedShell) -> bool {
+        let Some(source) = &self.spec.command_regex else {
+            return false;
+        };
+        let pattern = self.command.get_or_init(|| CommandPattern::new(source));
+        shell
+            .segments
+            .iter()
+            .rev()
+            .find(|s| pattern.matches_segment(s) == Some(true))
+            .is_some_and(|s| s.status_attributable)
     }
 
     fn content(&self, event: &RuntimeEvent, resolver: Option<&PathResolver>) -> TriState {
@@ -415,6 +433,15 @@ impl<'a> CommandPattern<'a> {
         })
     }
 
+    fn matches_segment(&self, segment: &CommandSegment) -> Option<bool> {
+        let mut text = segment.program.clone();
+        for arg in &segment.args {
+            text.push(' ');
+            text.push_str(arg);
+        }
+        self.test(&text, false)
+    }
+
     fn matches(&self, raw: Option<&str>, shell: Option<&ParsedShell>, whole: bool) -> Option<bool> {
         if let Some(raw) = raw {
             if whole {
@@ -426,12 +453,7 @@ impl<'a> CommandPattern<'a> {
         }
         let segments = shell.map_or(&[][..], |s| s.segments.as_slice());
         for segment in segments {
-            let mut text = segment.program.clone();
-            for arg in &segment.args {
-                text.push(' ');
-                text.push_str(arg);
-            }
-            let matched = self.test(&text, false)?;
+            let matched = self.matches_segment(segment)?;
             if matched != whole {
                 return Some(matched);
             }
@@ -466,6 +488,7 @@ pub(crate) mod fixtures {
             tool: (!tool.is_empty()).then(|| canonical_tool(tool)),
             additional_tools: vec![],
             raw_command: None,
+            dialect: ShellDialect::Unknown,
             parsed_shell: None,
             write_targets: Vec::new(),
             parse_ok: true,
@@ -479,7 +502,7 @@ pub(crate) mod fixtures {
     }
 
     pub fn shell(seq: u64, command: &str) -> RuntimeEvent {
-        let parsed = parse_shell(command);
+        let parsed = crate::shell::parse_shell(command);
         RuntimeEvent {
             raw_command: Some(command.into()),
             write_targets: parsed
@@ -653,6 +676,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn replay_preserves_dialect_and_accepts_legacy_shell_rows() {
+        let mut legacy = to_value(shell(5, "pytest\necho ok")).unwrap();
+        legacy.as_object_mut().unwrap().remove("dialect");
+        let parsed = &mut legacy["parsed_shell"];
+        parsed.as_object_mut().unwrap().remove("dialect");
+        parsed["has_compound_or_semi"] = false.into();
+        for segment in parsed["segments"].as_array_mut().unwrap() {
+            segment
+                .as_object_mut()
+                .unwrap()
+                .remove("status_attributable");
+        }
+        let old: RuntimeEvent = from_value(legacy.clone()).unwrap();
+        assert!(!crate::engine::is_valid_evidence(&old));
+        let roundtrip = to_value(&old).unwrap();
+        assert_eq!(roundtrip["dialect"], "unknown");
+        assert_eq!(roundtrip["parsed_shell"]["dialect"], "unknown");
+
+        legacy["dialect"] = "power_shell".into();
+        legacy["parsed_shell"] = json!(null);
+        legacy["raw_command"] = "& 'rm' 'don''t.txt'".into();
+        let event: RuntimeEvent = from_value(legacy).unwrap();
+        assert_eq!(
+            event.shell().unwrap().segments[0].write_targets,
+            ["don't.txt"]
+        );
     }
 
     #[test]

@@ -4,6 +4,28 @@ use serde::{Deserialize, Serialize};
 
 const MAX_CHARS: usize = 65_536;
 const MAX_SHELL_DEPTH: usize = 4;
+const MAX_GROUP_DEPTH: usize = 24;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellDialect {
+    Bash,
+    PowerShell,
+    Cmd,
+    #[default]
+    Unknown,
+}
+
+impl ShellDialect {
+    pub fn from_program(program: &str) -> Self {
+        match basename(program).as_str() {
+            "bash" | "sh" => Self::Bash,
+            "powershell" | "pwsh" => Self::PowerShell,
+            "cmd" => Self::Cmd,
+            _ => Self::Unknown,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,10 +54,21 @@ pub struct CommandSegment {
     pub redirections: Vec<Redirection>,
     pub write_targets: Vec<String>,
     pub is_nested: bool,
+    /// A successful shell result proves this command ran and succeeded.
+    #[serde(default)]
+    pub status_attributable: bool,
+}
+
+fn mask_status(segments: &mut [CommandSegment]) {
+    for segment in segments {
+        segment.status_attributable = false;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedShell {
+    #[serde(default)]
+    pub dialect: ShellDialect,
     pub parse_ok: bool,
     pub parse_error: Option<String>,
     pub segments: Vec<CommandSegment>,
@@ -45,9 +78,16 @@ pub struct ParsedShell {
     pub primary_signature: String,
 }
 
-pub fn parse_shell(mut raw: &str) -> ParsedShell {
-    let mut parser = Parser::default();
-    let segments = if raw.chars().nth(MAX_CHARS).is_some() {
+pub fn parse_shell(raw: &str) -> ParsedShell {
+    parse_shell_with_dialect(raw, ShellDialect::Unknown)
+}
+
+pub fn parse_shell_with_dialect(mut raw: &str, dialect: ShellDialect) -> ParsedShell {
+    let mut parser = Parser {
+        dialect,
+        ..Parser::default()
+    };
+    let mut segments = if raw.chars().nth(MAX_CHARS).is_some() {
         parser.error = Some("shell input exceeds 65536 characters");
         Vec::new()
     } else if raw.contains('\0') {
@@ -56,8 +96,12 @@ pub fn parse_shell(mut raw: &str) -> ParsedShell {
     } else {
         parser.list(&mut raw, None, 0)
     };
+    if parser.error.is_some() {
+        mask_status(&mut segments);
+    }
     let first = segments.iter().find(|s| !s.program.is_empty());
     ParsedShell {
+        dialect,
         parse_ok: parser.error.is_none(),
         parse_error: parser.error.map(str::to_owned),
         has_compound_or_semi: parser.compound,
@@ -111,6 +155,7 @@ fn inline_script(cmd: &CommandSegment) -> bool {
 
 #[derive(Default)]
 struct Parser {
+    dialect: ShellDialect,
     error: Option<&'static str>,
     compound: bool,
     shell_depth: usize,
@@ -179,6 +224,91 @@ fn take_char(s: &mut &str) -> char {
     c
 }
 
+// Octal and hex escapes supply bytes, which can form a single UTF-8 character together.
+fn ansi_c_quote(s: &mut &str) -> Result<String, &'static str> {
+    *s = &s[2..];
+    let mut bytes = Vec::new();
+    while let Some(i) = s.find(['\'', '\\']) {
+        bytes.extend_from_slice(&s.as_bytes()[..i]);
+        *s = &s[i..];
+        if take_char(s) == '\'' {
+            if bytes.contains(&0) {
+                return Err("NUL in ANSI-C quote");
+            }
+            return String::from_utf8(bytes).map_err(|_| "invalid UTF-8 in ANSI-C quote");
+        }
+        if s.is_empty() {
+            break;
+        }
+        let escape = take_char(s);
+        let byte = match escape {
+            '\'' | '"' | '\\' | '?' => escape as u8,
+            'a' => 7,
+            'b' => 8,
+            'e' | 'E' => 27,
+            'f' => 12,
+            'n' => b'\n',
+            'r' => b'\r',
+            't' => b'\t',
+            'v' => 11,
+            '0'..='7' => {
+                let mut n = escape as u8 - b'0';
+                for _ in 0..2 {
+                    if !matches!(s.as_bytes().first(), Some(b'0'..=b'7')) {
+                        break;
+                    }
+                    n = (n << 3) | (take_char(s) as u8 - b'0');
+                }
+                n
+            }
+            'x' | 'u' | 'U' => {
+                let width = match escape {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                let digits = s
+                    .bytes()
+                    .take(width)
+                    .take_while(u8::is_ascii_hexdigit)
+                    .count();
+                if digits == 0 || (escape != 'x' && digits != width) {
+                    return Err("incomplete hex or Unicode escape");
+                }
+                let n = u32::from_str_radix(&s[..digits], 16).unwrap();
+                *s = &s[digits..];
+                if escape != 'x' {
+                    let c = char::from_u32(n).ok_or("invalid Unicode scalar in ANSI-C quote")?;
+                    bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                    continue;
+                }
+                n as u8
+            }
+            // Git Bash can disagree on the quote boundary between -c and stdin.
+            'c' if s.starts_with(['\\', '\'']) => {
+                return Err("ambiguous control escape in ANSI-C quote");
+            }
+            'c' => {
+                if s.is_empty() || !s.as_bytes()[0].is_ascii() {
+                    return Err("invalid control escape in ANSI-C quote");
+                }
+                match take_char(s) {
+                    '?' => 127,
+                    c => c as u8 & 0x1f,
+                }
+            }
+            other => {
+                bytes.push(b'\\');
+                bytes.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes());
+                continue;
+            }
+        };
+        bytes.push(byte);
+    }
+    *s = "";
+    Err("unclosed ANSI-C quote")
+}
+
 fn windows_path(prefix: &str, rest: &str) -> bool {
     let path = if prefix.starts_with('-') {
         prefix.split_once(':').map_or(prefix, |(_, p)| p)
@@ -193,7 +323,7 @@ fn windows_path(prefix: &str, rest: &str) -> bool {
 impl Parser {
     fn list(&mut self, s: &mut &str, end: Option<char>, depth: usize) -> Vec<CommandSegment> {
         use Connector::*;
-        if depth > 24 {
+        if depth > MAX_GROUP_DEPTH {
             self.error = Some("shell group nesting limit exceeded");
             *s = "";
             return Vec::new();
@@ -201,6 +331,7 @@ impl Parser {
         let mut segments = Vec::new();
         let mut cmd = Command::default();
         let mut previous = None;
+        let mut masked_until = 0;
         loop {
             *s = s.trim_start_matches([' ', '\t', '\r']);
             if let Some(rest) = continuation(s) {
@@ -212,16 +343,33 @@ impl Parser {
             }
             let closing = end.is_some_and(|c| s.starts_with(c)) && !cmd.file_call;
             let next = connector(s);
+            if self.dialect == ShellDialect::PowerShell
+                && next == Some((Amp, 1))
+                && cmd.raw.is_empty()
+                && cmd.children.is_empty()
+            {
+                cmd.raw.push("&".into());
+                *s = &s[1..];
+                continue;
+            }
             if closing || s.is_empty() || next.is_some() {
                 if cmd.file_call {
                     self.error.get_or_insert("unclosed file method call");
                 }
                 if !cmd.raw.is_empty() || !cmd.children.is_empty() {
-                    // A trailing '&' backgrounds even a single command.
-                    self.compound |= matches!(previous, Some(Or | Semi | Pipe | Amp))
-                        || matches!(next, Some((Amp, _)));
-                    previous = next.map(|(op, _)| op);
-                    self.emit(std::mem::take(&mut cmd), previous, depth, &mut segments);
+                    let start = segments.len();
+                    let after = next.map(|(op, _)| op);
+                    self.emit(std::mem::take(&mut cmd), after, depth, &mut segments);
+                    // Success proves an && chain. A new command after a separator
+                    // masks the preceding list, but trailing blank lines do not.
+                    if matches!(previous, Some(Or | Pipe)) || after == Some(Amp) {
+                        self.compound = true;
+                        masked_until = segments.len();
+                    } else if matches!(previous, Some(Semi | Newline | Amp)) {
+                        self.compound = true;
+                        masked_until = start;
+                    }
+                    previous = after;
                 } else if matches!(next, Some((And | Or | Pipe, _))) {
                     self.error.get_or_insert("missing command before connector");
                 }
@@ -275,7 +423,77 @@ impl Parser {
             }
             cmd.raw.push(start[..start.len() - s.len()].to_owned());
         }
+        mask_status(&mut segments[..masked_until]);
         segments
+    }
+
+    fn expansion(&mut self, s: &mut &str, depth: usize, cmd: &mut Command) {
+        if s.starts_with("$((")
+            && matches!(self.dialect, ShellDialect::Bash | ShellDialect::Unknown)
+        {
+            self.arithmetic(s, depth, cmd);
+            return;
+        }
+        let mut children = if let Some(rest) = s.strip_prefix("$(") {
+            *s = rest;
+            self.list(s, Some(')'), depth)
+        } else if let Some((mut script, rest)) = s[1..].split_once('`') {
+            *s = rest;
+            self.list(&mut script, None, depth)
+        } else {
+            self.error.get_or_insert("unclosed command substitution");
+            *s = "";
+            return;
+        };
+        // The consuming command can succeed even if its substitution failed.
+        mask_status(&mut children);
+        cmd.children.extend(children);
+    }
+
+    fn arithmetic(&mut self, s: &mut &str, depth: usize, cmd: &mut Command) {
+        if depth > MAX_GROUP_DEPTH {
+            self.error
+                .get_or_insert("arithmetic nesting limit exceeded");
+            *s = "";
+            return;
+        }
+        let subshell_start = &s[2..];
+        let saved_children = cmd.children.len();
+        *s = &s[3..];
+        let mut parens = 0;
+        let mut quote = None;
+        while !s.is_empty() {
+            if quote.is_none() && parens == 0 && s.starts_with("))") {
+                *s = &s[2..];
+                return;
+            }
+            // Bash performs substitutions even inside single quotes in arithmetic.
+            if s.starts_with("$(") || s.starts_with('`') {
+                self.expansion(s, depth + 1, cmd);
+                continue;
+            }
+            match take_char(s) {
+                '\\' if !s.is_empty() => {
+                    take_char(s);
+                }
+                c if quote == Some(c) => quote = None,
+                _ if quote.is_some() => {}
+                c @ ('\'' | '"') => quote = Some(c),
+                '(' => parens += 1,
+                ')' if parens > 0 => parens -= 1,
+                ')' => {
+                    // A lone ')' closes a subshell inside $(...), not arithmetic.
+                    cmd.children.truncate(saved_children);
+                    *s = subshell_start;
+                    let mut children = self.list(s, Some(')'), depth);
+                    mask_status(&mut children);
+                    cmd.children.extend(children);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.error.get_or_insert("unclosed arithmetic expansion");
     }
 
     fn word(&mut self, s: &mut &str, end: Option<char>, depth: usize, cmd: &mut Command) -> Word {
@@ -288,6 +506,23 @@ impl Parser {
             if quote.is_none() {
                 if " \t\r\n;&|<>()".contains(c) || (cmd.file_call && c == ',') {
                     break;
+                }
+                if c == '$' && matches!(self.dialect, ShellDialect::Bash | ShellDialect::Unknown) {
+                    // The second dollar in Bash's PID parameter cannot start a quote.
+                    if let Some(rest) = s.strip_prefix("$$") {
+                        value.push_str("$$");
+                        *s = rest;
+                        continue;
+                    }
+                    if s.starts_with("$'") {
+                        match ansi_c_quote(s) {
+                            Ok(text) => value.push_str(&text),
+                            Err(reason) => {
+                                self.error.get_or_insert(reason);
+                            }
+                        }
+                        continue;
+                    }
                 }
                 // A compact PowerShell block can touch both the alias and its last argument.
                 match c {
@@ -303,7 +538,13 @@ impl Parser {
                     _ => {}
                 }
             }
-            if quote == Some(c) {
+            if quote == Some('\'')
+                && self.dialect == ShellDialect::PowerShell
+                && s.starts_with("''")
+            {
+                value.push('\'');
+                *s = &s[2..];
+            } else if quote == Some(c) {
                 quote = None;
                 *s = &s[1..];
             } else if quote.is_none() && matches!(c, '\'' | '"') {
@@ -319,14 +560,7 @@ impl Parser {
                     && s[1..].contains('`')
             {
                 let start = *s;
-                if c == '$' {
-                    *s = &s[2..];
-                    cmd.children.extend(self.list(s, Some(')'), depth + 1));
-                } else {
-                    let (mut script, rest) = s[1..].split_once('`').unwrap();
-                    cmd.children.extend(self.list(&mut script, None, depth + 1));
-                    *s = rest;
-                }
+                self.expansion(s, depth + 1, cmd);
                 let offset = value.len();
                 value.push_str(&start[..start.len() - s.len()]);
                 expansions.push(offset..value.len());
@@ -366,6 +600,7 @@ impl Parser {
         depth: usize,
         out: &mut Vec<CommandSegment>,
     ) {
+        let negated = cmd.words.first().is_some_and(|w| w.text == "!");
         let (program, args) = self.unwrap(cmd.words, depth);
         let mut targets: Vec<_> = cmd
             .redirects
@@ -387,9 +622,12 @@ impl Parser {
                 self.error.get_or_insert("nested shell depth exceeds 4");
             }
             Ok(Some(script)) => {
+                let outer = self.dialect;
+                self.dialect = ShellDialect::from_program(&program);
                 self.shell_depth += 1;
                 out.extend(self.list(&mut script.as_str(), None, depth + 1));
                 self.shell_depth -= 1;
+                self.dialect = outer;
             }
             Ok(None) => {}
         }
@@ -412,9 +650,13 @@ impl Parser {
                 redirections: cmd.redirects,
                 write_targets: targets,
                 is_nested: depth != 0,
+                status_attributable: true,
             });
         }
         out.extend(cmd.children);
+        if negated {
+            mask_status(&mut out[start..]);
+        }
     }
 
     fn unwrap(&mut self, words: Vec<Word>, depth: usize) -> (String, Vec<String>) {
@@ -754,6 +996,168 @@ mod tests {
     }
 
     #[test]
+    fn dialect_selects_quotes_and_the_powershell_call_operator() {
+        use ShellDialect::*;
+        for dialect in [Bash, Unknown] {
+            let p = parse_shell_with_dialect(r"echo $'\x41' 'don''t'", dialect);
+            assert_eq!(p.segments[0].args, ["A", "dont"]);
+        }
+        for dialect in [PowerShell, Cmd] {
+            let p = parse_shell_with_dialect(r"echo $'\x41'", dialect);
+            assert_eq!(p.segments[0].args, [r"$\x41"]);
+        }
+        let p = parse_shell_with_dialect("& 'pytest' 'don''t' && & 'echo' ok", PowerShell);
+        assert!(p.parse_ok && !p.has_compound_or_semi);
+        assert_eq!(p.segments.len(), 2);
+        assert_eq!(p.segments[0].program, "pytest");
+        assert_eq!(p.segments[0].args, ["don't"]);
+        assert_eq!(p.segments[0].connector_after, Some(Connector::And));
+        assert_eq!(p.segments[1].program, "echo");
+        assert!(parse_shell_with_dialect("& pytest &", PowerShell).has_compound_or_semi);
+        let p = parse_shell_with_dialect("echo $((Remove-Item .env))", PowerShell);
+        assert!(p.parse_ok);
+        assert_eq!(p.segments.last().unwrap().write_targets, [".env"]);
+        check_targets(
+            r#"pwsh -c "& 'rm' 'don''t'" && rm $'\x41'"#,
+            &["don't", "A"],
+        );
+    }
+
+    #[test]
+    fn ansi_c_escapes_do_not_swallow_the_next_command() {
+        for (raw, arg) in [
+            (r"echo $'a\'b' && rm -rf . #'", "a'b"),
+            (r"echo $'a\\' && rm -rf .", "a\\"),
+            (r"echo $$'a\' && rm -rf . #'", r"$$a\"),
+            (r"echo $$$'a\'b' && rm -rf . #'", "$$a'b"),
+        ] {
+            let p = parsed(raw);
+            assert_eq!(p.segments.len(), 2, "{raw}");
+            let echo = &p.segments[0];
+            assert_eq!(echo.program, "echo");
+            assert_eq!(echo.args, [arg]);
+            assert_eq!(echo.connector_after, Some(Connector::And));
+            let rm = &p.segments[1];
+            assert_eq!(rm.program, "rm");
+            assert_eq!(rm.args, ["-rf", "."]);
+            assert_eq!(rm.write_targets, ["."]);
+        }
+    }
+
+    #[test]
+    fn ambiguous_ansi_c_control_escapes_fail_closed() {
+        for raw in [
+            r"echo $'\c\\'' && rm -rf . #'",
+            r"echo $'\c\'' && rm -rf . #'",
+            r"echo $'\c' && rm -rf . #'",
+            r"echo $'\c\\' && rm -rf .",
+            r"echo $'\c\'b' && rm -rf . #'",
+        ] {
+            let p = parse_shell(raw);
+            assert!(!p.parse_ok, "{raw}");
+            assert_eq!(
+                p.parse_error.as_deref(),
+                Some("ambiguous control escape in ANSI-C quote")
+            );
+        }
+    }
+
+    #[test]
+    fn ansi_c_decodes_one_word_without_reinterpreting_its_contents() {
+        for (raw, arg) in [
+            (r"printf $'line1\nline2'", "line1\nline2"),
+            (r"printf $'\cC\c?'", "\x03\x7f"),
+            (r#"printf $'\'\"\\\?'"#, "'\"\\?"),
+            (
+                r"printf $'\a\b\e\E\f\n\r\t\v'",
+                "\x07\x08\x1b\x1b\x0c\n\r\t\x0b",
+            ),
+            (
+                r"printf pre$'\101\x42\u4e2d\U0001F600\cC'post",
+                "preAB中😀\x03post",
+            ),
+            (r"printf $'\303\251\xc3\xa9'", "éé"),
+            (r"printf $'\q;$(rm .env)'", r"\q;$(rm .env)"),
+            (r#"printf "$'a\'b'""#, r"$'a\'b'"),
+        ] {
+            let p = parsed(raw);
+            assert_eq!(p.segments.len(), 1, "{raw}");
+            assert_eq!(p.segments[0].args, [arg], "{raw}");
+            assert!(!p.has_compound_or_semi);
+        }
+        check_targets(r"$'\x72m' -f $'\056env'", &[".env"]);
+    }
+
+    #[test]
+    fn invalid_ansi_c_strings_are_not_trusted() {
+        for raw in [
+            r"echo $'unfinished",
+            r"echo $'escaped\'",
+            r"echo $'\0'",
+            r"echo $'\400'",
+            r"echo $'\x00'",
+            r"echo $'\u0000'",
+            r"echo $'\c@'",
+            r"echo $'\u12'",
+            r"echo $'\u00gg'",
+            r"echo $'\uD800'",
+            r"echo $'\U00110000'",
+            r"echo $'\Uffffffff'",
+        ] {
+            let p = parse_shell(raw);
+            assert!(!p.parse_ok && p.parse_error.is_some(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn lone_arithmetic_closer_reveals_a_subshell_in_command_substitution() {
+        let p = parsed("echo $((rm -rf .); echo ok)");
+        assert_eq!(p.segments.len(), 3);
+        assert_eq!(p.segments[1].program, "rm");
+        assert_eq!(p.segments[1].write_targets, ["."]);
+        assert_eq!(p.segments[2].program, "echo");
+        assert!(p.segments[1..]
+            .iter()
+            .all(|s| s.is_nested && !s.status_attributable));
+        check_targets(
+            "echo $(rm before) $((printf $(rm inside)); echo ok)",
+            &["before", "inside"],
+        );
+    }
+
+    #[test]
+    fn arithmetic_operators_are_not_commands_or_redirects() {
+        for raw in [
+            "echo $((a > b))",
+            "echo $((a > (b + (2 << 1)) && c))",
+            r#"echo "x$((1 + $((a > b))))y""#,
+        ] {
+            let p = parsed(raw);
+            assert_eq!(p.segments.len(), 1, "{raw}");
+            assert_eq!(p.segments[0].program, "echo");
+            assert!(p.segments[0].write_targets.is_empty());
+            assert!(p.segments[0].redirections.is_empty());
+            assert!(!p.has_compound_or_semi);
+        }
+        check_targets("echo $(( $(rm -rf .) ))", &["."]);
+        check_targets("echo $(( '$(rm .env)' ))", &[".env"]);
+        check_targets(r#"echo $(( 1 + "$(rm .env)" ))"#, &[".env"]);
+        check_targets(
+            "echo $((1 + $(echo $((3 > 2)); rm .env))) > out",
+            &["out", ".env"],
+        );
+        check_targets("echo $((1 + \x60rm .env\x60))", &[".env"]);
+        for raw in [
+            "echo $((a > b)",
+            "echo $(((a))",
+            "echo $(( $(rm x)",
+            &"$((".repeat(2000),
+        ] {
+            assert!(!parse_shell(raw).parse_ok, "{raw}");
+        }
+    }
+
+    #[test]
     fn connectors_are_structural_and_flag_masked_failures() {
         use Connector::*;
         let p = parsed("a && b || c; d | e & f\ng");
@@ -775,6 +1179,9 @@ mod tests {
         for raw in [
             "pytest || true",
             "pytest; echo ok",
+            "pytest\necho ok",
+            "pytest\r\n# comment\r\n\r\necho ok",
+            r"bash -c $'pytest\necho ok'",
             "pytest | tail -5",
             "pytest | tee out.log",
             "pytest &",
@@ -790,8 +1197,43 @@ mod tests {
             "pytest && echo ok",
             "cd dir && pytest",
             "cd dir && pytest 2>&1",
+            "pytest\n",
+            "pytest\n# ok\n\n",
+            "pytest \\\n -q",
+            "echo \"a\nb\"",
+            "printf $'a\nb'",
         ] {
             assert!(!parsed(raw).has_compound_or_semi, "{raw}");
+        }
+    }
+
+    #[test]
+    fn status_belongs_to_the_target_command_even_across_nested_lists() {
+        for (raw, expected) in [
+            ("cd dir && pytest", true),
+            ("pytest && echo ok", true),
+            ("pytest\n", true),
+            ("pytest\n# comment\n", true),
+            ("pytest \\\n -q", true),
+            ("pytest\n\necho ok", false),
+            ("pytest; echo ok", false),
+            ("pytest || true", false),
+            ("pytest | tail -5", false),
+            ("pytest &", false),
+            ("pytest & wait", false),
+            ("(pytest) || echo ok", false),
+            ("bash -c 'pytest; true'", false),
+            (r"bash -c $'pytest\necho ok'", false),
+            ("bash -c 'pytest &' && echo ok", false),
+            ("echo $(pytest)", false),
+            ("! pytest", false),
+            ("! (pytest)", false),
+            ("echo hello; (cd dir && pytest)", true),
+            ("(cd dir && pytest)\n# comment\ntrue", false),
+        ] {
+            let p = parsed(raw);
+            let test = p.segments.iter().find(|s| s.program == "pytest").unwrap();
+            assert_eq!(test.status_attributable, expected, "{raw}");
         }
     }
 

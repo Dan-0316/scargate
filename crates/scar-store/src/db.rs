@@ -13,7 +13,7 @@ use scar_core::engine::{GateEvaluation, GateOutcome};
 use scar_core::matcher::{canonical_tool, RuntimeEvent};
 use scar_core::redact::{redact, redact_cow};
 use scar_core::schema::{ClientId, Decision, Gate, Outcome, Playbook, Policy};
-use scar_core::shell::parse_shell;
+use scar_core::shell::parse_shell_with_dialect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -193,7 +193,14 @@ fn sanitized_event(event: &RuntimeEvent) -> RuntimeEvent {
         // A credential may span several argv entries. Never persist the original
         // tokens beside a sanitized command. Keep the original safety flags.
         if clean.raw_command != event.raw_command {
-            parsed.segments = parse_shell(clean.raw_command.as_deref().unwrap()).segments;
+            let mut segments =
+                parse_shell_with_dialect(clean.raw_command.as_deref().unwrap(), parsed.dialect)
+                    .segments;
+            let same_count = segments.len() == parsed.segments.len();
+            for (i, segment) in segments.iter_mut().enumerate() {
+                segment.status_attributable &= same_count && parsed.segments[i].status_attributable;
+            }
+            parsed.segments = segments;
         }
         scrub_string(&mut parsed.primary_signature);
         if let Some(error) = &mut parsed.parse_error {
@@ -772,12 +779,30 @@ mod tests {
     }
 
     #[test]
+    fn redaction_preserves_shell_dialect_and_cannot_restore_masked_status() {
+        let mut e = event(EventKind::PostTool);
+        let cmd = "& 'pytest' 'don''t' --token=private";
+        e.dialect = scar_core::shell::ShellDialect::PowerShell;
+        e.raw_command = Some(cmd.into());
+        let mut parsed = parse_shell_with_dialect(cmd, e.dialect);
+        // A mixed code-mode call has no separate result for its shell command.
+        parsed.has_compound_or_semi = true;
+        parsed.segments[0].status_attributable = false;
+        e.parsed_shell = Some(parsed);
+        let clean = sanitized_event(&e);
+        assert!(!clean.raw_command.unwrap().contains("private"));
+        let shell = clean.parsed_shell.unwrap();
+        assert_eq!(shell.segments[0].args[0], "don't");
+        assert!(!shell.segments[0].status_attributable);
+    }
+
+    #[test]
     fn stored_text_tokens_snapshots_and_feedback_do_not_leak_secrets() {
         let mut store = Store::open_in_memory().unwrap();
         let mut e = event(EventKind::PreTool);
         let cmd = "TOKEN='fake secret' curl -H 'Bearer fakeSecret123+/='";
         e.raw_command = Some(cmd.into());
-        e.parsed_shell = Some(parse_shell(cmd));
+        e.parsed_shell = Some(scar_core::shell::parse_shell(cmd));
         e.output_text = Some("PASSWORD='fake secret'".into());
         let mut g = gate("guard");
         g.message = "SECRET=fakeSecret123".into();
@@ -825,7 +850,7 @@ mod tests {
         );
         assert_eq!(e.raw_command.as_deref(), Some(cmd));
         e.raw_command = None;
-        e.parsed_shell = Some(parse_shell("echo Bearer fakeSecret123"));
+        e.parsed_shell = Some(scar_core::shell::parse_shell("echo Bearer fakeSecret123"));
         store
             .record_event_and_intervention(ClientId::Codex, &e, None)
             .unwrap();

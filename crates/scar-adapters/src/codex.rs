@@ -95,10 +95,13 @@ pub(crate) fn code_mode(input: &Value, event: &mut RuntimeEvent) {
     for cmd in &calls.commands {
         add_command(event, cmd);
     }
-    if !calls.patches.is_empty() {
+    if calls.commands.len() > 1 || !calls.patches.is_empty() {
         if let Some(shell) = &mut event.parsed_shell {
             // The outer result cannot prove that just the shell check succeeded.
             shell.has_compound_or_semi = true;
+            for segment in &mut shell.segments {
+                segment.status_attributable = false;
+            }
         }
     }
     for patch in calls.patches {
@@ -222,6 +225,44 @@ mod tests {
     }
 
     #[test]
+    fn dialect_comes_from_the_explicit_argv_wrapper_or_tool() {
+        for tool in ["shell", "tools.exec_command", "shell_command"] {
+            for (cmd, dialect) in [
+                (json!("echo ok"), "unknown"),
+                (json!(["git", "status"]), "unknown"),
+                (json!(["bash", "-lc", "echo hi"]), "bash"),
+                (json!(["/bin/sh", "-c", "echo hi"]), "bash"),
+                (json!(["pwsh", "-Command", "echo hi"]), "power_shell"),
+                (
+                    json!([r"C:\Windows\System32\cmd.exe", "/c", "echo hi"]),
+                    "cmd",
+                ),
+            ] {
+                let e = pre(tool, json!({"cmd":cmd}));
+                assert!(e.parse_ok, "{cmd}");
+                let data = serde_json::to_value(&e).unwrap();
+                assert_eq!(data["dialect"], dialect, "{tool}: {cmd}");
+                assert_eq!(data["parsed_shell"]["dialect"], dialect, "{tool}: {cmd}");
+            }
+        }
+        for event in [
+            pre("PowerShell", json!({"command":"& 'rm' 'don''t.txt'"})),
+            pre(
+                "exec_command",
+                json!({"cmd":["pwsh", "-Command", "rm", "don't.txt"]}),
+            ),
+            pre(
+                "shell",
+                json!({"cmd":["pwsh", "-c", "& 'rm' 'don''t.txt'"]}),
+            ),
+        ] {
+            assert!(event.parse_ok);
+            assert_eq!(event.write_targets, ["don't.txt"]);
+            assert!(!event.parsed_shell.unwrap().has_compound_or_semi);
+        }
+    }
+
+    #[test]
     fn argv_keeps_the_shell_script_and_literal_arguments_separate() {
         for tool in ["Bash", "shell", "exec_command"] {
             let e = pre(
@@ -293,6 +334,7 @@ mod tests {
             assert!(event.parse_ok, "{event:?}");
             let shell = event.parsed_shell.as_ref().unwrap();
             assert_eq!(shell.primary_signature, "shell:git:push");
+            assert!(shell.segments.iter().all(|s| !s.status_attributable));
             assert!(shell.has_loop && shell.has_inline_script);
             for name in ["git", "python", "tee"] {
                 assert!(shell.segments.iter().any(|s| s.program == name));

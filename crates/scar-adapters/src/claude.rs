@@ -70,6 +70,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_shell_names_survive_tool_normalization() {
+        for (name, dialect) in [
+            ("Bash", "bash"),
+            ("sh", "bash"),
+            ("PowerShell", "power_shell"),
+            ("pwsh", "power_shell"),
+            ("cmd", "cmd"),
+        ] {
+            let event = ClaudeAdapter
+                .normalize_hook_payload(
+                    "PreToolUse",
+                    &json!({"tool_name":name, "tool_input":{"command":"echo ok"}}),
+                )
+                .unwrap();
+            assert_eq!(event.tool.as_deref(), Some("shell"));
+            let data = serde_json::to_value(&event).unwrap();
+            assert_eq!(data["dialect"], dialect, "{name}");
+            assert_eq!(data["parsed_shell"]["dialect"], dialect, "{name}");
+        }
+        let event = ClaudeAdapter.normalize_hook_payload(
+            "PreToolUse",
+            &json!({"tool_name":"Bash", "tool_input":{"command":r"echo $'a\'b' && rm -rf . #'"}})
+        ).unwrap();
+        assert!(event.parse_ok);
+        assert_eq!(event.write_targets, ["."]);
+    }
+
+    #[test]
     fn live_bash_payloads_report_completion_without_an_exit_code() {
         let completed = json!({
             "hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"echo ok"},

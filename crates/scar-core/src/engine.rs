@@ -105,10 +105,20 @@ fn scoped_history<'a>(
 /// Parsing and command structure must not obscure the result of a check.
 /// Callers check the required outcome separately.
 pub fn is_valid_evidence(event: &RuntimeEvent) -> bool {
-    event.parse_ok
-        && event
-            .shell()
-            .is_none_or(|s| s.parse_ok && !s.has_compound_or_semi)
+    valid_evidence_for(event, None)
+}
+
+fn valid_evidence_for(event: &RuntimeEvent, target: Option<&EventMatcher<'_>>) -> bool {
+    let Some(shell) = event.shell() else {
+        return event.parse_ok;
+    };
+    if !event.parse_ok || !shell.parse_ok {
+        return false;
+    }
+    if !shell.has_compound_or_semi && shell.segments.iter().all(|s| s.status_attributable) {
+        return true;
+    }
+    target.is_some_and(|check| check.target_status_attributable(&shell))
 }
 
 fn same_bucket(by: CountBy, current: &RuntimeEvent, past: &RuntimeEvent) -> bool {
@@ -152,7 +162,7 @@ fn condition_fires(
                 // Invalid proof is a failed prerequisite, never a trigger parse error.
                 let passed = attempt == Matched
                     && check.status(past) == Matched
-                    && is_valid_evidence(past)
+                    && valid_evidence_for(past, Some(&check))
                     && (past.kind != EventKind::PostTool || past.outcome == Outcome::Ok);
                 if passed || latest {
                     return !passed;
@@ -197,7 +207,9 @@ fn condition_fires(
                 if arm.matches(past, resolver) == Matched {
                     return true;
                 }
-                if release.matches(past, resolver) == Matched && is_valid_evidence(past) {
+                if release.matches(past, resolver) == Matched
+                    && valid_evidence_for(past, Some(&release))
+                {
                     return false;
                 }
             }
@@ -658,6 +670,17 @@ mod tests {
             for raw in [
                 "pytest || true",
                 "pytest; echo ok",
+                "pytest\necho ok",
+                "pytest | tail -5",
+                "pytest &",
+                "pytest & wait",
+                "(pytest) || echo ok",
+                "bash -c 'pytest; true'",
+                r"bash -c $'pytest\necho ok'",
+                "echo $(pytest)",
+                "echo $(( $(pytest) ))",
+                "true || pytest",
+                "! pytest",
                 "pytest 'bad",
                 "echo hi # don't",
                 "echo 'bad",
@@ -667,16 +690,53 @@ mod tests {
                 assert_eq!(report.decision, Decision::Deny, "{kind}: {raw}");
                 assert_eq!(report.evaluations[0].outcome, GateOutcome::Triggered);
             }
-            let mut unparsed = post(1, "pytest || true", Outcome::Ok);
-            unparsed.parsed_shell = None;
-            assert_eq!(push(&rule, &[unparsed]), Decision::Deny);
-            assert_eq!(
-                push(&rule, &[post(1, "pytest # don't", Outcome::Ok)]),
-                Decision::Allow
-            );
+            for raw in ["pytest || true", "pytest\necho ok"] {
+                let mut unparsed = post(1, raw, Outcome::Ok);
+                unparsed.parsed_shell = None;
+                assert_eq!(push(&rule, &[unparsed]), Decision::Deny);
+            }
+            for raw in [
+                "pytest # don't",
+                "cd dir && pytest",
+                "pytest && echo ok",
+                "pytest\n",
+                "pytest\n# comment\n",
+                "pytest \\\n -q",
+                "bash -lc 'cd dir && pytest'",
+                "echo setup\npytest",
+            ] {
+                assert_eq!(
+                    push(&rule, &[post(1, raw, Outcome::Ok)]),
+                    Decision::Allow,
+                    "{kind}: {raw}"
+                );
+            }
             for outcome in [Outcome::Fail, Outcome::Unobserved, Outcome::Blocked] {
                 assert_eq!(push(&rule, &[post(1, "pytest", outcome)]), Decision::Deny);
             }
+        }
+    }
+
+    #[test]
+    fn only_the_matching_command_can_prove_a_prerequisite() {
+        let rule = gate(json!({"type":"require_latest", "event":{
+            "kind":"post_tool","tool":"shell","command_regex":"^pytest","outcome":"ok"
+        }}));
+        for raw in [
+            "pytest\necho ok",
+            "pytest && echo ok\ntrue",
+            "echo $(pytest)",
+        ] {
+            let event = post(2, raw, Outcome::Ok);
+            assert!(!is_valid_evidence(&event), "{raw}");
+            assert_eq!(
+                push(&rule, &[post(1, "pytest", Outcome::Ok), event]),
+                Decision::Deny,
+                "{raw}"
+            );
+        }
+        for raw in ["cd dir && pytest", "pytest && echo ok", "pytest\n# ok\n"] {
+            assert!(is_valid_evidence(&post(1, raw, Outcome::Ok)), "{raw}");
         }
     }
 
@@ -726,6 +786,7 @@ mod tests {
             post(2, "pytest -q", Outcome::Fail),
             post(2, "pytest", Outcome::Unobserved),
             post(2, "pytest || true", Outcome::Ok),
+            post(2, "pytest\necho ok", Outcome::Ok),
             post(2, "pytest 'bad", Outcome::Ok),
         ] {
             assert_eq!(push(&rule, &[pass.clone(), newer]), Decision::Deny);
@@ -825,6 +886,7 @@ mod tests {
             foreign,
             post(2, "pytest", Outcome::Blocked),
             post(2, "pytest || true", Outcome::Ok),
+            post(2, "pytest\necho ok", Outcome::Ok),
             post(2, "echo hi # don't", Outcome::Ok),
             post(2, "echo 'bad", Outcome::Ok),
             post(2, "pytest 'bad", Outcome::Ok),
@@ -833,6 +895,13 @@ mod tests {
         }
         assert_eq!(
             push(&rule, &[arm.clone(), release.clone()]),
+            Decision::Allow
+        );
+        assert_eq!(
+            push(
+                &rule,
+                &[arm.clone(), post(2, "echo setup\npytest", Outcome::Ok)]
+            ),
             Decision::Allow
         );
         assert_eq!(
