@@ -155,9 +155,12 @@ def test_l1_cargo_test_and_libtest_help_flags_are_100_percent_classified():
     if not cargo:
         pytest.skip("cargo not available in PATH")
 
+    # CI forces ANSI colors even on captured stdout. Parse plain help in both probes.
+    help_env = {**os.environ, "CARGO_TERM_COLOR": "never"}
     classified_cargo = _classified_options("cargo-test")
     proc = subprocess.run(
         [cargo, "test", "--help"],
+        env=help_env,
         check=True,
         capture_output=True,
         text=True,
@@ -174,6 +177,7 @@ def test_l1_cargo_test_and_libtest_help_flags_are_100_percent_classified():
     proc_lib = subprocess.run(
         [cargo, "test", "-p", "scar-core", "--lib", "--", "--help"],
         cwd=ROOT,
+        env=help_env,
         check=True,
         capture_output=True,
         text=True,
