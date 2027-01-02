@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none">
+  <rect x="0.5" y="0.5" width="31" height="31" rx="7.5" fill="#0F80CC"/>
+  <!-- Stacked storage cylinder -->
+  <ellipse cx="13.2" cy="9.4" rx="6.8" ry="2.65" fill="#FFFFFF"/>
+  <path d="M6.4 11.4V14.4C6.4 15.85 9.45 17.05 13.2 17.05C16.95 17.05 20.0 15.85 20.0 14.4V11.4C20.0 12.85 16.95 14.05 13.2 14.05C9.45 14.05 6.4 12.85 6.4 11.4Z" fill="#FFFFFF"/>
+  <path d="M6.4 16.4V19.4C6.4 20.85 9.45 22.05 13.2 22.05C16.95 22.05 20.0 20.85 20.0 19.4V16.4C20.0 17.85 16.95 19.05 13.2 19.05C9.45 19.05 6.4 17.85 6.4 16.4Z" fill="#FFFFFF"/>
+  <path d="M6.4 21.4V23.7C6.4 25.15 9.45 26.35 13.2 26.35C16.95 26.35 20.0 25.15 20.0 23.7V21.4C20.0 22.85 16.95 24.05 13.2 24.05C9.45 24.05 6.4 22.85 6.4 21.4Z" fill="#FFFFFF"/>
+  <!-- Crisp lightning/quill accent with cutout halo -->
+  <path d="M24.2 6.8L17.9 16.1H21.7L19.1 25.4L26.4 14.9H22.4L24.2 6.8Z" fill="#FFFFFF" stroke="#0F80CC" stroke-width="2.6" stroke-linejoin="round"/>
+  <path d="M24.2 6.8L17.9 16.1H21.7L19.1 25.4L26.4 14.9H22.4L24.2 6.8Z" fill="#FFFFFF"/>
+</svg>
