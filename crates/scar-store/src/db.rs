@@ -9,7 +9,7 @@ use rusqlite::{
     params, Connection, ErrorCode, FileControl, OptionalExtension, Row, TransactionBehavior,
     MAIN_DB,
 };
-use scar_core::engine::{EvidenceFailure, GateEvaluation, GateOutcome};
+use scar_core::engine::{EvidenceFailure, GateEvaluation, GateOutcome, HistoryNeed};
 use scar_core::matcher::{canonical_tool, RuntimeEvent};
 use scar_core::redact::{redact, redact_cow};
 use scar_core::schema::{ClientId, Decision, EventKind, Gate, Outcome, Playbook, Policy};
@@ -79,8 +79,9 @@ pub struct RecordedEvent {
     pub intervention_id: Option<i64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct HistoryWindow {
+    pub decoded_bytes: usize,
     pub events: Vec<RuntimeEvent>,
     pub history_truncated: bool,
 }
@@ -219,7 +220,13 @@ fn sanitized_event(event: &RuntimeEvent) -> RuntimeEvent {
     if let Some(parsed) = &mut clean.parsed_shell {
         // A credential may span several argv entries. Never persist the original
         // tokens beside a sanitized command. Keep the original safety flags.
-        if clean.raw_command != event.raw_command {
+        let raw_changed = clean.raw_command != event.raw_command;
+        let orig_segments = event
+            .parsed_shell
+            .as_ref()
+            .map(|p| p.segments.as_slice())
+            .unwrap_or(&[]);
+        if raw_changed {
             let mut segments =
                 parse_shell_with_dialect(clean.raw_command.as_deref().unwrap(), parsed.dialect)
                     .segments;
@@ -228,6 +235,17 @@ fn sanitized_event(event: &RuntimeEvent) -> RuntimeEvent {
                 segment.status_attributable &= same_count && parsed.segments[i].status_attributable;
             }
             parsed.segments = segments;
+        }
+        if let Some(ops) = &mut clean.operations {
+            scar_core::operation::degrade_after_redaction(
+                ops,
+                orig_segments,
+                &parsed.segments,
+                raw_changed,
+                &mut |text| {
+                    scrub_string(text);
+                },
+            );
         }
         scrub_string(&mut parsed.primary_signature);
         if let Some(error) = &mut parsed.parse_error {
@@ -428,7 +446,11 @@ impl Store {
         )?;
         let mut history = stmt
             .query_and_then(params![session_id, workspace_root, limit], |row| {
-                Ok::<_, StoreError>(serde_json::from_str(&row.get::<_, String>(0)?)?)
+                let val = row.get_ref(0)?;
+                let json = val.as_str().map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(0, val.data_type(), Box::new(e))
+                })?;
+                Ok::<_, StoreError>(serde_json::from_str(json)?)
             })?
             .collect::<Result<Vec<_>, _>>()?;
         history.reverse();
@@ -446,6 +468,74 @@ impl Store {
         Ok(self
             .load_policy_history_window(session_id, workspace_root, limit, policy)?
             .events)
+    }
+
+    /// Post-only requirements cannot use any credential if neither result transport
+    /// is present. All other conditions retain the full policy-filtered window.
+    pub fn load_hook_history(
+        &self,
+        session_id: &str,
+        workspace_root: &str,
+        limit: usize,
+        policy: &Policy,
+        need: HistoryNeed,
+        probe_finished: impl FnOnce(),
+    ) -> Result<HistoryWindow, StoreError> {
+        match need {
+            HistoryNeed::None => return Ok(HistoryWindow::default()),
+            HistoryNeed::Full => {
+                return self.load_policy_history_window(session_id, workspace_root, limit, policy)
+            }
+            HistoryNeed::PostResults => {}
+        }
+
+        // Pin both reads to one deferred snapshot. No witness sampling or write
+        // transaction is allowed until it is released.
+        let snapshot = self.conn.unchecked_transaction()?;
+        // Newest results are common. Stop at the first candidate, without
+        // fetching its JSON, and let the normal reader compute the cutoff.
+        let has_candidate = snapshot.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM (
+                    SELECT kind, outcome FROM events WHERE session_id=?1 AND workspace_root=?2
+                    ORDER BY seq DESC LIMIT ?3
+                ) WHERE outcome!='blocked' AND kind IN ('post_tool','post_tool_failure')
+             )",
+            params![session_id, workspace_root, limit],
+            |row| row.get::<_, bool>(0),
+        )?;
+        // A pre-tool baseline still affects sampling. The ledger stores that flag
+        // only in JSON. Inspect it only on a miss, and propagate malformed JSON.
+        let (truncated, pre_baseline) = if has_candidate {
+            (false, false)
+        } else {
+            snapshot.query_row(
+                "WITH cutoff AS MATERIALIZED (
+                    SELECT seq FROM events WHERE session_id=?1 AND workspace_root=?2
+                    ORDER BY seq DESC LIMIT 1 OFFSET ?3
+                 )
+                 SELECT EXISTS(SELECT 1 FROM cutoff), EXISTS(
+                    SELECT 1 FROM events WHERE session_id=?1 AND workspace_root=?2
+                      AND seq>COALESCE((SELECT seq FROM cutoff),-1)
+                      AND kind='pre_tool' AND outcome!='blocked' AND (
+                          json_type(event_json, '$.workspace_witness') IS NOT NULL
+                          OR json_type(event_json, '$.parsed_shell') IS NULL)
+                 )",
+                params![session_id, workspace_root, limit],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+            )?
+        };
+        probe_finished();
+        let window = if has_candidate || pre_baseline {
+            self.load_policy_history_window(session_id, workspace_root, limit, policy)?
+        } else {
+            HistoryWindow {
+                history_truncated: truncated,
+                ..HistoryWindow::default()
+            }
+        };
+        snapshot.commit()?;
+        Ok(window)
     }
 
     pub fn load_policy_history_window(
@@ -478,36 +568,50 @@ impl Store {
         )?;
         let mut rows = stmt.query(params![session_id, workspace_root, limit, filter])?;
         let mut events = Vec::new();
+        let mut decoded_bytes = 0;
         let mut history_truncated = false;
         while let Some(row) = rows.next()? {
-            if let Some(json) = row.get::<_, Option<String>>(1)? {
-                events.push(serde_json::from_str(&json)?);
+            let val = row.get_ref(1)?;
+            if let Some(json) = val.as_str_or_null().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(1, val.data_type(), Box::new(e))
+            })? {
+                decoded_bytes += json.len();
+                events.push(serde_json::from_str(json)?);
             } else {
                 history_truncated = true;
             }
         }
         Ok(HistoryWindow {
+            decoded_bytes,
             events,
             history_truncated,
         })
     }
 
     pub fn get_event(&self, id: i64) -> Result<RuntimeEvent, StoreError> {
-        let json: String =
-            self.conn
-                .query_row("SELECT event_json FROM events WHERE id=?1", [id], |r| {
-                    r.get(0)
-                })?;
-        Ok(serde_json::from_str(&json)?)
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT event_json FROM events WHERE id=?1")?;
+        let mut rows = stmt.query([id])?;
+        let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let val = row.get_ref(0)?;
+        let json = val.as_str().map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, val.data_type(), Box::new(e))
+        })?;
+        Ok(serde_json::from_str(json)?)
     }
 
     pub fn get_audited_event(&self, id: i64) -> Result<AuditedEventRecord, StoreError> {
-        let json: String =
-            self.conn
-                .query_row("SELECT event_json FROM events WHERE id=?1", [id], |r| {
-                    r.get(0)
-                })?;
-        Ok(serde_json::from_str(&json)?)
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT event_json FROM events WHERE id=?1")?;
+        let mut rows = stmt.query([id])?;
+        let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let val = row.get_ref(0)?;
+        let json = val.as_str().map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, val.data_type(), Box::new(e))
+        })?;
+        Ok(serde_json::from_str(json)?)
     }
 
     pub fn get_intervention(&self, id: i64) -> Result<Option<Intervention>, StoreError> {
@@ -1060,6 +1164,22 @@ mod tests {
                     let filtered = store
                         .load_policy_history("s", "/repo", limit, &policy)
                         .unwrap();
+                    let mut plan = policy.prepare_hook(&current, None);
+                    let staged = store
+                        .load_hook_history("s", "/repo", limit, &policy, plan.history, || {})
+                        .unwrap();
+                    assert_eq!(
+                        staged.history_truncated,
+                        store
+                            .load_policy_history_window("s", "/repo", limit, &policy)
+                            .unwrap()
+                            .history_truncated
+                    );
+                    assert_eq!(
+                        plan.evaluate(&caps, &current, &staged.events, None),
+                        evaluate_policy(&policy, &caps, &current, &full, None),
+                        "staged history changed decision for {condition} at limit {limit}"
+                    );
                     let evaluate = |events: &[RuntimeEvent]| {
                         evaluate_policy(&policy, &caps, &current, events, None)
                     };
@@ -1319,17 +1439,35 @@ mod tests {
             e.outcome = outcome;
             e
         };
-        let publish = make_shell(EventKind::PreTool, "uv publish", "pub", false, Outcome::Unobserved);
+        let publish = make_shell(
+            EventKind::PreTool,
+            "uv publish",
+            "pub",
+            false,
+            Outcome::Unobserved,
+        );
 
         // 1. Background Pre + plain Post
         let mut store = Store::open_in_memory().unwrap();
-        let mut bg_pre = make_shell(EventKind::PreTool, "pytest", "t1", true, Outcome::Unobserved);
+        let mut bg_pre = make_shell(
+            EventKind::PreTool,
+            "pytest",
+            "t1",
+            true,
+            Outcome::Unobserved,
+        );
         bg_pre.session_id = "bg".into();
         let mut plain_post = make_shell(EventKind::PostTool, "pytest", "t1", false, Outcome::Ok);
         plain_post.session_id = "bg".into();
-        store.record_event_and_intervention(ClientId::Claude, &bg_pre, None).unwrap();
-        store.record_event_and_intervention(ClientId::Claude, &plain_post, None).unwrap();
-        let window = store.load_policy_history_window("bg", "/repo", 500, &policy).unwrap();
+        store
+            .record_event_and_intervention(ClientId::Claude, &bg_pre, None)
+            .unwrap();
+        store
+            .record_event_and_intervention(ClientId::Claude, &plain_post, None)
+            .unwrap();
+        let window = store
+            .load_policy_history_window("bg", "/repo", 500, &policy)
+            .unwrap();
         assert_eq!(window.events.len(), 2);
         let mut pub_bg = publish.clone();
         pub_bg.session_id = "bg".into();
@@ -1345,9 +1483,15 @@ mod tests {
         wrong_pre.invocation_id = Some("t2".into());
         let mut ok_post = make_shell(EventKind::PostTool, "pytest", "t2", false, Outcome::Ok);
         ok_post.session_id = "tool".into();
-        store.record_event_and_intervention(ClientId::Claude, &wrong_pre, None).unwrap();
-        store.record_event_and_intervention(ClientId::Claude, &ok_post, None).unwrap();
-        let window = store.load_policy_history_window("tool", "/repo", 500, &policy).unwrap();
+        store
+            .record_event_and_intervention(ClientId::Claude, &wrong_pre, None)
+            .unwrap();
+        store
+            .record_event_and_intervention(ClientId::Claude, &ok_post, None)
+            .unwrap();
+        let window = store
+            .load_policy_history_window("tool", "/repo", 500, &policy)
+            .unwrap();
         assert_eq!(window.events.len(), 2);
         let mut pub_tool = publish.clone();
         pub_tool.session_id = "tool".into();
@@ -1357,15 +1501,29 @@ mod tests {
         );
 
         // 3. Duplicate Pre + Post
-        let mut dup1 = make_shell(EventKind::PreTool, "pytest", "t3", false, Outcome::Unobserved);
+        let mut dup1 = make_shell(
+            EventKind::PreTool,
+            "pytest",
+            "t3",
+            false,
+            Outcome::Unobserved,
+        );
         dup1.session_id = "dup".into();
         let dup2 = dup1.clone();
         let mut dup_post = make_shell(EventKind::PostTool, "pytest", "t3", false, Outcome::Ok);
         dup_post.session_id = "dup".into();
-        store.record_event_and_intervention(ClientId::Claude, &dup1, None).unwrap();
-        store.record_event_and_intervention(ClientId::Claude, &dup2, None).unwrap();
-        store.record_event_and_intervention(ClientId::Claude, &dup_post, None).unwrap();
-        let window = store.load_policy_history_window("dup", "/repo", 500, &policy).unwrap();
+        store
+            .record_event_and_intervention(ClientId::Claude, &dup1, None)
+            .unwrap();
+        store
+            .record_event_and_intervention(ClientId::Claude, &dup2, None)
+            .unwrap();
+        store
+            .record_event_and_intervention(ClientId::Claude, &dup_post, None)
+            .unwrap();
+        let window = store
+            .load_policy_history_window("dup", "/repo", 500, &policy)
+            .unwrap();
         assert_eq!(window.events.len(), 3);
         let mut pub_dup = publish;
         pub_dup.session_id = "dup".into();
@@ -1373,5 +1531,207 @@ mod tests {
             evaluate_policy(&policy, &claude, &pub_dup, &window.events, None).decision,
             Decision::Deny
         );
+    }
+
+    #[test]
+    fn redaction_is_monotonically_conservative_for_operation_facts() {
+        let mut store = Store::open_in_memory().unwrap();
+        let raw = "pytest --collect-only -k ghp_1234567890abcdefghij1234567890abcd";
+        let mut e = event(EventKind::PostTool);
+        e.raw_command = Some(raw.into());
+        e.parsed_shell = Some(parse_shell_with_dialect(raw, Default::default()));
+        e.outcome = Outcome::Ok;
+        e.analyze_operations(None);
+        let orig_ops = e.operations.as_ref().unwrap();
+        assert_eq!(
+            orig_ops.operations[0].mode,
+            scar_core::operation::ExecutionMode::Preview
+        );
+
+        let recorded = store
+            .record_event_and_intervention(ClientId::Claude, &e, None)
+            .unwrap();
+        let stored = store.get_event(recorded.event_id).unwrap();
+        assert!(!stored.raw_command.as_deref().unwrap().contains("ghp_"));
+        let stored_ops = stored.operations.as_ref().unwrap();
+        assert_ne!(
+            stored_ops.operations[0].mode,
+            scar_core::operation::ExecutionMode::Execute
+        );
+
+        // P1-11: Every string field in persisted `event_json` (including scope.relative,
+        // target_scope.relative, effective_cwd, effective_program) must have ZERO residual token.
+        let secret = "ghp_99998888777766665555444433332222abcd";
+        let raw_dir = format!("cd packages/{secret} && pytest tests/{secret}/test_a.py");
+        let mut e2 = event(EventKind::PostTool);
+        e2.raw_command = Some(raw_dir.clone());
+        e2.parsed_shell = Some(parse_shell_with_dialect(&raw_dir, Default::default()));
+        e2.outcome = Outcome::Ok;
+        e2.analyze_operations(None);
+        let rec2 = store
+            .record_event_and_intervention(ClientId::Claude, &e2, None)
+            .unwrap();
+        let raw_json: String = store
+            .conn
+            .query_row(
+                "SELECT event_json FROM events WHERE id = ?1",
+                params![rec2.event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            !raw_json.contains(secret),
+            "secret leaked into persisted event_json: {raw_json}"
+        );
+
+        // R2 P1-7: When redaction mutates `scope.relative` or `target_scope.relative`, degrade
+        // authorization scopes to `Unknown` so the redacted token cannot collide with a literal
+        // `packages/[REDACTED]` directory.
+        let stored2 = store.get_event(rec2.event_id).unwrap();
+        let stored2_ops = stored2.operations.as_ref().unwrap();
+        assert_eq!(
+            stored2_ops.operations[1].scope,
+            scar_core::scope::ExecutionScope::Unknown
+        );
+        assert_eq!(
+            stored2_ops.operations[1].target_scope,
+            Some(scar_core::scope::ExecutionScope::Unknown)
+        );
+        assert_eq!(stored2_ops.operations[1].effective_cwd, None);
+        assert!(stored2_ops.operations[1].shell_cwd_unknown);
+
+        // R8 P1-3a: Real HOME-directory redaction during `record_event_and_intervention` MUST NOT
+        // erase worktree-relative `effective_cwd` (`packages/a`) for a normal repo located under
+        // the user's HOME directory, so historical `packages/a/**` path_globs still match!
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let repo_root = std::path::PathBuf::from(home).join("scargate_r8_p13_repo");
+            let root_str = repo_root.to_string_lossy().into_owned();
+            let mut e_home = event(EventKind::PreTool);
+            e_home.workspace_root = root_str.clone();
+            e_home.cwd = root_str.clone();
+            let cmd = "cd packages/a && echo x > out.txt";
+            e_home.raw_command = Some(cmd.into());
+            e_home.parsed_shell = Some(parse_shell_with_dialect(cmd, Default::default()));
+            e_home.write_targets = vec!["out.txt".into()];
+            e_home.analyze_operations(None);
+            e_home.classify_targets(None);
+            let rec_home = store
+                .record_event_and_intervention(ClientId::Claude, &e_home, None)
+                .unwrap();
+            let loaded = store.get_event(rec_home.event_id).unwrap();
+            let loaded_ops = loaded.operations.as_ref().unwrap();
+            assert_eq!(
+                loaded_ops.operations[1].effective_cwd.as_deref(),
+                Some("packages/a"),
+                "HOME redaction must not strip worktree-relative effective_cwd"
+            );
+            assert!(!loaded_ops.operations[1].shell_cwd_unknown);
+            let pkg_a_spec: scar_core::schema::EventSpec =
+                serde_json::from_value(serde_json::json!({
+                    "kind": "pre_tool",
+                    "path_globs": ["packages/a/**"]
+                }))
+                .unwrap();
+            assert_eq!(
+                scar_core::matcher::matches_event_spec(&pkg_a_spec, &loaded, None),
+                scar_core::schema::TriState::Matched
+            );
+        }
+    }
+
+    #[test]
+    fn post_probe_preserves_snapshot_across_a_concurrent_completion() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("probe.db");
+        let reader = Store::open(&db).unwrap();
+        let mut writer = Store::open(&db).unwrap();
+        let mut g = gate("release");
+        g.condition = serde_json::from_value(serde_json::json!({
+            "type":"require_latest", "event":{"kind":"post_tool","tool":"shell","outcome":"ok"}
+        }))
+        .unwrap();
+        let policy = Policy {
+            gates: vec![g],
+            playbooks: vec![],
+        };
+        let mut row = event(EventKind::PostTool);
+        row.outcome = Outcome::Ok;
+        writer
+            .record_hook(ClientId::Claude, &row, None, false)
+            .unwrap();
+        let old = reader
+            .load_hook_history("s", "/repo", 1, &policy, HistoryNeed::PostResults, || {
+                row.outcome = Outcome::Fail;
+                writer
+                    .record_hook(ClientId::Claude, &row, None, false)
+                    .unwrap();
+            })
+            .unwrap();
+        assert!(!old.history_truncated);
+        assert_eq!(old.events[0].seq, 1);
+        assert_eq!(old.events[0].outcome, Outcome::Ok);
+        let next = reader
+            .load_hook_history("s", "/repo", 1, &policy, HistoryNeed::PostResults, || {})
+            .unwrap();
+        assert!(next.history_truncated);
+        assert_eq!(next.events[0].seq, 2);
+        assert_eq!(next.events[0].outcome, Outcome::Fail);
+    }
+
+    #[test]
+    fn empty_post_window_skips_bodies_but_preserves_truncation_and_witnesses() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut rule = gate("release");
+        rule.condition = serde_json::from_value(serde_json::json!({
+            "type":"require_latest", "event":{"kind":"post_tool","tool":"shell","outcome":"ok"},
+            "invalidate_on":{"kind":"pre_tool","effect":"workspace_write"}
+        }))
+        .unwrap();
+        let policy = Policy {
+            gates: vec![rule],
+            playbooks: vec![],
+        };
+        let current = event(EventKind::PreTool);
+        let need = policy.prepare_hook(&current, None).history;
+        assert_eq!(need, HistoryNeed::PostResults);
+        let read = |store: &Store| store.load_hook_history("s", "/repo", 500, &policy, need, || {});
+        let mut passed = event(EventKind::PostTool);
+        passed.outcome = Outcome::Ok;
+        store
+            .record_hook(ClientId::Claude, &passed, None, false)
+            .unwrap();
+        for _ in 0..499 {
+            store
+                .record_hook(ClientId::Claude, &current, None, false)
+                .unwrap();
+        }
+        let all = read(&store).unwrap();
+        assert_eq!(all.events.len(), 500);
+        assert!(!all.history_truncated);
+        let mut blocked = current.clone();
+        blocked.outcome = Outcome::Blocked;
+        store
+            .record_hook(ClientId::Claude, &blocked, None, false)
+            .unwrap();
+        let none = read(&store).unwrap();
+        assert!(none.history_truncated && none.events.is_empty());
+        assert_eq!(none.decoded_bytes, 0);
+        let mut pre = current.clone();
+        pre.workspace_witness = Some(scar_core::witness::WorkspaceWitness::Unavailable);
+        store
+            .record_hook(ClientId::Claude, &pre, None, false)
+            .unwrap();
+        assert!(read(&store)
+            .unwrap()
+            .events
+            .last()
+            .unwrap()
+            .workspace_witness
+            .is_some());
+        store
+            .conn
+            .execute("UPDATE events SET event_json='bad' WHERE seq=502", [])
+            .unwrap();
+        assert!(read(&store).is_err());
     }
 }

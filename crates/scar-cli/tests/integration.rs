@@ -1203,7 +1203,11 @@ fn witness_reconciles_live_readonly_commands_detects_disk_edits_and_explains_rea
     let s = Sandbox::new();
     fs::create_dir_all(s.project.join("src")).unwrap();
     fs::write(s.project.join("src/app.py"), "x = 1\n").unwrap();
-    fs::write(s.project.join("pyproject.toml"), "[project]\nname = 'demo'\n").unwrap();
+    fs::write(
+        s.project.join("pyproject.toml"),
+        "[project]\nname = 'demo'\n",
+    )
+    .unwrap();
 
     // Install ONLY test-before-release (no Count gate) to verify Trap 2 history_filter.
     let release_only = r#"[[gates]]
@@ -1228,8 +1232,20 @@ message = "Run tests before releasing."
     };
 
     // Ordinary Read/Grep/Edit never sample witness.
-    success(hook("w", "PreToolUse", "Read", json!({"file_path":"src/app.py"}), "r1"));
-    success(hook("w", "PostToolUse", "Read", json!({"file_path":"src/app.py"}), "r1"));
+    success(hook(
+        "w",
+        "PreToolUse",
+        "Read",
+        json!({"file_path":"src/app.py"}),
+        "r1",
+    ));
+    success(hook(
+        "w",
+        "PostToolUse",
+        "Read",
+        json!({"file_path":"src/app.py"}),
+        "r1",
+    ));
     let read_witness: Option<String> = s
         .db()
         .query_row(
@@ -1241,8 +1257,20 @@ message = "Run tests before releasing."
     assert!(read_witness.is_none());
 
     // Passing pytest captures witness; completed read-only inline script & unknown queries allow publish.
-    success(hook("w", "PreToolUse", "Bash", json!({"command":"pytest"}), "t1"));
-    success(hook("w", "PostToolUse", "Bash", json!({"command":"pytest"}), "t1"));
+    success(hook(
+        "w",
+        "PreToolUse",
+        "Bash",
+        json!({"command":"pytest"}),
+        "t1",
+    ));
+    success(hook(
+        "w",
+        "PostToolUse",
+        "Bash",
+        json!({"command":"pytest"}),
+        "t1",
+    ));
     for (i, cmd) in [
         "wc -l src/app.py",
         "jq . pyproject.toml",
@@ -1253,10 +1281,28 @@ message = "Run tests before releasing."
     {
         let id = format!("q{i}");
         success(hook("w", "PreToolUse", "Bash", json!({"command":cmd}), &id));
-        success(hook("w", "PostToolUse", "Bash", json!({"command":cmd}), &id));
+        success(hook(
+            "w",
+            "PostToolUse",
+            "Bash",
+            json!({"command":cmd}),
+            &id,
+        ));
     }
-    success(hook("w", "PreToolUse", "Bash", json!({"command":"uv publish"}), "p1"));
-    success(hook("w", "PostToolUse", "Bash", json!({"command":"uv publish"}), "p1"));
+    success(hook(
+        "w",
+        "PreToolUse",
+        "Bash",
+        json!({"command":"uv publish"}),
+        "p1",
+    ));
+    success(hook(
+        "w",
+        "PostToolUse",
+        "Bash",
+        json!({"command":"uv publish"}),
+        "p1",
+    ));
 
     // An external/formatter disk edit changes metadata -> witness catches it and explain restores evidence_failure.
     let target = s.project.join("src/app.py");
@@ -1268,11 +1314,23 @@ message = "Run tests before releasing."
         .unwrap()
         .set_modified(old_mtime + Duration::from_secs(2))
         .unwrap();
-    let blocked = hook("w", "PreToolUse", "Bash", json!({"command":"uv publish"}), "p2");
+    let blocked = hook(
+        "w",
+        "PreToolUse",
+        "Bash",
+        json!({"command":"uv publish"}),
+        "p2",
+    );
     assert_eq!(blocked.status.code(), Some(2), "{blocked:?}");
     let stderr = text(&blocked.stderr);
-    assert!(stderr.contains("[scargate:test-before-release]"), "{stderr}");
-    assert!(stderr.contains("Workspace metadata differs from check #4"), "{stderr}");
+    assert!(
+        stderr.contains("[scargate:test-before-release]"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Workspace metadata differs from check #4"),
+        "{stderr}"
+    );
     let explanation = data(s.run(&["explain", "1", "--json"]));
     assert_eq!(
         explanation["evidence_failure"],
@@ -1280,8 +1338,20 @@ message = "Run tests before releasing."
     );
 
     // Pure IDE edit with zero intervening commands also fails with WorkspaceWitnessChanged.
-    success(hook("ide", "PreToolUse", "Bash", json!({"command":"pytest"}), "it1"));
-    success(hook("ide", "PostToolUse", "Bash", json!({"command":"pytest"}), "it1"));
+    success(hook(
+        "ide",
+        "PreToolUse",
+        "Bash",
+        json!({"command":"pytest"}),
+        "it1",
+    ));
+    success(hook(
+        "ide",
+        "PostToolUse",
+        "Bash",
+        json!({"command":"pytest"}),
+        "it1",
+    ));
     let old_mtime2 = fs::metadata(&target).unwrap().modified().unwrap();
     fs::write(&target, "x = 3  # ide edit\n").unwrap();
     fs::File::options()
@@ -1290,7 +1360,13 @@ message = "Run tests before releasing."
         .unwrap()
         .set_modified(old_mtime2 + Duration::from_secs(2))
         .unwrap();
-    let ide_blocked = hook("ide", "PreToolUse", "Bash", json!({"command":"uv publish"}), "ip1");
+    let ide_blocked = hook(
+        "ide",
+        "PreToolUse",
+        "Bash",
+        json!({"command":"uv publish"}),
+        "ip1",
+    );
     assert_eq!(ide_blocked.status.code(), Some(2), "{ide_blocked:?}");
     assert!(text(&ide_blocked.stderr).contains("Workspace metadata differs from check #2"));
 
@@ -1303,13 +1379,31 @@ message = "Run tests before releasing."
         "bgt1",
     ));
     assert_eq!(
-        hook("bg", "PreToolUse", "Bash", json!({"command":"uv publish"}), "bgp1")
-            .status
-            .code(),
+        hook(
+            "bg",
+            "PreToolUse",
+            "Bash",
+            json!({"command":"uv publish"}),
+            "bgp1"
+        )
+        .status
+        .code(),
         Some(2)
     );
-    success(hook("bg2", "PreToolUse", "Bash", json!({"command":"pytest"}), "t2"));
-    success(hook("bg2", "PostToolUse", "Bash", json!({"command":"pytest"}), "t2"));
+    success(hook(
+        "bg2",
+        "PreToolUse",
+        "Bash",
+        json!({"command":"pytest"}),
+        "t2",
+    ));
+    success(hook(
+        "bg2",
+        "PostToolUse",
+        "Bash",
+        json!({"command":"pytest"}),
+        "t2",
+    ));
     success(hook(
         "bg2",
         "PreToolUse",
@@ -1326,9 +1420,15 @@ message = "Run tests before releasing."
             "tool_response":{"interrupted":false,"backgroundTaskId":"task-9"}}),
     ));
     assert_eq!(
-        hook("bg2", "PreToolUse", "Bash", json!({"command":"uv publish"}), "bgp2")
-            .status
-            .code(),
+        hook(
+            "bg2",
+            "PreToolUse",
+            "Bash",
+            json!({"command":"uv publish"}),
+            "bgp2"
+        )
+        .status
+        .code(),
         Some(2)
     );
 
@@ -1413,7 +1513,10 @@ fn wrappers_git_global_flags_and_recursive_delete_globs_are_enforced() {
             r#"git -c user.name="A B" commit --no-verify -m x"#,
             "keep-checks",
         ),
-        ("git --no-pager -c core.editor=true commit --no-verify -m x", "keep-checks"),
+        (
+            "git --no-pager -c core.editor=true commit --no-verify -m x",
+            "keep-checks",
+        ),
         ("rm -rf ./*", "recursive-delete"),
         ("rm -rf ./", "recursive-delete"),
         ("rm -rf ../*", "recursive-delete"),
@@ -1441,4 +1544,218 @@ fn wrappers_git_global_flags_and_recursive_delete_globs_are_enforced() {
     ] {
         success(pre(allowed));
     }
+}
+
+#[test]
+fn v0211_runners_scope_y9_operations_and_inspect_options_end_to_end() {
+    let s = Sandbox::new();
+    fs::create_dir_all(s.project.join("packages/a")).unwrap();
+    fs::create_dir_all(s.project.join("packages/b")).unwrap();
+    fs::write(s.project.join("packages/a/app.py"), "x = 1\n").unwrap();
+    fs::write(s.project.join("packages/b/app.py"), "y = 1\n").unwrap();
+    fs::create_dir_all(s.state.join("gates")).unwrap();
+    fs::write(
+        s.state.join("gates/v23.toml"),
+        r#"
+[[gates]]
+id = "test-before-release"
+trigger = { kind = "pre_tool", tool = "shell", operations = ["publish.uv", "publish.cargo"] }
+condition = { type = "require_latest", event = { kind = "post_tool", tool = "shell", operations = ["test.pytest", "test.cargo"], outcome = "ok" }, invalidate_on = { kind = "pre_tool", effect = "workspace_write" } }
+decision = "deny"
+on_parse_error = "deny"
+message = "Run tests before publishing."
+
+[[gates]]
+id = "git-history"
+trigger = { kind = "pre_tool", tool = "shell", operations = ["git.push_force", "git.reset_hard", "git.clean_force", "git.commit_amend"] }
+condition = { type = "match" }
+decision = "deny"
+on_parse_error = "deny"
+message = "Preserve history."
+"#,
+    )
+    .unwrap();
+    success(s.run(&["validate", "--client", "claude"]));
+
+    let hook = |event: &str, id: &str, cmd: &str, ok: Option<bool>| {
+        let mut body = json!({
+            "session_id": "v0211",
+            "cwd": s.project,
+            "tool_use_id": id,
+            "tool_name": "Bash",
+            "tool_input": {"command": cmd}
+        });
+        if let Some(passed) = ok {
+            body["tool_response"] = json!({"interrupted": false, "is_error": !passed});
+        }
+        s.hook("claude", event, "enforce", body)
+    };
+
+    // 1. `uv publish --help` is not falsely blocked under structured `operations`.
+    success(hook("PreToolUse", "h0", "uv publish --help", None));
+    // `git push -n` (dry-run) is allowed; `git commit --amend` is blocked.
+    success(hook("PreToolUse", "g0", "git push -n origin main", None));
+    assert_eq!(
+        hook(
+            "PreToolUse",
+            "g1",
+            "git --no-pager commit --amend -m x",
+            None
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+
+    // 2. Preview pytest runs without PreTool block, but does NOT earn a release credential
+    //    and reports the exact preview flag in the denial message and `scar explain --json`.
+    success(hook(
+        "PreToolUse",
+        "p1",
+        "uv run pytest --collect-only",
+        None,
+    ));
+    success(hook(
+        "PostToolUse",
+        "p1",
+        "uv run pytest --collect-only",
+        Some(true),
+    ));
+    let denied_preview = hook("PreToolUse", "rel1", "uv publish", None);
+    assert_eq!(denied_preview.status.code(), Some(2));
+    let stderr_preview = text(&denied_preview.stderr);
+    assert!(
+        stderr_preview.contains("--collect-only") && stderr_preview.contains("pytest -q"),
+        "{stderr_preview}"
+    );
+
+    // 3. Real `cd packages/a && uv run pytest -q` authorizes packages/a publish, not packages/b.
+    success(hook(
+        "PreToolUse",
+        "t1",
+        "cd packages/a && uv run pytest -q",
+        None,
+    ));
+    success(hook(
+        "PostToolUse",
+        "t1",
+        "cd packages/a && uv run pytest -q",
+        Some(true),
+    ));
+    let denied_b = hook("PreToolUse", "rel2", "cd packages/b && uv publish", None);
+    assert_eq!(denied_b.status.code(), Some(2));
+    assert!(
+        text(&denied_b.stderr).contains("different directory"),
+        "{}",
+        text(&denied_b.stderr)
+    );
+    success(hook(
+        "PreToolUse",
+        "rel3",
+        "cd packages/a && uv publish",
+        None,
+    ));
+
+    // 4. Hidden `inspect-options` CLI exports single-source-of-truth option tables.
+    let opts = data(s.run(&["inspect-options", "--tool", "pytest"]));
+    let names: Vec<&str> = opts
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"--collectonly"));
+    assert!(names.contains(&"--setuponly"));
+    assert!(names.contains(&"--setupplan"));
+
+    // 5. R2 P1-1: Real adapter -> CLI -> matcher path keeps directory-independent `.env`
+    //    protection even after `scar-adapters` pre-classifies `target_classes` under dynamic `cd`.
+    fs::write(
+        s.state.join("gates/env.toml"),
+        r#"
+[[gates]]
+id = "private-env"
+trigger = { kind = "pre_tool", tool = "shell", path_globs = ["**/.env", "**/.env.*"], exclude_globs = ["**/.env.example"] }
+condition = { type = "match" }
+decision = "deny"
+on_parse_error = "deny"
+message = "Never write private .env files."
+"#,
+    )
+    .unwrap();
+    success(s.run(&["validate", "--client", "claude"]));
+    assert_eq!(
+        hook(
+            "PreToolUse",
+            "env1",
+            r#"cd "$VAR" && echo X=1 > .env"#,
+            None
+        )
+        .status
+        .code(),
+        Some(2),
+        "dynamic cd must not strip .env protection in real CLI pipeline"
+    );
+    success(hook(
+        "PreToolUse",
+        "env2",
+        r#"cd "$VAR" && echo X=1 > .env.example"#,
+        None,
+    ));
+    success(hook(
+        "PreToolUse",
+        "env3",
+        r#"cd "$VAR" && echo X=1 > readme.txt"#,
+        None,
+    ));
+}
+
+#[test]
+fn hook_profiling_is_opt_in_numeric_and_does_not_change_the_protocol() {
+    let s = Sandbox::new();
+    let dir = s.home.join("profiles");
+    fs::create_dir(&dir).unwrap();
+    let invoke = |value: &str, out: &Path| {
+        let mut child = s
+            .scar(&[
+                "hook",
+                "--event",
+                "PreToolUse",
+                "--mode",
+                "enforce",
+                "--client",
+                "claude",
+                "--scargate-managed",
+            ])
+            .env("SCARGATE_PROFILE", value)
+            .env("SCARGATE_PROFILE_DIR", out)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(
+            child.stdin.take().unwrap(),
+            &json!({
+                "cwd":s.project, "session_id":"private-session", "tool_name":"Bash",
+                "tool_input":{"command":"git status"}
+            }),
+        )
+        .unwrap();
+        success(child.wait_with_output().unwrap())
+    };
+    let off = invoke("0", &dir);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    let on = invoke("1", &dir);
+    assert_eq!((off.stdout, off.stderr), (on.stdout, on.stderr));
+    let file = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let profile: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert!(profile["persist_us"].is_u64());
+    assert!(profile
+        .as_object()
+        .unwrap()
+        .values()
+        .all(|v| v.is_u64() || v.is_boolean()));
+    invoke("1", &s.project);
+    assert_eq!(fs::read_dir(&s.project).unwrap().count(), 1);
 }

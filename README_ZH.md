@@ -54,13 +54,13 @@ Windows 上的 Codex 钩子使用 PowerShell 调用运算符 `&`，Claude 保留
 
 `scar doctor` 检查挂载配置，并在临时状态目录中启动真实子进程，验证模拟请求能否正确放行或拒绝。自检通过仍需确认实际客户端已授权钩子并发送事件。
 
-## v0.2.10 如何判断执行结果
+## v0.2.11 如何判断执行结果
 
 解析器支持 Bash 的 ANSI-C 引号（`$'...'`）、heredoc、here-string、高频包装器（`sudo`、`env`、`timeout`、`nice`、`stdbuf`、`nohup`、`time`、`xargs`、`command`、`builtin`、`exec`；Windows 原生等待命令 `timeout /t` 保持原样不解包）和嵌套命令。带引号的 heredoc 交给 `cat` 时是数据，交给 `bash` 时会被当作脚本分析。`pytest` 后另起一行执行 `echo ok` 会掩盖测试结果，结尾单独的换行则不影响。相同拦截强度下，已确认的违规优先。单纯解析失败时，`[scargate:parse-error]` 会说明语法或作用域问题，不附带业务恢复建议。
 
 [Claude 示例规则](eval/policies/claude_release.toml) 使用 `effect = "workspace_write"` 判断测试是否过期、重试计数是否清零。每次调用拆分三项静态事实：已知写入原语的具体目标、未知副作用（除少量有界只读查询外，外部程序默认记为未知副作用）以及检查动作本身。
 
-- **工作树轻量 `stat` 证物（Witness）**　仅在“测试通过凭证落库”与“受测试保鲜约束的发布前检查（先冻结评估历史窗口再采样）”两处采样按相对路径排序的 `(类型, 路径, 大小, mtime_ns)` 摘要，普通 `Read`/`Grep`/`Edit` 零扫描。按目录名跳过 `.git`、`.pytest_cache`、`__pycache__`、`.mypy_cache`、`.ruff_cache`、`.venv`、`node_modules`、`target`，并精确排除当前活跃的 `<state>/state.db`、`<state>/state.db-wal`、`<state>/state.db-shm`、`<state>/state.db-journal` 四个文件（扫描范围内的源码、锁文件和 `.scargate` 策略均纳入；目录名恰与上述跳过目录同名的子目录会按组件名跳过）。上限 8,000 文件（32,000 遍历目录项），超限或不可用时干净退化为静态保守分类。若两次证物完整、非空且一致，中间已完成且可靠配对的表外只读命令（`wc`、`jq`、`tree`、`gh pr view`、`cargo metadata`、只读 `python -c "print(...)"`）不再误作废测试凭证；若元数据发生变化（如 `cargo fmt`、`python script.py`、`git checkout` 或 IDE 手动改文件），则以 `workspace_witness_changed` 拒绝发布。Witness 绝不放行被独立 Gate 拒绝的操作，绝不撤销已确认写入、未完成/未唯一配对的写入或后台任务（`&`、`run_in_background`、`backgroundTaskId`），也绝不用于触发 `reset_event`。它是有界的工作树元数据变化检测机制（出栈复检子目录但不使用 OS 目录句柄），不保证文件内容逐字节一致或覆盖所有外部副作用。另外，在测试成功后于同一条 `&&` 链内继续写文件（如 `pytest && echo build > src/stamp.py`）属于既有检查资格缺口，已排入 `0.2.11` 修复。
+- **工作树轻量 `stat` 证物（Witness）**　在合格的前置证据产生时（包括策略指定的 PreTool），或发布前有历史证物可比较时，先冻结需要的历史窗口，再采样按相对路径排序的 `(类型, 路径, 大小, mtime_ns)` 摘要，普通 `Read`/`Grep`/`Edit` 零扫描。按目录名跳过 `.git`、`.pytest_cache`、`__pycache__`、`.mypy_cache`、`.ruff_cache`、`.venv`、`node_modules`、`target`，并精确排除当前活跃的 `<state>/state.db`、`<state>/state.db-wal`、`<state>/state.db-shm`、`<state>/state.db-journal` 四个文件（扫描范围内的源码、锁文件和 `.scargate` 策略均纳入；目录名恰与上述跳过目录同名的子目录会按组件名跳过）。上限 8,000 文件（32,000 遍历目录项），超限或不可用时干净退化为静态保守分类。若两次证物完整、非空且一致，中间已完成且可靠配对的表外只读命令（`wc`、`jq`、`tree`、`gh pr view`、`cargo metadata`、只读 `python -c "print(...)"`）不再误作废测试凭证；若元数据发生变化（如 `cargo fmt`、`python script.py`、`git checkout` 或 IDE 手动改文件），则以 `workspace_witness_changed` 拒绝发布。Witness 绝不放行被独立 Gate 拒绝的操作，绝不撤销已确认写入、未完成/未唯一配对的写入或后台任务（`&`、`run_in_background`、`backgroundTaskId`），也绝不用于触发 `reset_event`。它是有界的工作树元数据变化检测机制（出栈复检子目录但不使用 OS 目录句柄），不保证文件内容逐字节一致或覆盖所有外部副作用。同一条 `&&` 链内测试结束后再写文件，会使本次测试失去发布授权资格。
 - **已知写入原语目标保护边界（决策 2A）**　路径门禁仅检查已知写入原语（重定向、`tee`/`sed -i`/`cp`/`mv`/`rm`、`Edit`/`Write`/`apply_patch`）的目标；变量和未加引号通配符记为动态目标，默认放行，设置 `strict_dynamic_targets = true` 后按 `on_parse_error` 处理。解释器脚本、`make`、格式化器、`git checkout` 等不在静态路径门禁覆盖范围内，但对发布测试保鲜由工作树 Witness（或退化态静态保守分类）兜底。
 
 `scar explain <id> --json` 现已恢复输出干预记录的结构化 `evidence_failure`（含 `workspace_witness_changed`）。有调用 ID 时 Scargate 会关联开始与结束事件：测试期间发生修改会使结果失效，明确失败的编辑不能清零重试计数。历史窗口限于同一会话和工作区最近 500 条事件。完整契约见 [v0.2.10–v0.2.12 执行规格书](docs/v0210_execution_spec.md)。
@@ -73,12 +73,15 @@ Windows 上的 Codex 钩子使用 PowerShell 调用运算符 `&`，Claude 保留
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --release --locked -p scar-cli
-python -m pytest -q eval/
+python -m pytest -q eval/ --ignore=eval/v23
+python -m pytest -v -s eval/v23/
 python eval/replay_v22.py --fixtures
 python eval/bench_latency.py
 ```
 
-`v0.2.10` 本机 Windows 在完整缓存下通过了 **Rust 210 项、Python 155 项测试**，Clippy 零警告，发布版构建成功；**39 组原生协议样例、200 个钩子事件**全部符合预期，误拦 0 次。协议测试只把命令作为数据发送给钩子，所有离线检查均不调用模型。（下方 Eval v2.2 180 场历史回放统计与 Windows 延迟实测数据仍归属 `v0.2.0` 基线；冻结的 v2.2 逐调用评分器早于 `v0.2.10` 新增包装器与参数识别，将在 `0.2.11` 由独立旁路见证器裁判取代。）
+如需分阶段计时，设置 `SCARGATE_PROFILE=1`。每次完成的钩子会在系统临时目录生成独立的 `scargate-hook-*.json`。可用 `SCARGATE_PROFILE_DIR` 指定工作区外的已有目录。报告只含耗时、计数和采样标记。测量端到端延迟时请关闭该开关。
+
+`v0.2.11` 在本机 Windows 使用完整缓存，通过了 **237 项 Rust 测试、172 项 Python 测试**，Clippy 零警告，发布版构建成功。**39 组原生协议样例、200 个钩子事件**全部符合预期，误拦 0 次。Eval v2.3 的 T6/T7 实跑 8 项，无跳过或基础设施错误。协议样例只把命令作为数据交给钩子，v2.3 使用隔离启动器和模拟发布。下方 Eval v2.2 历史回放与 Windows 延迟数据仍归属 `v0.2.0` 基线。
 
 ## Eval v2.2
 

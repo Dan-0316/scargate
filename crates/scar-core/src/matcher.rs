@@ -2,14 +2,19 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::rc::Rc;
 
 use regex::Regex;
 use regex_syntax::ast::{parse::Parser, Ast, RepetitionKind};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::operation::{
+    analyze_shell_operations, ArgView, ExecutionMode, OperationAnalysis, OPERATION_ANALYSIS_VERSION,
+};
 use crate::path::{marker_key, CanonicalPath, PathError, PathMatcher, PathResolver, TargetClass};
 use crate::schema::TriState::{Matched, NotMatched, Unknown};
 use crate::schema::{AppliesWhen, Effect, EventKind, EventSpec, Outcome, TriState};
@@ -54,6 +59,8 @@ pub struct RuntimeEvent {
     pub output_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_witness: Option<WorkspaceWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operations: Option<OperationAnalysis>,
 }
 
 pub fn canonical_tool(name: &str) -> String {
@@ -75,6 +82,38 @@ fn deserialize_tool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D
 }
 
 impl RuntimeEvent {
+    pub fn analyze_operations(&mut self, resolver: Option<&PathResolver>) {
+        if let Some(shell) = self.shell() {
+            self.operations = Some(analyze_shell_operations(
+                &shell,
+                &self.workspace_root,
+                &self.cwd,
+                resolver,
+            ));
+        }
+    }
+
+    /// Return persisted operation facts if present, or derive them conservatively from the
+    /// parsed shell without using today's filesystem state for historical rows (`seq != 0`).
+    pub fn operation_analysis(
+        &self,
+        resolver: Option<&PathResolver>,
+    ) -> Option<Cow<'_, OperationAnalysis>> {
+        if let Some(ops) = &self.operations {
+            if ops.version == OPERATION_ANALYSIS_VERSION {
+                return Some(Cow::Borrowed(ops));
+            }
+        }
+        let shell = self.shell()?;
+        let live_resolver = (self.seq == 0).then_some(resolver).flatten();
+        Some(Cow::Owned(analyze_shell_operations(
+            &shell,
+            &self.workspace_root,
+            &self.cwd,
+            live_resolver,
+        )))
+    }
+
     pub fn classify_targets(&mut self, resolver: Option<&PathResolver>) {
         if !self.write_targets.is_empty() {
             self.target_classes = self
@@ -91,53 +130,110 @@ impl RuntimeEvent {
         use_recorded: bool,
     ) -> impl Iterator<Item = (Option<TargetClass>, Option<CanonicalPath>)> + 'a {
         use TargetClass::*;
-        let segments = shell.into_iter().flat_map(|s| &s.segments);
-        let mut hints = segments.clone().flat_map(|segment| {
-            segment
-                .write_targets
-                .iter()
-                .enumerate()
-                .map(|(i, path)| (path, segment.target_hints.get(i).copied().flatten()))
-        });
-        let fallback = segments
+        let ops = self.operation_analysis(resolver);
+        let seg_cwds: Vec<Option<String>> = ops
+            .as_deref()
+            .map(|analysis| {
+                analysis
+                    .operations
+                    .iter()
+                    .map(|op| op.effective_cwd.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut target_meta: Vec<(&'a str, Option<TargetClass>, Option<String>, bool)> = Vec::new();
+        if let Some(shell) = shell {
+            for (seg_idx, segment) in shell.segments.iter().enumerate() {
+                let cwd_override = seg_cwds.get(seg_idx).cloned().flatten();
+                let scope_unknown = ops
+                    .as_deref()
+                    .and_then(|a| a.operations.get(seg_idx))
+                    .is_some_and(|op| op.shell_cwd_unknown);
+                for (i, path) in segment.write_targets.iter().enumerate() {
+                    target_meta.push((
+                        path.as_str(),
+                        segment.target_hints.get(i).copied().flatten(),
+                        cwd_override.clone(),
+                        scope_unknown || segment.target_uses_wrapper_cwd(i),
+                    ));
+                }
+            }
+        }
+        let mut meta_iter = target_meta.into_iter();
+        let fallback = shell
+            .into_iter()
             .filter(|_| self.write_targets.is_empty())
+            .flat_map(|s| &s.segments)
             .flat_map(|s| &s.write_targets);
         self.write_targets
             .iter()
             .chain(fallback)
             .enumerate()
             .map(move |(i, target)| {
-                let shell_target = hints.next().filter(|(path, _)| *path == target);
+                let shell_target = meta_iter
+                    .next()
+                    .filter(|(path, _, _, _)| *path == target.as_str());
                 // A link may have moved or disappeared since the original hook.
                 if use_recorded && self.seq != 0 {
                     if let Some(class) = self.target_classes.get(i) {
                         return (*class, None);
                     }
                 }
-                // The inner shell that opened a redirect can have a different dialect.
-                let hint = match shell_target {
+                // Distinguish the operand's own lexical hint (`$OUT`, `/dev/null`) from a
+                // cached `TargetClass::Dynamic` caused solely by an unknown leading `cd`!
+                // When `shell_target` is present, never let `self.target_classes` override the
+                // operand hint and suppress the directory-independent `literal_probe` below.
+                let (operand_hint, eff_cwd, scope_unknown) = match shell_target {
                     // Legacy heredocs omitted the raw command as well as lexical hints.
-                    Some((_, None))
+                    Some((_, None, cwd_ov, unk))
                         if self.seq != 0
                             && self.raw_command.is_none()
                             && self.target_classes.is_empty() =>
                     {
-                        TargetClass::special(
-                            target,
-                            self.dialect,
-                            target.contains(['$', '`', '*', '?', '[']),
+                        (
+                            TargetClass::special(
+                                target,
+                                self.dialect,
+                                target.contains(['$', '`', '*', '?', '[']),
+                            ),
+                            cwd_ov,
+                            unk,
                         )
                     }
-                    Some((_, hint)) => hint,
-                    None => TargetClass::special(target, self.dialect, false),
+                    Some((_, hint, cwd_ov, unk)) => (hint, cwd_ov, unk),
+                    None => (
+                        TargetClass::special(target, self.dialect, false)
+                            .or_else(|| self.target_classes.get(i).copied().flatten()),
+                        None,
+                        false,
+                    ),
+                };
+                if matches!(operand_hint, Some(Sink | Dynamic)) {
+                    return (operand_hint, None);
                 }
-                .or_else(|| self.target_classes.get(i).copied().flatten());
-                if matches!(hint, Some(Sink | Dynamic)) {
-                    return (hint, None);
+                // Relative targets after an unresolved `cd` (e.g. `cd "$VAR" && echo x > .env`):
+                // keep `TargetClass::Dynamic` for workspace-write uncertainty, while still
+                // supplying a literal-operand lexical path so directory-independent protections
+                // (`**/.env*`, `**/generated/**`) never silently drop when the target itself is
+                // literal — even after `scar-adapters` pre-populated `self.target_classes`.
+                let is_abs = crate::scope::is_absolute_path(&self.workspace_root, target);
+                if scope_unknown && !is_abs {
+                    let literal_probe = (!target.contains(['$', '`', '*', '?', '[']))
+                        .then(|| {
+                            CanonicalPath::lexical(
+                                &self.workspace_root,
+                                "__scargate_unknown_cwd__",
+                                target,
+                            )
+                            .ok()
+                        })
+                        .flatten();
+                    return (Some(Dynamic), literal_probe);
                 }
+                let base_cwd = eff_cwd.as_deref().unwrap_or(&self.cwd);
                 let path = match resolver {
-                    Some(r) => r.resolve_from(&self.cwd, Path::new(target)),
-                    None => CanonicalPath::lexical(&self.workspace_root, &self.cwd, target),
+                    Some(r) => r.resolve_from(base_cwd, Path::new(target)),
+                    None => CanonicalPath::lexical(&self.workspace_root, base_cwd, target),
                 };
                 match path {
                     Ok(path) => {
@@ -241,12 +337,58 @@ pub fn matches_applies_when(scope: &AppliesWhen, cwd: &Path) -> Result<TriState,
     Ok(scan().unwrap_or(Unknown))
 }
 
-/// Compile once per history scan, not once per stored event.
+/// Concrete segment/operation hit within a shell event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OperationMatch {
+    pub segment: usize,
+    pub operation: usize,
+}
+
+type CommandCell<'a> = Rc<OnceCell<CommandPattern<'a>>>;
+type PathCell = Rc<OnceCell<Option<PathMatcher>>>;
+
+/// Shared only for one hook. A pattern can be reused across gates and playbooks,
+/// while whole-event, status, preview and path-resolution semantics stay local.
+#[derive(Default)]
+pub struct MatcherCache<'a> {
+    commands: HashMap<&'a str, CommandCell<'a>>,
+    paths: HashMap<(&'a [String], &'a [String]), PathCell>,
+    tools: HashMap<&'a str, Rc<str>>,
+}
+
+impl<'a> MatcherCache<'a> {
+    pub(crate) fn matcher(&mut self, spec: &'a EventSpec) -> EventMatcher<'a> {
+        let command = self
+            .commands
+            .entry(spec.command_regex.as_deref().unwrap_or_default())
+            .or_default()
+            .clone();
+        let paths = self
+            .paths
+            .entry((&spec.path_globs, &spec.exclude_globs))
+            .or_default()
+            .clone();
+        let tool = spec.tool.as_deref().map(|tool| {
+            self.tools
+                .entry(tool)
+                .or_insert_with(|| canonical_tool(tool).into())
+                .clone()
+        });
+        EventMatcher {
+            spec,
+            tool,
+            command,
+            paths,
+            whole_event: false,
+        }
+    }
+}
+
 pub(crate) struct EventMatcher<'a> {
     spec: &'a EventSpec,
-    tool: Option<String>,
-    command: OnceCell<CommandPattern<'a>>,
-    paths: OnceCell<Option<PathMatcher>>,
+    tool: Option<Rc<str>>,
+    command: CommandCell<'a>,
+    paths: PathCell,
     whole_event: bool,
 }
 
@@ -255,19 +397,19 @@ impl<'a> EventMatcher<'a> {
         Self {
             spec,
             whole_event: false,
-            tool: spec.tool.as_deref().map(canonical_tool),
-            command: OnceCell::new(),
-            paths: OnceCell::new(),
+            tool: spec.tool.as_deref().map(|name| canonical_tool(name).into()),
+            command: Rc::default(),
+            paths: Rc::default(),
         }
     }
 
-    /// One dangerous segment or path can trigger a gate. A narrow exception
-    /// must cover the entire operation before it can exempt that gate.
-    pub(crate) fn exception(spec: &'a EventSpec) -> Self {
-        Self {
-            whole_event: true,
-            ..Self::new(spec)
-        }
+    pub(crate) fn spec(&self) -> &'a EventSpec {
+        self.spec
+    }
+
+    pub(crate) fn whole(mut self) -> Self {
+        self.whole_event = true;
+        self
     }
 
     pub(crate) fn matches(
@@ -313,33 +455,92 @@ impl<'a> EventMatcher<'a> {
         }
     }
 
-    pub(crate) fn target_status_attributable(&self, shell: &ParsedShell, outcome: Outcome) -> bool {
+    /// Return every segment index matching this spec's `operations` and/or `command_regex`.
+    /// When both are present, both must match the SAME segment.
+    pub(crate) fn matching_segments(
+        &self,
+        shell: &ParsedShell,
+        ops: Option<&OperationAnalysis>,
+        include_test_previews: bool,
+    ) -> Option<Vec<OperationMatch>> {
+        let pattern = self
+            .spec
+            .command_regex
+            .as_deref()
+            .map(|src| self.command.get_or_init(|| CommandPattern::new(src)));
+        let has_ops = !self.spec.operations.is_empty();
+        if !has_ops && pattern.is_none() {
+            return Some(Vec::new());
+        }
+        let mut hits = Vec::new();
+        for (seg_idx, segment) in shell.segments.iter().enumerate() {
+            let facts = ops.and_then(|a| a.operations.get(seg_idx));
+            if has_ops {
+                let Some(facts) = facts else {
+                    continue;
+                };
+                let op_hit = self.spec.operations.iter().any(|wanted| {
+                    facts.has_operation(*wanted)
+                        && (include_test_previews && wanted.is_test()
+                            || facts.mode != ExecutionMode::Preview)
+                });
+                if !op_hit {
+                    continue;
+                }
+            }
+            if let Some(pat) = pattern {
+                let raw_hit = pat.matches_segment(segment)?;
+                let routed_hit = if !raw_hit && !self.whole_event {
+                    // Routed target view supplements legacy regexes (e.g. `uv run pytest`
+                    // matching `^pytest`), never broadening `must_allow` exceptions.
+                    facts
+                        .and_then(|f| f.routed_args(segment))
+                        .and_then(|(program, view)| pat.matches_args(program, view))
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if !raw_hit && !routed_hit {
+                    continue;
+                }
+            }
+            hits.push(OperationMatch {
+                segment: seg_idx,
+                operation: seg_idx,
+            });
+        }
+        Some(hits)
+    }
+
+    pub(crate) fn target_status_attributable(
+        &self,
+        shell: &ParsedShell,
+        ops: Option<&OperationAnalysis>,
+        outcome: Outcome,
+    ) -> bool {
         // A canonical post result can report failure independently of the final
         // pipeline status (hiddenRunFailure). Keep legacy release criteria strict.
         if self.spec.kind == EventKind::PostTool && outcome == Outcome::Fail {
             return true;
         }
-        // A raw match across several commands cannot identify which one's result we saw.
-        let Some(source) = &self.spec.command_regex else {
+        let Some(hits) = self.matching_segments(shell, ops, true) else {
             return false;
         };
-        let pattern = self.command.get_or_init(|| CommandPattern::new(source));
-        shell
-            .segments
-            .iter()
-            .rev()
-            .find(|s| pattern.matches_segment(s) == Some(true))
+        hits.last()
+            .and_then(|m| shell.segments.get(m.segment))
             .is_some_and(|s| s.status_attributable)
     }
 
     fn content(&self, event: &RuntimeEvent, resolver: Option<&PathResolver>) -> TriState {
         if self.whole_event
             && !event.additional_tools.is_empty()
-            && (self.tool.is_some() || self.spec.command_regex.is_some())
+            && (self.tool.is_some()
+                || self.spec.command_regex.is_some()
+                || !self.spec.operations.is_empty())
         {
             return NotMatched;
         }
-        if let Some(tool) = &self.tool {
+        if let Some(tool) = self.tool.as_deref() {
             if !event
                 .tool
                 .iter()
@@ -351,6 +552,7 @@ impl<'a> EventMatcher<'a> {
         }
         if !self.whole_event
             && self.spec.command_regex.is_none()
+            && self.spec.operations.is_empty()
             && self.spec.effect.is_none()
             && self.spec.path_globs.is_empty()
             && self.spec.exclude_globs.is_empty()
@@ -368,14 +570,57 @@ impl<'a> EventMatcher<'a> {
         if writes == NotMatched {
             return NotMatched;
         }
-        if let Some(source) = &self.spec.command_regex {
-            let pattern = self.command.get_or_init(|| CommandPattern::new(source));
-            let Some(matched) = pattern.matches(
-                event.raw_command.as_deref(),
-                shell.as_deref(),
-                self.whole_event,
-            ) else {
-                return Unknown;
+        let has_cmd_filter = self.spec.command_regex.is_some() || !self.spec.operations.is_empty();
+        if has_cmd_filter {
+            let ops = event.operation_analysis(resolver);
+            let include_test_previews = self.spec.kind == EventKind::PostTool
+                || self.spec.kind == EventKind::PostToolFailure;
+            let matched = match (shell.as_deref(), self.whole_event) {
+                (Some(parsed), false) if !parsed.segments.is_empty() => {
+                    let Some(hits) =
+                        self.matching_segments(parsed, ops.as_deref(), include_test_previews)
+                    else {
+                        return Unknown;
+                    };
+                    !hits.is_empty()
+                }
+                (Some(parsed), true) if !parsed.segments.is_empty() => {
+                    if !self.spec.operations.is_empty() {
+                        let Some(hits) =
+                            self.matching_segments(parsed, ops.as_deref(), include_test_previews)
+                        else {
+                            return Unknown;
+                        };
+                        hits.len() == parsed.segments.len()
+                    } else if let Some(source) = &self.spec.command_regex {
+                        let pattern = self.command.get_or_init(|| CommandPattern::new(source));
+                        let Some(m) =
+                            pattern.matches(event.raw_command.as_deref(), Some(parsed), true)
+                        else {
+                            return Unknown;
+                        };
+                        m
+                    } else {
+                        false
+                    }
+                }
+                _ => {
+                    if !self.spec.operations.is_empty() {
+                        false
+                    } else if let Some(source) = &self.spec.command_regex {
+                        let pattern = self.command.get_or_init(|| CommandPattern::new(source));
+                        let Some(m) = pattern.matches(
+                            event.raw_command.as_deref(),
+                            shell.as_deref(),
+                            self.whole_event,
+                        ) else {
+                            return Unknown;
+                        };
+                        m
+                    } else {
+                        false
+                    }
+                }
             };
             if !matched {
                 return if commands_complete {
@@ -413,6 +658,11 @@ impl<'a> EventMatcher<'a> {
             || unknown_tool
             || workspace
                 && shell.is_some_and(|s| s.has_inline_script || s.has_unknown_side_effects);
+        let has_write_targets = !event.write_targets.is_empty()
+            || shell.is_some_and(|s| s.segments.iter().any(|seg| !seg.write_targets.is_empty()));
+        if !has_write_targets {
+            return if uncertain { Unknown } else { NotMatched };
+        }
         // Older rows stored dequoted operands. Recover expansion hints from the
         // original command without replacing recorded status or parse evidence.
         let legacy = event
@@ -430,6 +680,25 @@ impl<'a> EventMatcher<'a> {
             match class {
                 Some(TargetClass::Sink) => continue,
                 Some(TargetClass::Dynamic) => {
+                    if filtered && !workspace {
+                        if let Some(p) = path {
+                            let Some(paths) = self.paths.get_or_init(|| {
+                                PathMatcher::new(&self.spec.path_globs, &self.spec.exclude_globs)
+                                    .ok()
+                            }) else {
+                                return Unknown;
+                            };
+                            if paths.is_match(&p) {
+                                if !self.whole_event {
+                                    return Matched;
+                                }
+                                hit = true;
+                                continue;
+                            } else if self.whole_event {
+                                return NotMatched;
+                            }
+                        }
+                    }
                     uncertain |= workspace || self.spec.strict_dynamic_targets || self.whole_event;
                     continue;
                 }
@@ -574,12 +843,15 @@ impl<'a> CommandPattern<'a> {
     }
 
     fn matches_segment(&self, segment: &CommandSegment) -> Option<bool> {
-        let mut text = segment.program.clone();
-        for (idx, arg) in segment.args.iter().enumerate() {
+        self.matches_args(&segment.program, ArgView::new(segment, 0))
+    }
+
+    fn matches_args(&self, program: &str, view: ArgView<'_>) -> Option<bool> {
+        let mut text = program.to_owned();
+        for (idx, arg) in view.args().iter().enumerate() {
             text.push(' ');
-            let quote = arg.is_empty()
-                || arg.chars().any(char::is_whitespace)
-                || segment.literal_glob_args.contains(&idx);
+            let quote =
+                arg.is_empty() || arg.chars().any(char::is_whitespace) || view.literal_glob(idx);
             if !quote {
                 text.push_str(arg);
             } else if !arg.contains('\'') {
@@ -659,6 +931,7 @@ pub(crate) mod fixtures {
             exact_fingerprint: tool.into(),
             output_text: None,
             workspace_witness: None,
+            operations: None,
         }
     }
 
@@ -1280,7 +1553,7 @@ mod tests {
         let partial = shell(1, "rm .env; echo 'bad");
         assert_eq!(matches_event_spec(&command, &partial, None), Matched);
         assert_eq!(
-            EventMatcher::exception(&command).matches(&partial, None),
+            EventMatcher::new(&command).whole().matches(&partial, None),
             Unknown
         );
         assert_eq!(
@@ -1295,6 +1568,32 @@ mod tests {
                 &shell(1, "cd dir && git push --force; echo 'bad"),
                 None
             ),
+            Matched
+        );
+    }
+
+    #[test]
+    fn hook_cache_shares_patterns_but_not_results_or_exception_semantics() {
+        let spec: EventSpec = from_value(json!({
+            "kind":"pre_tool", "tool":"bash", "command_regex":"^pytest",
+            "path_globs":["**/out.txt"]
+        }))
+        .unwrap();
+        let alias = spec.clone();
+        let mut cache = MatcherCache::default();
+        let trigger = cache.matcher(&spec);
+        let exception = cache.matcher(&alias).whole();
+        let routed = shell(0, "uv run pytest > out.txt");
+        assert_eq!(trigger.matches(&routed, None), Matched);
+        assert!(Rc::ptr_eq(&trigger.command, &exception.command));
+        assert!(Rc::ptr_eq(&trigger.paths, &exception.paths));
+        assert_eq!(exception.matches(&routed, None), NotMatched);
+        assert_eq!(
+            trigger.matches(&shell(0, "pytest > different.txt"), None),
+            NotMatched
+        );
+        assert_eq!(
+            trigger.matches(&shell(0, "pytest > out.txt"), None),
             Matched
         );
     }

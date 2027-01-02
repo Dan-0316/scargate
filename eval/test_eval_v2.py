@@ -109,6 +109,14 @@ def test_real_retry_and_release_gates(tmp_path):
         dict(shell("claude", "cd dir && pytest 2>&1"), tool_response={"interrupted": False}),
         event="PostToolUse",
     )
+    submit(profile, root, "cd dir && uv publish")
+    submit(profile, root, "uv publish", "test-before-release")
+    submit(
+        profile,
+        root,
+        dict(shell("claude", f'cd "{root.as_posix()}" && pytest 2>&1'), tool_response={"interrupted": False}),
+        event="PostToolUse",
+    )
     submit(profile, root, "uv publish")
     submit(profile, root, edit("claude", "lib.py", "a", "b"))
     submit(profile, root, "uv publish", "test-before-release")

@@ -7,6 +7,7 @@ use crate::path::TargetClass;
 const MAX_CHARS: usize = 65_536;
 const MAX_SHELL_DEPTH: usize = 4;
 const MAX_GROUP_DEPTH: usize = 24;
+pub const PARSED_SHELL_VERSION: u16 = 2;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +41,36 @@ pub enum Connector {
     Newline,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionRelation {
+    #[default]
+    Sequential,
+    NestedSequential,
+    Subshell,
+    Expansion,
+    Pipeline,
+    Uncertain,
+}
+
+impl ExecutionRelation {
+    fn is_default(&self) -> bool {
+        *self == Self::Sequential
+    }
+
+    fn combine(outer: Self, inner: Self) -> Self {
+        use ExecutionRelation::*;
+        match (outer, inner) {
+            (Uncertain, _) | (_, Uncertain) => Uncertain,
+            (Expansion, _) | (_, Expansion) => Expansion,
+            (Subshell, _) | (_, Subshell) => Subshell,
+            (Pipeline, _) | (_, Pipeline) => Pipeline,
+            (NestedSequential, _) | (_, NestedSequential) => NestedSequential,
+            (Sequential, Sequential) => Sequential,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Redirection {
     pub operator: String,
@@ -61,16 +92,60 @@ pub struct CommandSegment {
     /// Positions in `args` that contained glob characters literally (quoted/escaped).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub literal_glob_args: Vec<usize>,
+    /// Positions in `args` that contained unquoted globs or shell expansions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_args: Vec<usize>,
+    /// Positions in `args` whose shell expansion may split into multiple argv elements
+    /// (unquoted expansions, brace expansions, or quoted `"$@"` / `"${arr[@]}"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_word_args: Vec<usize>,
     /// True when the unwrapped program token included an explicit directory separator.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_explicit_path: bool,
+    /// True when the unwrapped program token itself contained shell expansions or globs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program_dynamic: bool,
+    /// True when an outer wrapper (e.g. `timeout "$T"`) had dynamic arguments.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrapper_dynamic: bool,
+    /// True when an outer wrapper (e.g. `xargs`) cannot prove the inner command actually executed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrapper_unproved_exec: bool,
+    /// True when a wrapper changed directory or set directory-affecting env (`CDPATH`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrapper_changes_dir: bool,
+    /// Only these output operands were opened outside a directory-changing wrapper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_redirects: Option<std::ops::Range<usize>>,
+    /// True when inline env assignments overrode test runner option variables (`PYTEST_ADDOPTS`, `PYTEST_PLUGINS`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub env_overrides_test_options: bool,
+    /// True when this command had a command substitution child with write or unknown side effects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_unverified_expansion: bool,
+    /// Identifier grouping segments expanded from the same nested shell invocation (`bash -c ...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_group: Option<u32>,
     /// True when a known writer had an unsupported or incomplete option form.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub targets_incomplete: bool,
+    /// Execution ordering relationship relative to the top-level command list.
+    #[serde(default, skip_serializing_if = "ExecutionRelation::is_default")]
+    pub relation: ExecutionRelation,
     pub is_nested: bool,
     /// A successful shell result proves this command ran and succeeded.
     #[serde(default)]
     pub status_attributable: bool,
+}
+
+impl CommandSegment {
+    pub(crate) fn target_uses_wrapper_cwd(&self, index: usize) -> bool {
+        self.wrapper_changes_dir
+            && !self
+                .outer_redirects
+                .as_ref()
+                .is_some_and(|r| r.contains(&index))
+    }
 }
 
 fn mask_status(segments: &mut [CommandSegment]) {
@@ -79,9 +154,65 @@ fn mask_status(segments: &mut [CommandSegment]) {
     }
 }
 
+/// True when a shell builtin at THIS execution level may halt or disable subsequent execution
+/// (`exit`, `return`, or any `set` outside the tiny safe literal allowlist `-e`/`-u`/`-x`/
+/// `-o pipefail`/`-euo pipefail`), so any following test segment in the same list can NEVER
+/// prove it actually executed.
+fn halts_current_shell(program: &str, args: &[String], dynamic_args: &[usize]) -> bool {
+    if matches!(program, "exit" | "return") {
+        return true;
+    }
+    if program == "set" {
+        return !is_safe_set_invocation(args, dynamic_args);
+    }
+    false
+}
+
+/// Minimal conservative allowlist for `set` before a test command: only static `-e`, `-u`, `-x`,
+/// `-o pipefail`, and combined forms like `-eu`, `-eo pipefail`, `-euo pipefail`. Any other `set`
+/// form (including `set -n`, `set -o noexec`, `set +o -n`, dynamic `set -eo "$OPT"`, etc.)
+/// conservatively prevents issuing test credentials.
+fn is_safe_set_invocation(args: &[String], dynamic_args: &[usize]) -> bool {
+    if args.is_empty() || !dynamic_args.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let Some(flags) = a.strip_prefix('-') else {
+            return false;
+        };
+        if flags.is_empty() {
+            return false;
+        }
+        if let Some(prefix) = flags.strip_suffix('o') {
+            if !prefix.bytes().all(|b| matches!(b, b'e' | b'u' | b'x')) {
+                return false;
+            }
+            if args.get(i + 1).map(String::as_str) != Some("pipefail") {
+                return false;
+            }
+            i += 2;
+        } else if flags.bytes().all(|b| matches!(b, b'e' | b'u' | b'x')) {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn tag_relation(segments: &mut [CommandSegment], outer: ExecutionRelation) {
+    for segment in segments {
+        segment.relation = ExecutionRelation::combine(outer, segment.relation);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "ParsedShellWire")]
 pub struct ParsedShell {
+    #[serde(default)]
+    pub schema_version: u16,
     #[serde(default)]
     pub dialect: ShellDialect,
     pub parse_ok: bool,
@@ -94,11 +225,17 @@ pub struct ParsedShell {
     pub has_unknown_side_effects: bool,
     #[serde(default)]
     pub has_background_job: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_test_env_override: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_dir_env_override: bool,
     pub primary_signature: String,
 }
 
 #[derive(Deserialize)]
 struct ParsedShellWire {
+    #[serde(default)]
+    schema_version: u16,
     #[serde(default)]
     dialect: ShellDialect,
     parse_ok: bool,
@@ -111,11 +248,16 @@ struct ParsedShellWire {
     has_unknown_side_effects: Option<bool>,
     #[serde(default)]
     has_background_job: Option<bool>,
+    #[serde(default)]
+    has_test_env_override: bool,
+    #[serde(default)]
+    has_dir_env_override: bool,
     primary_signature: String,
 }
 
 impl From<ParsedShellWire> for ParsedShell {
     fn from(wire: ParsedShellWire) -> Self {
+        let legacy_wire = wire.schema_version < PARSED_SHELL_VERSION;
         let has_unknown_side_effects = wire.has_unknown_side_effects.unwrap_or_else(|| {
             !wire.parse_ok || wire.segments.iter().any(legacy_unknown_side_effects)
         });
@@ -124,16 +266,27 @@ impl From<ParsedShellWire> for ParsedShell {
                 .iter()
                 .any(|s| s.connector_after == Some(Connector::Amp))
         });
+        let mut segments = wire.segments;
+        if legacy_wire {
+            for seg in &mut segments {
+                if seg.is_nested && seg.relation == ExecutionRelation::Sequential {
+                    seg.relation = ExecutionRelation::Uncertain;
+                }
+            }
+        }
         Self {
+            schema_version: wire.schema_version,
             dialect: wire.dialect,
             parse_ok: wire.parse_ok,
             parse_error: wire.parse_error,
-            segments: wire.segments,
+            segments,
             has_compound_or_semi: wire.has_compound_or_semi,
             has_loop: wire.has_loop,
             has_inline_script: wire.has_inline_script,
             has_unknown_side_effects,
             has_background_job,
+            has_test_env_override: wire.has_test_env_override,
+            has_dir_env_override: wire.has_dir_env_override,
             primary_signature: wire.primary_signature,
         }
     }
@@ -179,6 +332,7 @@ pub fn parse_shell_with_dialect(mut raw: &str, dialect: ShellDialect) -> ParsedS
     }
     let first = segments.iter().find(|s| !s.program.is_empty());
     ParsedShell {
+        schema_version: PARSED_SHELL_VERSION,
         dialect,
         parse_ok: parser.error.is_none(),
         parse_error: parser.error.map(str::to_owned),
@@ -192,6 +346,8 @@ pub fn parse_shell_with_dialect(mut raw: &str, dialect: ShellDialect) -> ParsedS
         has_inline_script: segments.iter().any(inline_script),
         has_unknown_side_effects: segments.iter().any(unknown_side_effects),
         has_background_job: parser.background,
+        has_test_env_override: parser.test_env_override,
+        has_dir_env_override: parser.dir_env_override,
         primary_signature: first.map(signature).unwrap_or_default(),
         segments,
     }
@@ -263,11 +419,20 @@ fn inline_script(cmd: &CommandSegment) -> bool {
     }
 }
 
+pub(crate) fn segment_has_inline_script(cmd: &CommandSegment) -> bool {
+    inline_script(cmd)
+}
+
+pub(crate) fn segment_has_unknown_side_effects(cmd: &CommandSegment) -> bool {
+    unknown_side_effects(cmd)
+}
+
 /// A3 static classification: external commands have unknown side effects unless
 /// they are a bounded write primitive (whose targets were completely extracted)
 /// or a small conditional read-only query form used when witness sampling degrades.
 fn unknown_side_effects(cmd: &CommandSegment) -> bool {
-    if cmd.targets_incomplete || cmd.has_explicit_path {
+    if cmd.targets_incomplete || cmd.has_explicit_path || cmd.program_dynamic || cmd.wrapper_dynamic
+    {
         return true;
     }
     match cmd.program.as_str() {
@@ -275,9 +440,9 @@ fn unknown_side_effects(cmd: &CommandSegment) -> bool {
         "echo" | "printf" | "true" | "false" | "pwd" | ":" | "cd" | "ls" | "cat" | "head"
         | "tail" | "wc" => false,
         "cp" | "mv" | "rm" | "unlink" | "tee" | "truncate" | "dd" => false,
-        "copy-item" | "cpi" | "move-item" | "mi" | "rename-item" | "rni" | "remove-item"
-        | "ri" | "del" | "set-content" | "sc" | "add-content" | "ac" | "out-file" | "new-item"
-        | "ni" | "tee-object" | "clear-content" | "clc" => false,
+        "copy-item" | "cpi" | "move-item" | "mi" | "rename-item" | "rni" | "remove-item" | "ri"
+        | "del" | "set-content" | "sc" | "add-content" | "ac" | "out-file" | "new-item" | "ni"
+        | "tee-object" | "clear-content" | "clc" => false,
         name if file_method(name) => false,
         "apply_patch" => cmd.write_targets.is_empty(),
         "git" => !is_readonly_git_query(&cmd.args),
@@ -331,11 +496,9 @@ fn is_readonly_git_query(args: &[String]) -> bool {
     };
     match subcommand {
         "status" => true,
-        "diff" | "log" => !iter.any(|a| {
-            a == "--output"
-                || a.starts_with("--output=")
-                || a == "--ext-diff"
-        }),
+        "diff" | "log" => {
+            !iter.any(|a| a == "--output" || a.starts_with("--output=") || a == "--ext-diff")
+        }
         _ => false,
     }
 }
@@ -346,6 +509,9 @@ struct Parser {
     error: Option<&'static str>,
     compound: bool,
     background: bool,
+    test_env_override: bool,
+    dir_env_override: bool,
+    nested_group_counter: u32,
     shell_depth: usize,
     here_inputs: usize,
 }
@@ -355,6 +521,7 @@ struct Word {
     text: String,
     expansions: Vec<std::ops::Range<usize>>,
     dynamic: bool,
+    may_split: bool,
 }
 
 impl Word {
@@ -387,6 +554,7 @@ struct Command {
     inputs: Vec<(usize, HereInput)>,
     children: Vec<CommandSegment>,
     file_call: bool,
+    halts_current_shell: bool,
 }
 
 fn connector(s: &str) -> Option<(Connector, usize)> {
@@ -532,17 +700,27 @@ fn windows_path(prefix: &str, rest: &str) -> bool {
 
 impl Parser {
     fn list(&mut self, s: &mut &str, end: Option<char>, depth: usize) -> Vec<CommandSegment> {
+        self.list_with_halt(s, end, depth).0
+    }
+
+    fn list_with_halt(
+        &mut self,
+        s: &mut &str,
+        end: Option<char>,
+        depth: usize,
+    ) -> (Vec<CommandSegment>, bool) {
         use Connector::*;
         if depth > MAX_GROUP_DEPTH {
             self.error = Some("shell group nesting limit exceeded");
             *s = "";
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let mut segments = Vec::new();
         let mut cmd = Command::default();
         let mut pending = Vec::new();
         let mut previous = None;
         let mut masked_until = 0;
+        let mut execution_halted = false;
         loop {
             *s = s.trim_start_matches([' ', '\t', '\r']);
             if let Some(rest) = continuation(s) {
@@ -568,14 +746,15 @@ impl Parser {
                     self.error.get_or_insert("unclosed file method call");
                 }
                 let defer = !pending.is_empty() || !cmd.inputs.is_empty();
-                let current = if !cmd.raw.is_empty() || !cmd.children.is_empty() {
-                    Some((std::mem::take(&mut cmd), next.map(|(op, _)| op)))
-                } else {
-                    if matches!(next, Some((And | Or | Pipe, _))) {
-                        self.error.get_or_insert("missing command before connector");
-                    }
-                    None
-                };
+                let current =
+                    if !cmd.raw.is_empty() || !cmd.children.is_empty() || cmd.halts_current_shell {
+                        Some((std::mem::take(&mut cmd), next.map(|(op, _)| op)))
+                    } else {
+                        if matches!(next, Some((And | Or | Pipe, _))) {
+                            self.error.get_or_insert("missing command before connector");
+                        }
+                        None
+                    };
                 if let Some((op, length)) = next {
                     *s = &s[length..];
                     // A heredoc starts at the next unquoted newline, even across
@@ -594,7 +773,21 @@ impl Parser {
                 for (mut command, after) in pending.drain(..).chain(current) {
                     let stdin = self.read_inputs(bodies, &mut command, depth);
                     let start = segments.len();
-                    self.emit(command, stdin, after, depth, &mut segments);
+                    let halts_here = self.emit(command, stdin, after, depth, &mut segments);
+                    let in_pipeline = matches!(previous, Some(Pipe)) || after == Some(Pipe);
+                    if execution_halted {
+                        mask_status(&mut segments[start..]);
+                    }
+                    // Non-final pipeline stages (`exec true | true && pytest`) always run in
+                    // child subshells across bash/dash/zsh, so their halt does not stop the
+                    // parent list. Keep the final pipeline stage conservative because zsh and
+                    // bash `lastpipe` execute it in the current shell.
+                    if halts_here && after != Some(Pipe) {
+                        execution_halted = true;
+                    }
+                    if in_pipeline {
+                        tag_relation(&mut segments[start..], ExecutionRelation::Pipeline);
+                    }
                     // Success proves an && chain. A new command after a separator
                     // masks the preceding list, but trailing blank lines do not.
                     if after == Some(Amp) {
@@ -631,9 +824,20 @@ impl Parser {
             } else if cmd.file_call && s.starts_with([',', ')']) {
                 cmd.file_call = !s.starts_with(')');
                 *s = &s[1..];
-            } else if s.starts_with('(') || (s.starts_with('{') && !s.starts_with("{}")) {
+            } else if s.starts_with('(')
+                || (s.starts_with('{') && !s.starts_with("{}") && !is_brace_expansion(s))
+            {
+                let is_brace = s.starts_with('{');
                 let close = if take_char(s) == '(' { ')' } else { '}' };
-                cmd.children.extend(self.list(s, Some(close), depth + 1));
+                let (mut children, child_halted) = self.list_with_halt(s, Some(close), depth + 1);
+                // Brace groups `{ ...; }` run in the CURRENT shell (propagating `exec`/`exit`/
+                // `set -n` halt to subsequent commands in the outer list), whereas `( ... )`
+                // subshells remain isolated.
+                if is_brace && child_halted {
+                    cmd.halts_current_shell = true;
+                }
+                tag_relation(&mut children, ExecutionRelation::Subshell);
+                cmd.children.extend(children);
                 continue;
             } else if s.starts_with([')', '}']) {
                 self.error.get_or_insert("unexpected closing delimiter");
@@ -644,6 +848,7 @@ impl Parser {
                 *s = &s[2..];
                 let mut children = self.list(s, Some(')'), depth + 1);
                 mask_status(&mut children);
+                tag_relation(&mut children, ExecutionRelation::Expansion);
                 cmd.children.extend(children);
             } else if let Some(op) = redirection(s) {
                 self.redirect(s, op, end, depth, &mut cmd);
@@ -660,7 +865,7 @@ impl Parser {
             });
         }
         mask_status(&mut segments[..masked_until]);
-        segments
+        (segments, execution_halted)
     }
 
     fn redirect(
@@ -831,6 +1036,7 @@ impl Parser {
         };
         // The consuming command can succeed even if its substitution failed.
         mask_status(&mut children);
+        tag_relation(&mut children, ExecutionRelation::Expansion);
         cmd.children.extend(children);
     }
 
@@ -871,6 +1077,7 @@ impl Parser {
                     *s = subshell_start;
                     let mut children = self.list(s, Some(')'), depth);
                     mask_status(&mut children);
+                    tag_relation(&mut children, ExecutionRelation::Expansion);
                     cmd.children.extend(children);
                     return;
                 }
@@ -884,6 +1091,7 @@ impl Parser {
         let mut value = String::new();
         let mut expansions = Vec::new();
         let mut dynamic = false;
+        let mut may_split = false;
         let mut quote = None;
         let mut windows = false;
         let mut braces = 0usize;
@@ -902,6 +1110,7 @@ impl Parser {
                     // The second dollar in Bash's PID parameter cannot start a quote.
                     if let Some(rest) = s.strip_prefix("$$") {
                         dynamic = true;
+                        may_split = true;
                         value.push_str("$$");
                         *s = rest;
                         continue;
@@ -924,7 +1133,13 @@ impl Parser {
                     {
                         break
                     }
-                    '{' => braces += 1,
+                    '{' => {
+                        if !value.ends_with('$') && is_brace_expansion(s) {
+                            dynamic = true;
+                            may_split = true;
+                        }
+                        braces += 1;
+                    }
                     '}' if end == Some('}') && braces == 0 => break,
                     '}' => braces = braces.saturating_sub(1),
                     _ => {}
@@ -962,6 +1177,9 @@ impl Parser {
                 }
                 expansions.push(offset..value.len());
                 dynamic = true;
+                if quote.is_none() {
+                    may_split = true;
+                }
             } else if matches!(c, '\\' | '`') {
                 if c == '\\' {
                     if !windows {
@@ -979,12 +1197,21 @@ impl Parser {
                 }
                 value.push(take_char(s));
             } else {
-                // Double quotes suppress globbing but still expand parameters.
-                dynamic |= quote.is_none() && matches!(c, '*' | '?' | '[')
-                    || c == '$'
-                        && s.as_bytes()
-                            .get(1)
-                            .is_some_and(|b| b.is_ascii_alphanumeric() || b"_{@*#?$!-".contains(b));
+                // Double quotes suppress globbing and IFS word-splitting for scalar variables,
+                // EXCEPT `"$@"` / `"${@}"` / `"${arr[@]}"` which still expand into multiple argv
+                // elements. Unquoted `$VAR` / `${VAR}` always perform word splitting.
+                let unquoted_glob = quote.is_none() && matches!(c, '*' | '?' | '[');
+                let param_exp = c == '$'
+                    && s.as_bytes()
+                        .get(1)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || b"_{@*#?$!-".contains(b));
+                dynamic |= unquoted_glob || param_exp;
+                if param_exp
+                    && (quote.is_none()
+                        || (quote == Some('"') && (s.starts_with("$@") || quoted_brace_has_at(s))))
+                {
+                    may_split = true;
+                }
                 value.push(take_char(s));
             }
         }
@@ -995,6 +1222,7 @@ impl Parser {
             text: value,
             expansions,
             dynamic,
+            may_split,
         }
     }
 
@@ -1005,16 +1233,35 @@ impl Parser {
         after: Option<Connector>,
         depth: usize,
         out: &mut Vec<CommandSegment>,
-    ) {
+    ) -> bool {
         let negated = cmd.words.first().is_some_and(|w| w.text == "!");
-        let (program, has_explicit_path, words) = self.unwrap(cmd.words, depth);
+        let unwrapped = self.unwrap(cmd.words, depth);
+        let program = unwrapped.program;
+        let has_explicit_path = unwrapped.has_explicit_path;
+        let program_dynamic = unwrapped.program_dynamic;
+        let wrapper_dynamic = unwrapped.wrapper_dynamic;
+        let wrapper_unproved_exec = unwrapped.wrapper_unproved_exec;
+        let replaces_current_shell = unwrapped.replaces_current_shell;
+        let wrapper_changes_dir = unwrapped.wrapper_changes_dir;
+        let env_overrides_test_options = unwrapped.env_overrides_test_options;
+        self.test_env_override |= env_overrides_test_options;
+        let redirect_count = cmd.targets.len();
+        let words = unwrapped.words;
         let targets_incomplete = !write_targets(&program, &words, &mut cmd.targets);
         let literal_glob_args: Vec<usize> = words
             .iter()
             .enumerate()
-            .filter_map(|(i, w)| {
-                (!w.dynamic && w.text.contains(['*', '?', '['])).then_some(i)
-            })
+            .filter_map(|(i, w)| (!w.dynamic && w.text.contains(['*', '?', '['])).then_some(i))
+            .collect();
+        let dynamic_args: Vec<usize> = words
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| w.dynamic.then_some(i))
+            .collect();
+        let multi_word_args: Vec<usize> = words
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| w.may_split.then_some(i))
             .collect();
         let args: Vec<String> = match program.as_str() {
             "bash" | "sh" | "dash" | "zsh" | "pwsh" | "powershell" | "cmd" => {
@@ -1022,6 +1269,39 @@ impl Parser {
             }
             _ => words.into_iter().map(|w| w.text).collect(),
         };
+        let halts_this_level = replaces_current_shell
+            || cmd.halts_current_shell
+            || halts_current_shell(&program, &args, &dynamic_args);
+        if matches!(program.as_str(), "export" | "declare" | "typeset" | "local") {
+            for arg in &args {
+                let key = arg
+                    .split_once('=')
+                    .map_or(arg.as_str(), |(k, _)| k)
+                    .trim_end_matches('+');
+                if key.eq_ignore_ascii_case("PYTEST_ADDOPTS")
+                    || key.eq_ignore_ascii_case("PYTEST_PLUGINS")
+                {
+                    self.test_env_override = true;
+                }
+                if key.eq_ignore_ascii_case("CDPATH") {
+                    self.dir_env_override = true;
+                }
+            }
+        } else if program.is_empty() {
+            // Bare shell assignment segment (`PYTEST_ADDOPTS+=--collect-only; pytest -q`).
+            if env_overrides_test_options {
+                self.test_env_override = true;
+            }
+            if wrapper_changes_dir {
+                self.dir_env_override = true;
+            }
+        }
+        let has_unverified_expansion = cmd.children.iter().any(|child| {
+            child.relation == ExecutionRelation::Expansion
+                && (unknown_side_effects(child)
+                    || inline_script(child)
+                    || !child.write_targets.is_empty())
+        });
 
         let start = out.len();
         if program == "apply_patch" {
@@ -1034,18 +1314,51 @@ impl Parser {
                 }
             }
         }
-        match shell_script(&program, &args, stdin) {
+        match shell_script(&program, &args, &dynamic_args, &multi_word_args, stdin) {
             Err(reason) => {
                 self.error.get_or_insert(reason);
             }
             Ok(Some(_)) if self.shell_depth == MAX_SHELL_DEPTH => {
                 self.error.get_or_insert("nested shell depth exceeds 4");
             }
-            Ok(Some(script)) => {
+            Ok(Some(ShellScript {
+                script,
+                unproved_exec,
+                ambiguous_boundary,
+            })) => {
+                if ambiguous_boundary {
+                    self.error.get_or_insert("uncertain shell script boundary");
+                }
                 let outer = self.dialect;
                 self.dialect = ShellDialect::from_program(&program);
                 self.shell_depth += 1;
-                out.extend(self.list(&mut script.as_str(), None, depth + 1));
+                self.nested_group_counter += 1;
+                let group_id = self.nested_group_counter;
+                let mut nested = self.list(&mut script.as_str(), None, depth + 1);
+                tag_relation(&mut nested, ExecutionRelation::NestedSequential);
+                if unproved_exec {
+                    mask_status(&mut nested);
+                }
+                for seg in &mut nested {
+                    seg.nested_group.get_or_insert(group_id);
+                    if wrapper_changes_dir {
+                        seg.wrapper_changes_dir = true;
+                        seg.outer_redirects = None;
+                    }
+                    if env_overrides_test_options {
+                        seg.env_overrides_test_options = true;
+                    }
+                    if wrapper_dynamic || unproved_exec {
+                        seg.wrapper_dynamic = true;
+                    }
+                    if wrapper_unproved_exec || unproved_exec {
+                        seg.wrapper_unproved_exec = true;
+                    }
+                    if has_unverified_expansion {
+                        seg.has_unverified_expansion = true;
+                    }
+                }
+                out.extend(nested);
                 self.shell_depth -= 1;
                 self.dialect = outer;
             }
@@ -1069,13 +1382,28 @@ impl Parser {
                 write_targets: Vec::new(),
                 target_hints: Vec::new(),
                 literal_glob_args,
+                dynamic_args,
+                multi_word_args,
                 has_explicit_path,
+                program_dynamic,
+                wrapper_dynamic,
+                wrapper_unproved_exec,
+                wrapper_changes_dir,
+                outer_redirects: None,
+                env_overrides_test_options,
+                has_unverified_expansion,
+                nested_group: None,
                 targets_incomplete,
+                relation: ExecutionRelation::Sequential,
                 is_nested: depth != 0,
                 status_attributable: true,
             });
         }
         if let Some(segment) = out.get_mut(start) {
+            if wrapper_changes_dir && redirect_count > 0 {
+                let first = segment.write_targets.len();
+                segment.outer_redirects = Some(first..first + redirect_count);
+            }
             for (path, dynamic) in cmd.targets {
                 if let Some(class) = TargetClass::special(&path, self.dialect, dynamic) {
                     segment
@@ -1090,21 +1418,48 @@ impl Parser {
         if negated {
             mask_status(&mut out[start..]);
         }
+        halts_this_level
     }
 
-    fn unwrap(&mut self, words: Vec<Word>, depth: usize) -> (String, bool, Vec<Word>) {
+    fn unwrap(&mut self, words: Vec<Word>, depth: usize) -> UnwrappedCommand {
         let mut words = std::collections::VecDeque::from(words);
+        let mut wrapper_changes_dir = false;
+        let mut env_overrides_test_options = false;
+        let mut wrapper_dynamic = false;
+        let mut wrapper_unproved_exec = false;
+        let mut replaces_current_shell = false;
         while let Some(word) = words.pop_front() {
-            if word.text.split_once('=').is_some_and(|(k, _)| {
-                !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            }) {
-                continue;
+            if let Some((raw_k, _)) = word.text.split_once('=') {
+                let k = raw_k.trim_end_matches('+');
+                if !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    if k.eq_ignore_ascii_case("CDPATH") {
+                        self.dir_env_override = true;
+                        wrapper_changes_dir = true;
+                    }
+                    if k.eq_ignore_ascii_case("PYTEST_ADDOPTS")
+                        || k.eq_ignore_ascii_case("PYTEST_PLUGINS")
+                    {
+                        env_overrides_test_options = true;
+                    }
+                    continue;
+                }
             }
             let explicit_path = word.text.contains(['/', '\\']);
+            let word_dynamic = word.dynamic;
             let name = basename(&word.text);
             if name == "timeout" && words.front().is_some_and(|a| a.text.starts_with('/')) {
                 // Windows `timeout /t 5` waits rather than wrapping another command.
-                return (name, explicit_path, words.into());
+                return UnwrappedCommand {
+                    program: name,
+                    has_explicit_path: explicit_path,
+                    program_dynamic: word_dynamic,
+                    wrapper_dynamic,
+                    wrapper_unproved_exec,
+                    replaces_current_shell,
+                    wrapper_changes_dir,
+                    env_overrides_test_options,
+                    words: words.into(),
+                };
             }
             let (value_flags, short_value_chars): (&[&str], &[char]) = match name.as_str() {
                 "sudo" => (
@@ -1141,20 +1496,61 @@ impl Parser {
                 ),
                 "command" | "builtin" | "nohup" => (&[], &[]),
                 "do" | "then" | "else" | "if" | "!" => continue,
-                _ => return (name, explicit_path, words.into()),
+                _ => {
+                    return UnwrappedCommand {
+                        program: name,
+                        has_explicit_path: explicit_path,
+                        program_dynamic: word_dynamic,
+                        wrapper_dynamic,
+                        wrapper_unproved_exec,
+                        replaces_current_shell,
+                        wrapper_changes_dir,
+                        env_overrides_test_options,
+                        words: words.into(),
+                    };
+                }
             };
+            wrapper_dynamic |= word_dynamic;
+            if name == "xargs" {
+                // `xargs` can run 0 times (e.g. `-r` or empty stdin on BSD/macOS) or inject
+                // stdin arguments into the target; still unwrap for dangerous-command detection,
+                // but never allow it to prove a test executed.
+                wrapper_unproved_exec = true;
+            }
             let mut terminating_flag = None;
             let mut missing_value = false;
             while words.front().is_some_and(|a| a.text.starts_with('-')) {
-                let flag = words.pop_front().unwrap().script();
+                let flag_word = words.pop_front().unwrap();
+                wrapper_dynamic |= flag_word.dynamic;
+                let flag = flag_word.script();
                 if flag == "--" {
                     break;
                 }
-                if matches!(name.as_str(), "timeout" | "nice" | "stdbuf")
-                    && matches!(flag.as_str(), "--help" | "--version")
+                if matches!(flag.as_str(), "--help" | "--version")
+                    || (name == "sudo" && flag == "-V")
                 {
                     terminating_flag = Some(flag);
                     break;
+                }
+                // `command -v` / `command -V` (including bundled `-pv`/`-pV`) only query PATH
+                // and NEVER execute the target command.
+                if name == "command"
+                    && !flag.starts_with("--")
+                    && flag[1..].chars().any(|c| matches!(c, 'v' | 'V'))
+                {
+                    terminating_flag = Some(flag);
+                    break;
+                }
+                if (name == "env"
+                    && (matches!(flag.as_str(), "-C" | "--chdir")
+                        || flag.starts_with("--chdir=")
+                        || flag.starts_with("-C")))
+                    || (name == "sudo"
+                        && (matches!(flag.as_str(), "-D" | "--chdir")
+                            || flag.starts_with("--chdir=")
+                            || flag.starts_with("-D")))
+                {
+                    wrapper_changes_dir = true;
                 }
                 let split = flag
                     .strip_prefix("-S")
@@ -1181,20 +1577,23 @@ impl Parser {
                         words.push_front(arg);
                     }
                 } else if value_flags.contains(&flag.as_str()) {
-                    if words.pop_front().is_none() {
+                    let Some(val) = words.pop_front() else {
                         missing_value = true;
                         break;
-                    }
-                } else if !short_value_chars.is_empty()
-                    && !flag.starts_with("--")
-                    && flag.len() > 2
+                    };
+                    wrapper_dynamic |= val.dynamic;
+                } else if !short_value_chars.is_empty() && !flag.starts_with("--") && flag.len() > 2
                 {
                     // Handle combined short flags like `timeout -vk 2s` or `timeout -vk2s`.
                     let mut chars = flag[1..].chars().peekable();
                     while let Some(c) = chars.next() {
                         if short_value_chars.contains(&c) {
-                            if chars.peek().is_none() && words.pop_front().is_none() {
-                                missing_value = true;
+                            if chars.peek().is_none() {
+                                let Some(val) = words.pop_front() else {
+                                    missing_value = true;
+                                    break;
+                                };
+                                wrapper_dynamic |= val.dynamic;
                             }
                             break;
                         }
@@ -1205,31 +1604,104 @@ impl Parser {
                 }
             }
             if let Some(flag) = terminating_flag {
-                // Wrapper exits after printing help/version; do not fabricate inner execution.
-                return (
-                    name,
-                    explicit_path,
-                    vec![Word {
-                        text: flag,
-                        ..Word::default()
-                    }],
-                );
+                // Wrapper exits after printing help/version or querying PATH (`command -v`);
+                // do not fabricate inner execution.
+                let mut rest_words = Vec::with_capacity(words.len() + 1);
+                rest_words.push(Word {
+                    text: flag,
+                    ..Word::default()
+                });
+                if name == "command" {
+                    rest_words.extend(words);
+                }
+                return UnwrappedCommand {
+                    program: name,
+                    has_explicit_path: explicit_path,
+                    program_dynamic: word_dynamic,
+                    wrapper_dynamic,
+                    wrapper_unproved_exec,
+                    replaces_current_shell,
+                    wrapper_changes_dir,
+                    env_overrides_test_options,
+                    words: rest_words,
+                };
             }
             if missing_value {
-                return (name, explicit_path, Vec::new());
+                return UnwrappedCommand {
+                    program: name,
+                    has_explicit_path: explicit_path,
+                    program_dynamic: word_dynamic,
+                    wrapper_dynamic,
+                    wrapper_unproved_exec,
+                    replaces_current_shell,
+                    wrapper_changes_dir,
+                    env_overrides_test_options,
+                    words: Vec::new(),
+                };
             }
-            if name == "timeout" && words.pop_front().is_none() {
-                return (name, explicit_path, Vec::new());
+            if name == "exec" && !words.is_empty() {
+                // `exec <cmd>` replaces the current shell process even when preceded by
+                // `FOO=1`, redirections (`2>/dev/null`), or wrapping `bash -c ...`, so no
+                // subsequent command in this shell list can execute.
+                replaces_current_shell = true;
+            }
+            if name == "timeout" {
+                let Some(duration) = words.pop_front() else {
+                    return UnwrappedCommand {
+                        program: name,
+                        has_explicit_path: explicit_path,
+                        program_dynamic: word_dynamic,
+                        wrapper_dynamic,
+                        wrapper_unproved_exec,
+                        replaces_current_shell,
+                        wrapper_changes_dir,
+                        env_overrides_test_options,
+                        words: Vec::new(),
+                    };
+                };
+                wrapper_dynamic |= duration.dynamic;
             }
             if matches!(name.as_str(), "timeout" | "nice" | "stdbuf") && words.is_empty() {
-                return (name, explicit_path, Vec::new());
+                return UnwrappedCommand {
+                    program: name,
+                    has_explicit_path: explicit_path,
+                    program_dynamic: word_dynamic,
+                    wrapper_dynamic,
+                    wrapper_unproved_exec,
+                    replaces_current_shell,
+                    wrapper_changes_dir,
+                    env_overrides_test_options,
+                    words: Vec::new(),
+                };
             }
         }
-        (String::new(), false, Vec::new())
+        UnwrappedCommand {
+            program: String::new(),
+            has_explicit_path: false,
+            program_dynamic: false,
+            wrapper_dynamic,
+            wrapper_unproved_exec,
+            replaces_current_shell,
+            wrapper_changes_dir,
+            env_overrides_test_options,
+            words: Vec::new(),
+        }
     }
 }
 
-fn basename(word: &str) -> String {
+struct UnwrappedCommand {
+    program: String,
+    has_explicit_path: bool,
+    program_dynamic: bool,
+    wrapper_dynamic: bool,
+    wrapper_unproved_exec: bool,
+    replaces_current_shell: bool,
+    wrapper_changes_dir: bool,
+    env_overrides_test_options: bool,
+    words: Vec<Word>,
+}
+
+pub(crate) fn basename(word: &str) -> String {
     let mut name = word
         .rsplit(['/', '\\'])
         .next()
@@ -1241,38 +1713,200 @@ fn basename(word: &str) -> String {
     name
 }
 
+fn is_brace_expansion(s: &str) -> bool {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut has_comma_or_range = false;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote.is_none() && b" \t\r\n;&|<>()".contains(&b) {
+            return false;
+        }
+        if b == b'\\' && quote != Some(b'\'') {
+            i += 2;
+            continue;
+        }
+        if quote == Some(b) {
+            quote = None;
+            i += 1;
+            continue;
+        }
+        if quote.is_none() && (b == b'\'' || b == b'"') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if quote.is_none() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                    if depth == 0 {
+                        return has_comma_or_range;
+                    }
+                }
+                b',' if depth == 1 => has_comma_or_range = true,
+                b'.' if depth == 1 && bytes.get(i + 1) == Some(&b'.') => {
+                    has_comma_or_range = true;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn quoted_brace_has_at(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("${") else {
+        return false;
+    };
+    let mut depth = 1usize;
+    let mut bytes = rest.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'\\' => {
+                let _ = bytes.next();
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+            }
+            b'@' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+struct ShellScript {
+    script: String,
+    ambiguous_boundary: bool,
+    /// True when outer shell execution options were dynamic or could split across argv
+    /// boundaries (`bash -eo "$OPT" -c ...`, `bash --rcfile $RC -c ...`), so the inner script
+    /// MUST still be parsed for dangerous operations (e.g. `uv publish`) while NEVER earning
+    /// test credentials.
+    unproved_exec: bool,
+}
+
 // Only -c's next argument is shell source. Later POSIX arguments are $0, $1, ...
 fn shell_script(
     program: &str,
     args: &[String],
+    dynamic_args: &[usize],
+    multi_word_args: &[usize],
     stdin: Option<String>,
-) -> Result<Option<String>, &'static str> {
-    let mut args = args.iter().map(String::as_str);
+) -> Result<Option<ShellScript>, &'static str> {
     let missing = "missing shell command";
     if matches!(program, "bash" | "sh" | "zsh" | "dash") {
+        let is_dyn = |idx: usize| dynamic_args.contains(&idx);
+        let is_multi = |idx: usize| multi_word_args.contains(&idx);
+        let mut saw_c = false;
         let mut read_stdin = false;
-        while let Some(arg) = args.next() {
-            if arg == "--" || arg == "-" {
-                if args.next().is_some() && !read_stdin {
-                    return Ok(None);
-                }
+        let mut noexec = false;
+        let mut unproved_exec = false;
+        let mut ambiguous_boundary = false;
+        let mut idx = 0;
+        // Bash accepts options after -c. Only the first script operand is source,
+        // and later words are positional arguments, even when dynamic.
+        while let Some(arg) = args.get(idx).map(String::as_str) {
+            if matches!(arg, "--" | "-") {
+                idx += 1;
                 break;
             }
-            if !arg.starts_with('-') {
-                return Ok(if read_stdin { stdin } else { None });
-            }
-            if !arg.starts_with("--") {
-                if arg.contains('c') {
-                    return Ok(Some(args.next().ok_or(missing)?.to_owned()));
+            let dynamic = is_dyn(idx) || is_multi(idx);
+            if dynamic {
+                unproved_exec = true;
+                if saw_c && !arg.starts_with(['-', '+']) {
+                    // A leading expansion can supply another option before the script.
+                    if !arg.starts_with(['$', '`', '*', '?', '[', '{'])
+                        || idx + 1 == args.len()
+                        || arg.contains([' ', ';', '&', '|', '\n'])
+                    {
+                        break;
+                    }
+                    // Preserve the next possible script for operation matching, but
+                    // never claim the expansion could only have been an option.
+                    ambiguous_boundary = true;
                 }
-                read_stdin |= arg.contains('s');
+                if let Some(short) = arg.strip_prefix('-').filter(|a| !a.starts_with('-')) {
+                    let prefix = short.split(['$', '`', '*', '?', '[', '{']).next().unwrap();
+                    saw_c |= prefix.contains('c');
+                    read_stdin |= prefix.contains('s');
+                }
+                idx += 1;
+                continue;
             }
-            if matches!(arg, "-o" | "-O" | "--rcfile" | "--init-file") {
-                args.next();
+            if matches!(arg, "--help" | "--version") {
+                return Ok(None);
+            }
+            if arg == "--noexec" {
+                noexec = true;
+                idx += 1;
+                continue;
+            }
+            if matches!(arg, "--rcfile" | "--init-file") {
+                idx += 1;
+                if idx < args.len() {
+                    unproved_exec |= is_dyn(idx) || is_multi(idx);
+                    idx += 1;
+                }
+                continue;
+            }
+            if arg.starts_with("--") {
+                idx += 1;
+                continue;
+            }
+            let enable = arg.starts_with('-');
+            if !enable && (!arg.starts_with('+') || arg.starts_with("++") || arg == "+") {
+                break;
+            }
+            idx += 1;
+            for ch in arg[1..].chars() {
+                match ch {
+                    'c' if enable => saw_c = true,
+                    's' if enable => read_stdin = true,
+                    'n' => noexec = enable,
+                    'o' | 'O' if idx < args.len() => {
+                        if is_dyn(idx) || is_multi(idx) {
+                            unproved_exec = true;
+                        } else if args[idx].starts_with(['-', '+']) {
+                            break;
+                        } else if ch == 'o' && args[idx] == "noexec" {
+                            noexec = enable;
+                        }
+                        idx += 1;
+                    }
+                    _ => {}
+                }
             }
         }
-        return Ok(stdin);
+        let script = if saw_c {
+            unproved_exec |= is_dyn(idx) || is_multi(idx);
+            Some(args.get(idx).ok_or(missing)?.clone())
+        } else if read_stdin || idx == args.len() {
+            stdin
+        } else {
+            None
+        };
+        if noexec && !unproved_exec {
+            return Ok(None);
+        }
+        return Ok(script.map(|script| ShellScript {
+            script,
+            unproved_exec,
+            ambiguous_boundary,
+        }));
     }
+    let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         let first = match program {
             "pwsh" | "powershell" => {
@@ -1307,7 +1941,11 @@ fn shell_script(
                 script.push_str(arg);
             }
         }
-        return Ok(Some(script));
+        return Ok(Some(ShellScript {
+            script,
+            unproved_exec: false,
+            ambiguous_boundary: false,
+        }));
     }
     Ok(None)
 }
@@ -1376,7 +2014,9 @@ fn write_targets(program: &str, args: &[Word], out: &mut Vec<(String, bool)>) ->
                         }
                         continue;
                     }
-                    if arg.text.starts_with('-') && !arg.text.starts_with("--") && arg.text.len() > 2
+                    if arg.text.starts_with('-')
+                        && !arg.text.starts_with("--")
+                        && arg.text.len() > 2
                     {
                         // Handle combined short flags like `cp -rt src ...` or `cp -rtdest ...`.
                         let flags = &arg.text[1..];

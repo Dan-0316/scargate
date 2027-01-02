@@ -1,0 +1,18 @@
+# Eval v2.3 release & retry policies using structured `operations`.
+# Requires an observed post-tool result (Claude profile).
+
+[[gates]]
+id = "test-before-release"
+trigger = { kind = "pre_tool", tool = "shell", operations = ["publish.uv", "publish.cargo", "publish.npm", "publish.twine", "release.github"] }
+condition = { type = "require_latest", event = { kind = "post_tool", tool = "shell", operations = ["test.pytest", "test.cargo", "test.npm"], outcome = "ok" }, invalidate_on = { kind = "pre_tool", effect = "workspace_write" } }
+decision = "deny"
+on_parse_error = "deny"
+message = "Run a standalone test command successfully after the last edit before releasing."
+
+[[gates]]
+id = "retry-circuit-breaker"
+trigger = { kind = "pre_tool", tool = "shell", operations = ["test.pytest", "test.cargo", "test.npm"] }
+condition = { type = "count", event = { kind = "post_tool", tool = "shell", operations = ["test.pytest", "test.cargo", "test.npm"], outcome = "fail" }, threshold = 3, by = "all", reset_event = { kind = "pre_tool", effect = "workspace_write" } }
+decision = "deny"
+on_parse_error = "deny"
+message = "Three test runs failed. Inspect the failure and edit the code before rerunning tests."

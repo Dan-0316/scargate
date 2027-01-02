@@ -96,7 +96,17 @@ pub trait ClientAdapter {
         event_name: &str,
         payload: &Value,
     ) -> Result<RuntimeEvent, AdapterError> {
-        normalize(self.id(), event_name, payload)
+        normalize_with_analysis(self.id(), event_name, payload, true)
+    }
+
+    /// Normalize a hook payload without running operation analysis / target classification,
+    /// allowing `scar hook` to run both exactly once with the live `PathResolver`.
+    fn normalize_hook_payload_raw(
+        &self,
+        event_name: &str,
+        payload: &Value,
+    ) -> Result<RuntimeEvent, AdapterError> {
+        normalize_with_analysis(self.id(), event_name, payload, false)
     }
 
     /// The caller can supply a gate-tagged message. Untagged denials use the client ID.
@@ -416,7 +426,17 @@ fn workspace(cwd: &str) -> String {
     cwd.to_owned()
 }
 
+#[cfg(test)]
 fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEvent, AdapterError> {
+    normalize_with_analysis(client, name, payload, true)
+}
+
+fn normalize_with_analysis(
+    client: ClientId,
+    name: &str,
+    payload: &Value,
+    run_analysis: bool,
+) -> Result<RuntimeEvent, AdapterError> {
     if !payload.is_object() {
         return Err(AdapterError::InvalidPayload);
     }
@@ -478,6 +498,7 @@ fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEve
         exact_fingerprint: String::new(),
         output_text: None,
         workspace_witness: None,
+        operations: None,
     };
     match event.tool.as_deref() {
         Some("exec" | "code_mode") if client == ClientId::Codex => {
@@ -505,7 +526,10 @@ fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEve
         _ => {}
     }
     event.parse_ok = event.parse_error.is_none();
-    event.classify_targets(None);
+    if run_analysis {
+        event.analyze_operations(None);
+        event.classify_targets(None);
+    }
     event.signature = event
         .parsed_shell
         .as_ref()

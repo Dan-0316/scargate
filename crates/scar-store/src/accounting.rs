@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
-use scar_core::engine::matches_recovery;
+use scar_core::engine::matches_recovery_in_history;
 use scar_core::matcher::RuntimeEvent;
 use scar_core::playbook::PlaybookStats;
 use scar_core::schema::{EventSpec, Playbook};
@@ -101,6 +101,7 @@ struct Turn {
     fallback: HashMap<String, usize>,
     // Group equal predicates so retries do not multiply scans of later events.
     checks: HashMap<String, Pending>,
+    pre_history: Vec<RuntimeEvent>,
     blocks_before_last_action: usize,
 }
 
@@ -135,8 +136,9 @@ impl Turn {
     }
 
     fn check_evidence(&mut self, event: &RuntimeEvent, results: &mut [Recovery]) {
+        let refs: Vec<&RuntimeEvent> = self.pre_history.iter().collect();
         self.checks.retain(|_, pending| {
-            if !matches_recovery(&pending.spec, event) {
+            if !matches_recovery_in_history(&pending.spec, event, &refs) {
                 return true;
             }
             for &i in &pending.indices {
@@ -198,7 +200,10 @@ pub fn evaluate_turn_recoveries(
             ) {
                 turn.blocks_before_last_action = results.len();
             }
-            if matches!(outcome.as_str(), "ok" | "fail") && !turn.checks.is_empty() {
+            if kind == "pre_tool" {
+                let event: RuntimeEvent = serde_json::from_str(&row.get::<_, String>(2)?)?;
+                turn.pre_history.push(event);
+            } else if matches!(outcome.as_str(), "ok" | "fail") && !turn.checks.is_empty() {
                 let event = serde_json::from_str(&row.get::<_, String>(2)?)?;
                 turn.check_evidence(&event, &mut results);
             }
@@ -599,6 +604,72 @@ mod tests {
                 .unwrap()
                 .interventions,
             0
+        );
+    }
+
+    #[test]
+    fn background_pre_and_preview_checks_never_earn_verified_recovery() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut g = gate("release");
+        g.resolved_by = Some(
+            from_value(json!({
+                "kind": "post_tool",
+                "tool": "shell",
+                "command_regex": "^pytest",
+                "outcome": "ok"
+            }))
+            .unwrap(),
+        );
+        block(&mut store, &g, None);
+
+        // Background PreTool + plain PostTool OK must NOT verify declared recovery.
+        let mut bg_pre = event(EventKind::PreTool);
+        bg_pre.raw_command = Some("pytest -q".into());
+        bg_pre.invocation_id = Some("bg1".into());
+        bg_pre.is_background = true;
+        record(&mut store, &bg_pre);
+        let mut plain_post = post("pytest -q", Outcome::Ok);
+        plain_post.invocation_id = Some("bg1".into());
+        record(&mut store, &plain_post);
+
+        // Preview check (`pytest --collect-only`) must NOT verify declared recovery.
+        let mut preview_post = post("pytest --collect-only", Outcome::Ok);
+        preview_post.invocation_id = Some("pv1".into());
+        record(&mut store, &preview_post);
+
+        assert!(
+            !recoveries(&store)[0].verified,
+            "background or preview check must never earn verified recovery"
+        );
+
+        // A real foreground `pytest -q` DOES verify declared recovery.
+        let mut fg_pre = event(EventKind::PreTool);
+        fg_pre.raw_command = Some("pytest -q".into());
+        fg_pre.invocation_id = Some("fg1".into());
+        record(&mut store, &fg_pre);
+        let mut fg_post = post("pytest -q", Outcome::Ok);
+        fg_post.invocation_id = Some("fg1".into());
+        record(&mut store, &fg_post);
+        assert!(recoveries(&store)[0].verified);
+
+        // R2 P1-6: Background PreTool recorded BEFORE the gate block must ALSO reject verified
+        // recovery when its plain PostTool arrives after the block.
+        let mut store_before = Store::open_in_memory().unwrap();
+        let mut early_bg_pre = event(EventKind::PreTool);
+        early_bg_pre.raw_command = Some("pytest -q".into());
+        early_bg_pre.invocation_id = Some("bg-before".into());
+        early_bg_pre.is_background = true;
+        record(&mut store_before, &early_bg_pre);
+
+        block(&mut store_before, &g, None);
+
+        let mut late_plain_post = post("pytest -q", Outcome::Ok);
+        late_plain_post.invocation_id = Some("bg-before".into());
+        record(&mut store_before, &late_plain_post);
+
+        assert!(
+            !recoveries(&store_before)[0].verified,
+            "background pre started before block must never earn verified recovery"
         );
     }
 }

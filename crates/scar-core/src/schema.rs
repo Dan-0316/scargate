@@ -4,6 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::operation::OperationId;
 use crate::path::{marker_key, PathError, PathMatcher};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +84,8 @@ pub struct EventSpec {
     pub kind: EventKind,
     pub tool: Option<String>,
     pub command_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<OperationId>,
     #[serde(default)]
     pub path_globs: Vec<String>,
     #[serde(default)]
@@ -93,6 +96,8 @@ pub struct EventSpec {
     pub effect: Option<Effect>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict_dynamic_targets: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unrecognized_test_options: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,7 +212,10 @@ pub enum ValidationError {
     #[error("invalid path: {0}")]
     Path(#[from] PathError),
     #[error("{field} cannot apply to {kind:?}")]
-    InvalidField { field: &'static str, kind: EventKind },
+    InvalidField {
+        field: &'static str,
+        kind: EventKind,
+    },
     #[error("exit_code and outcome disagree")]
     ConflictingOutcome,
     #[error("must_allow needs a distinct, filtered event of the trigger kind")]
@@ -263,7 +271,10 @@ impl AppliesWhen {
     pub fn validate(&self) -> Result<(), ValidationError> {
         distinct("workspace_types", &self.workspace_types)?;
         let keys = |markers: &[String]| {
-            markers.iter().map(|m| marker_key(m)).collect::<Result<Vec<_>, _>>()
+            markers
+                .iter()
+                .map(|m| marker_key(m))
+                .collect::<Result<Vec<_>, _>>()
         };
         let any = keys(&self.workspace_markers_any)?;
         let none = keys(&self.workspace_markers_none)?;
@@ -287,11 +298,13 @@ impl EventSpec {
         effect: Some(Effect::WorkspaceWrite),
         tool: None,
         command_regex: None,
+        operations: Vec::new(),
         path_globs: Vec::new(),
         exclude_globs: Vec::new(),
         outcome: None,
         exit_code: None,
         strict_dynamic_targets: false,
+        allow_unrecognized_test_options: false,
     };
 
     /// Candidate transports include failed attempts even for a success prerequisite.
@@ -307,6 +320,7 @@ impl EventSpec {
     fn has_tool_filter(&self) -> bool {
         self.tool.is_some()
             || self.command_regex.is_some()
+            || !self.operations.is_empty()
             || !self.path_globs.is_empty()
             || self.effect.is_some()
     }
@@ -314,13 +328,30 @@ impl EventSpec {
     pub fn validate(&self) -> Result<(), ValidationError> {
         use EventKind::*;
 
-        let invalid = |field| ValidationError::InvalidField { field, kind: self.kind };
+        let invalid = |field| ValidationError::InvalidField {
+            field,
+            kind: self.kind,
+        };
         if let Some(tool) = &self.tool {
             nonempty("tool", tool)?;
         }
         if let Some(pattern) = &self.command_regex {
             nonempty("command_regex", pattern)?;
             Regex::new(pattern)?;
+        }
+        if !self.operations.is_empty() {
+            let mut seen = HashSet::new();
+            for &op in &self.operations {
+                if !seen.insert(op) {
+                    return Err(ValidationError::Duplicate {
+                        field: "operations",
+                        value: op.as_str().to_owned(),
+                    });
+                }
+            }
+        }
+        if self.allow_unrecognized_test_options && self.kind != PostTool {
+            return Err(invalid("allow_unrecognized_test_options"));
         }
         if !self.path_globs.is_empty() || !self.exclude_globs.is_empty() {
             PathMatcher::new(&self.path_globs, &self.exclude_globs)?;
@@ -381,16 +412,21 @@ impl Condition {
         let (events, extra): (&[EventSpec], _) = match self {
             Self::Match {} => (&[], None),
             Self::Sequence { events } => (events, None),
-            Self::RequirePrior { event, invalidate_on }
-            | Self::RequireLatest { event, invalidate_on } => {
-                (std::slice::from_ref(event), invalidate_on.as_ref())
+            Self::RequirePrior {
+                event,
+                invalidate_on,
             }
-            Self::Count { event, reset_event, .. } => {
-                (std::slice::from_ref(event), reset_event.as_ref())
-            }
-            Self::ForbidUntil { arm_event, release_event } => {
-                (std::slice::from_ref(arm_event), Some(release_event))
-            }
+            | Self::RequireLatest {
+                event,
+                invalidate_on,
+            } => (std::slice::from_ref(event), invalidate_on.as_ref()),
+            Self::Count {
+                event, reset_event, ..
+            } => (std::slice::from_ref(event), reset_event.as_ref()),
+            Self::ForbidUntil {
+                arm_event,
+                release_event,
+            } => (std::slice::from_ref(arm_event), Some(release_event)),
         };
         events.iter().chain(extra)
     }
@@ -408,9 +444,10 @@ impl Condition {
                 Err(ValidationError::InvalidPrerequisite)
             }
             Self::Count { threshold: 0, .. } => Err(ValidationError::ZeroThreshold),
-            Self::ForbidUntil { arm_event, release_event } if arm_event == release_event => {
-                Err(ValidationError::IdenticalEvents)
-            }
+            Self::ForbidUntil {
+                arm_event,
+                release_event,
+            } if arm_event == release_event => Err(ValidationError::IdenticalEvents),
             _ => self.events().try_for_each(EventSpec::validate),
         }
     }
@@ -588,13 +625,16 @@ mod tests {
         assert!(from_value::<Gate>(bad).is_err());
         assert!(from_value::<MustAllow>(json!({
             "event": {"kind":"pre_tool","tool":"Read"}, "reason":"safe", "typo":true
-        })).is_err());
+        }))
+        .is_err());
         assert!(from_value::<Playbook>(json!({
             "id":"p", "steps":["retry"], "trigger":{"kind":"stop"}, "typo":true
-        })).is_err());
+        }))
+        .is_err());
         assert!(from_value::<Condition>(json!({
             "type":"count", "event":{"kind":"stop"}, "threshold":2, "threshhold":3
-        })).is_err());
+        }))
+        .is_err());
     }
 
     #[test]
@@ -607,11 +647,17 @@ mod tests {
         assert!(matches!(spec.validate(), Err(ValidationError::Path(_))));
         spec.exclude_globs.clear();
         spec.kind = EventKind::Stop;
-        assert!(matches!(spec.validate(), Err(ValidationError::InvalidField { .. })));
+        assert!(matches!(
+            spec.validate(),
+            Err(ValidationError::InvalidField { .. })
+        ));
         spec.kind = EventKind::PostTool;
         spec.outcome = Some(Outcome::Unobserved);
         spec.exit_code = Some(0);
-        assert!(matches!(spec.validate(), Err(ValidationError::ConflictingOutcome)));
+        assert!(matches!(
+            spec.validate(),
+            Err(ValidationError::ConflictingOutcome)
+        ));
     }
 
     #[test]
@@ -627,7 +673,10 @@ mod tests {
             json!({"type":"require_prior", "event":event, "invalidate_on":bad}),
         ] {
             let condition: Condition = from_value(condition).unwrap();
-            assert!(matches!(condition.validate(), Err(ValidationError::Regex(_))));
+            assert!(matches!(
+                condition.validate(),
+                Err(ValidationError::Regex(_))
+            ));
         }
     }
 
@@ -641,7 +690,10 @@ mod tests {
             json!({"type":"require_prior", "event":event}),
             json!({"type":"require_latest", "event":{"kind":"post_tool","outcome":"unobserved"}}),
         ] {
-            assert!(from_value::<Condition>(condition).unwrap().validate().is_err());
+            assert!(from_value::<Condition>(condition)
+                .unwrap()
+                .validate()
+                .is_err());
         }
     }
 
@@ -681,7 +733,10 @@ mod tests {
         let mut rule = gate();
         assert!(matches!(
             rule.validate_for(&CODEX),
-            Err(ValidationError::Unsupported { capability: "pre_ask", .. })
+            Err(ValidationError::Unsupported {
+                capability: "pre_ask",
+                ..
+            })
         ));
         rule.on_parse_error = OnParseError::Deny;
         rule.validate_for(&CODEX).unwrap();
@@ -735,20 +790,39 @@ mod tests {
     #[test]
     fn blanket_exceptions_and_contradictory_markers_are_rejected() {
         let mut rule = gate();
-        rule.must_allow.push(from_value(json!({
-            "event":{"kind":"pre_tool"}, "reason":"test"
-        })).unwrap());
-        assert!(matches!(rule.validate(), Err(ValidationError::InvalidException)));
+        rule.must_allow.push(
+            from_value(json!({
+                "event":{"kind":"pre_tool"}, "reason":"test"
+            }))
+            .unwrap(),
+        );
+        assert!(matches!(
+            rule.validate(),
+            Err(ValidationError::InvalidException)
+        ));
         rule.must_allow[0].event.tool = Some("Read".into());
         rule.validate().unwrap();
-        rule.applies_when.workspace_markers_any.push("Cargo.toml".into());
-        rule.applies_when.workspace_markers_none.push(r".\Cargo.toml".into());
-        assert!(matches!(rule.validate(), Err(ValidationError::ConflictingMarker(_))));
+        rule.applies_when
+            .workspace_markers_any
+            .push("Cargo.toml".into());
+        rule.applies_when
+            .workspace_markers_none
+            .push(r".\Cargo.toml".into());
+        assert!(matches!(
+            rule.validate(),
+            Err(ValidationError::ConflictingMarker(_))
+        ));
     }
 
     #[test]
     fn markers_are_workspace_relative() {
-        for marker in ["../.git", "/.git", r"D:\other\Cargo.toml", r"\\host\share", "."] {
+        for marker in [
+            "../.git",
+            "/.git",
+            r"D:\other\Cargo.toml",
+            r"\\host\share",
+            ".",
+        ] {
             let scope = AppliesWhen {
                 workspace_markers_any: vec![marker.into()],
                 ..AppliesWhen::default()
@@ -763,11 +837,21 @@ mod tests {
             "id":"repair", "trigger":{"kind":"post_tool","outcome":"unobserved"},
             "steps":["Inspect the transcript."],
             "resolved_by":{"kind":"post_tool","exit_code":0}
-        })).unwrap();
+        }))
+        .unwrap();
         book.validate_for(&CODEX).unwrap();
         book.steps[0].clear();
-        assert!(matches!(book.validate(), Err(ValidationError::Empty("step"))));
-        let policy = Policy { gates: vec![gate(), gate()], playbooks: vec![] };
-        assert!(matches!(policy.validate(), Err(ValidationError::Duplicate { .. })));
+        assert!(matches!(
+            book.validate(),
+            Err(ValidationError::Empty("step"))
+        ));
+        let policy = Policy {
+            gates: vec![gate(), gate()],
+            playbooks: vec![],
+        };
+        assert!(matches!(
+            policy.validate(),
+            Err(ValidationError::Duplicate { .. })
+        ));
     }
 }

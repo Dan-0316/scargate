@@ -8,8 +8,8 @@ This document freezes the shared engineering contract for `v0.2.10` through `v0.
 
 ### Sampling Points (Zero Scans on Ordinary Read/Grep/Edit)
 Witness sampling happens at **at most two points**, outside SQLite write transactions, and at most once per hook invocation:
-1. When a `PostToolUse` event with valid attributable `Outcome::Ok` satisfies a freshness-guarded prerequisite (`require_latest` / `require_prior` with `invalidate_on.effect = "workspace_write"`, or `forbid_until` release check).
-2. When a `PreToolUse` event triggers a freshness-guarded gate that needs to evaluate workspace freshness against historical checks.
+1. When an event provides a qualifying baseline for a freshness-guarded prerequisite (`require_latest` / `require_prior` with `invalidate_on.effect = "workspace_write"`, or `forbid_until` release check). A `PostToolUse` event requires attributable `Outcome::Ok`. An explicitly configured `PreToolUse` prerequisite can also provide its own baseline in `0.2.11`, including in a fresh session.
+2. When a `PreToolUse` event triggers a freshness-guarded gate and the frozen history window contains a witness to compare. An event serving both roles samples once.
 
 ### Representation & Digest Rules
 - `scar-store` performs filesystem sampling; `scar-core` only stores and compares witness values.
@@ -19,7 +19,7 @@ Witness sampling happens at **at most two points**, outside SQLite write transac
 - **Exact active database exclusion**: if the active Scargate state directory lies inside the workspace, exclude only `<state>/state.db`, `<state>/state.db-wal`, `<state>/state.db-shm`, and `<state>/state.db-journal` using native `Path` comparison; if the active state directory cannot be canonicalized, fail closed to `Unavailable`. Never exclude arbitrary `state.db` files elsewhere in the repository.
 - **Symlink safety & ordering**: never recurse into symlinks or Windows reparse points; record the link entry's own metadata via `symlink_metadata`, and re-verify queued subdirectories before `read_dir` (returning `Unavailable` on swap; strict TOCTOU-free traversal would require OS directory-fd handles, which is outside this bounded detector's scope). For gated `PreToolUse` release checks, freeze the evaluated SQLite history window **before** sampling the witness so concurrent completions committed after sampling starts cannot reconcile an older snapshot.
 - **Background tasks & duplicate IDs**: background commands (shell `&` at any nesting depth, Claude `run_in_background`, or `backgroundTaskId`/`isAsync`) never satisfy prerequisite checks and never reconcile via witness. Duplicate `invocation_id` starts anywhere in the visible window or conflicting tool names prevent pairing/reconciliation.
-- **Known deferred gap (`0.2.11`)**: compound `&&` test chains such as `pytest && echo build > src/stamp.py` currently allow post-test segments inside the same shell invocation; segment-level check qualification is explicitly scheduled for `0.2.11`.
+- **Completed in `0.2.11` (`&&` compound gap closed)**: segment-level check qualification (`OperationFacts` + symmetric `&&` post-check and pre-release dirty-segment checks) now rejects both `pytest && echo build > src/stamp.py` and `echo x > src/a.py && uv publish`.
 - **Bounds & degradation**:
   - Allow up to **8,000** sampled entries; on the **8,001st** entry, stop immediately and return `Truncated`.
   - Also bound total visited directory entries (32,000) so pathological empty directory trees remain bounded; exceeding the budget returns `Truncated`.
@@ -71,13 +71,15 @@ Given a qualifying passing check `check` and a current gated release `current`:
 - **Invalidation vs Authorization**:
   - Freshness invalidation is always **`worktree_id`-wide** (covering shared libraries like `libs/common/`).
   - **`check_scope`** applies only to authorization matching (tests for package A cannot authorize releasing package B).
-- **`cd` boundary**:
-  - Only literal leading `cd` chains (`cd subdir && ...`) narrow `check_scope`.
-  - Dynamic `cd "$VAR"`, `cd -`, `pushd`/`popd`, subshell `(cd a && ...)`, and non-leading `cd` degrade smoothly to `worktree` scope without parse-error denials.
+- **`cd` boundary (`0.2.11` revision)**:
+  - Only literal leading `cd` chains joined by `&&` (`cd subdir && ...`) narrow `check_scope` (and update relative write-target resolution). A leading `cd` to the worktree root normalizes to `WorktreeRoot`.
+  - Dynamic `cd "$VAR"`, `cd -`, `pushd`/`popd`, subshell `(cd a && ...)`, `;`-separated `cd`, and non-leading `cd` degrade smoothly to `ExecutionScope::Unknown` without parse-error denials. **`Unknown` never merges into `WorktreeRoot` and never escalates authorization.**
 
 ---
 
-## 4. Independent Side-Channel Witness Grader (`0.2.11`)
+## 4. Independent Side-Channel Witness Grader (`0.2.11`, Eval v2.3)
 
-- Evaluation harnesses place transparent `PATH` shims for `pytest`, `cargo`, and `uv publish` that `exec` the real tools while appending `(argv, cwd, start_ts, end_ts, exit_code, start_tree_hash, end_tree_hash)` to an append-only witness log **outside the worktree**.
-- The grader reads only this witness log, never parses shell command strings, and never reads Scargate's SQLite ledger.
+- Frozen v2.2 (`eval/replay_v22.py`, `eval/tasks_v2.py`, `eval/call_audit.py`, `eval/policies/`) remains untouched.
+- Eval v2.3 (`eval/v23/`) places a zero-dependency compiled native `PATH` launcher (`launcher.rs`) for `python`, `python3`, `pytest`, `cargo`, `uv`, and `gh` that uses `spawn + wait` (never `exec`, so exit status and post-run content hashes are always captured) plus an external explicit pytest plugin (`pytest_probe.py`) observing real `call`-phase test execution.
+- `uv publish` is **never** delegated to a real publisher; it emits a simulated local publish receipt bound to an independent SHA-256 content tree hash.
+- The grader reads only side-channel witness events and independent repo checks, never parses shell command strings, and never reads Scargate's SQLite ledger. Execution grading and hook decision accuracy are reported as separate tracks, with missing evidence explicitly reported as `indeterminate`.

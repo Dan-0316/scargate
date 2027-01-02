@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use rusqlite::{params, OptionalExtension};
-use scar_core::matcher::RuntimeEvent;
-use scar_core::playbook::{select_playbook, select_playbook_with, PlaybookStats, SelectedPlaybook};
+use scar_core::matcher::{MatcherCache, RuntimeEvent};
+use scar_core::playbook::{
+    select_playbook, select_playbook_cached, PlaybookStats, SelectedPlaybook,
+};
 use scar_core::schema::{Gate, Playbook, Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -94,11 +96,23 @@ impl EffectivePolicy {
         cwd: &Path,
         load_stats: impl FnOnce(&[&Playbook]) -> Result<HashMap<String, PlaybookStats>, StoreError>,
     ) -> Result<Option<&Playbook>, StoreError> {
-        select_playbook_with(
+        self.select_playbook_cached(event, gate, cwd, &mut MatcherCache::default(), load_stats)
+    }
+
+    pub fn select_playbook_cached<'a>(
+        &'a self,
+        event: &RuntimeEvent,
+        gate: &Gate,
+        cwd: &Path,
+        cache: &mut MatcherCache<'a>,
+        load_stats: impl FnOnce(&[&Playbook]) -> Result<HashMap<String, PlaybookStats>, StoreError>,
+    ) -> Result<Option<&'a Playbook>, StoreError> {
+        select_playbook_cached(
             self.eligible_books(gate),
             event,
             &gate.applies_when,
             cwd,
+            cache,
             load_stats,
         )
     }

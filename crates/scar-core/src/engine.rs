@@ -1,21 +1,22 @@
 //! Evaluate one event without mutating policy or history.
 
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::matcher::{
-    canonical_tool, matches_applies_when, matches_event_spec, EventMatcher, RuntimeEvent,
+    canonical_tool, matches_applies_when, EventMatcher, MatcherCache, RuntimeEvent,
 };
+use crate::operation::{ExecutionMode, FindingKind, OperationFacts, RunnerKind, TestSelection};
 use crate::path::{PathResolver, TargetClass};
 use crate::schema::TriState::{Matched, NotMatched, Unknown};
 use crate::schema::{
     ClientCapabilities, Condition, CountBy, Decision, Effect, EventKind, EventSpec, Gate,
-    MustAllow, OnParseError, Outcome, Policy,
+    MustAllow, OnParseError, Outcome, Policy, TriState,
 };
-use crate::shell::Connector;
+use crate::scope::{scope_authorizes, ExecutionScope, ScopeVerdict};
+use crate::shell::{Connector, ExecutionRelation, PARSED_SHELL_VERSION};
 use crate::witness::{compare_witness, WitnessComparison};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,12 +46,44 @@ pub enum EvidenceFailure {
     UnobservedResult { seq: u64 },
     MaskedStatus { seq: u64 },
     UnparsedCheck { seq: u64 },
+    PreviewOnlyCheck { seq: u64, flags: Vec<String> },
+    UnrecognizedCheckOptions { seq: u64, flags: Vec<String> },
+    CheckScopeMismatch { check_seq: u64 },
+    UnresolvedCheckScope { seq: u64 },
+    MutationAfterCheck { seq: u64, segment: u32 },
+    UnverifiedReleasePrefix { segment: u32 },
     WorkspaceChanged { seq: u64 },
     WorkspaceWitnessChanged { check_seq: u64 },
     UncertainMutation { seq: u64 },
     RetryLimitReached { observed: u32, threshold: u32 },
     ArmedBy { seq: u64 },
     SequenceMatched,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckQualification {
+    Eligible {
+        segment: Option<usize>,
+        scope: ExecutionScope,
+        selection: TestSelection,
+        target_scope: Option<ExecutionScope>,
+    },
+    Preview {
+        flags: Vec<String>,
+    },
+    UnrecognizedOptions {
+        flags: Vec<String>,
+    },
+    InvalidInvocation {
+        flags: Vec<String>,
+    },
+    Background,
+    Unattributable,
+    Unparsed,
+    MutationAfterCheck {
+        segment: u32,
+    },
+    UnresolvedScope,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,70 +168,157 @@ impl Policy {
         filters
     }
 
-    /// True only at the two witness sampling points:
-    /// 1. A passing PostTool that satisfies a workspace-freshness prerequisite/release.
-    /// 2. A non-exempt PreTool that triggers a workspace-freshness gate.
+    pub fn produces_workspace_witness(
+        &self,
+        event: &RuntimeEvent,
+        resolver: Option<&PathResolver>,
+    ) -> bool {
+        self.produces_baseline(event, resolver, &mut MatcherCache::default())
+    }
+
+    fn produces_baseline<'a>(
+        &'a self,
+        event: &RuntimeEvent,
+        resolver: Option<&PathResolver>,
+        cache: &mut MatcherCache<'a>,
+    ) -> bool {
+        if event.kind != EventKind::PreTool
+            && !(event.kind == EventKind::PostTool && event.outcome == Outcome::Ok)
+        {
+            return false;
+        }
+        self.gates
+            .iter()
+            .filter_map(|g| freshness_check(&g.condition))
+            .any(|req| {
+                if req.kind != event.kind {
+                    return false;
+                }
+                let check = cache.matcher(req);
+                check.matches(event, resolver) == Matched
+                    && evidence_failure_for(event, Some(&check), resolver).is_none()
+            })
+    }
+
     pub fn needs_workspace_witness(
         &self,
         event: &RuntimeEvent,
         resolver: Option<&PathResolver>,
     ) -> bool {
-        match event.kind {
-            EventKind::PostTool if event.outcome == Outcome::Ok => self.gates.iter().any(|gate| {
-                let req = match &gate.condition {
-                    Condition::RequireLatest {
-                        event: req,
-                        invalidate_on: Some(inv),
-                    }
-                    | Condition::RequirePrior {
-                        event: req,
-                        invalidate_on: Some(inv),
-                    } if inv.effect == Some(Effect::WorkspaceWrite) => req,
-                    Condition::ForbidUntil {
-                        arm_event,
-                        release_event,
-                    } if arm_event.effect == Some(Effect::WorkspaceWrite) => release_event,
-                    _ => return false,
-                };
-                let check = EventMatcher::new(req);
-                check.matches(event, resolver) == Matched
-                    && evidence_failure_for(event, Some(&check)).is_none()
-            }),
-            EventKind::PreTool => self.gates.iter().any(|gate| {
-                let uses_witness = matches!(
-                    &gate.condition,
-                    Condition::RequireLatest {
-                        invalidate_on: Some(inv),
-                        ..
-                    }
-                    | Condition::RequirePrior {
-                        invalidate_on: Some(inv),
-                        ..
-                    } if inv.effect == Some(Effect::WorkspaceWrite)
-                ) || matches!(
-                    &gate.condition,
-                    Condition::ForbidUntil { arm_event, .. }
-                        if arm_event.effect == Some(Effect::WorkspaceWrite)
-                );
-                if !uses_witness || matches_event_spec(&gate.trigger, event, resolver) != Matched {
-                    return false;
-                }
-                if !gate.applies_when.is_global() && !event.cwd.is_empty() {
-                    let cwd = Path::new(&event.workspace_root).join(&event.cwd);
-                    if matches_applies_when(&gate.applies_when, &cwd).unwrap_or(Unknown)
-                        == NotMatched
-                    {
-                        return false;
-                    }
-                }
-                !gate
-                    .must_allow
-                    .iter()
-                    .any(|ex| EventMatcher::exception(&ex.event).matches(event, resolver) == Matched)
-            }),
-            _ => false,
-        }
+        let plan = self.prepare_hook(event, resolver);
+        plan.produces_witness || plan.consumes_witness
     }
+
+    /// Match the current event once. Only its witness may change before evaluation.
+    pub fn prepare_hook<'a>(
+        &'a self,
+        event: &RuntimeEvent,
+        resolver: Option<&PathResolver>,
+    ) -> HookPlan<'a> {
+        let mut plan = HookPlan::default();
+        if event.kind == EventKind::Stop && event.stop_hook_active {
+            return plan;
+        }
+        plan.produces_witness = self.produces_baseline(event, resolver, &mut plan.matchers);
+        for gate in &self.gates {
+            let matcher = plan.matchers.matcher(&gate.trigger);
+            let trigger = matcher.matches(event, resolver);
+            if trigger == NotMatched {
+                continue;
+            }
+            let scope = if gate.applies_when.is_global() {
+                Matched
+            } else if event.cwd.is_empty() {
+                Unknown
+            } else {
+                let cwd = Path::new(&event.workspace_root).join(&event.cwd);
+                matches_applies_when(&gate.applies_when, &cwd).unwrap_or(Unknown)
+            };
+            if scope == NotMatched {
+                continue;
+            }
+            let exceptions: Vec<_> = gate
+                .must_allow
+                .iter()
+                .filter(|ex| {
+                    plan.matchers
+                        .matcher(&ex.event)
+                        .whole()
+                        .matches(event, resolver)
+                        == Matched
+                })
+                .cloned()
+                .collect();
+            if exceptions.is_empty() && trigger == Matched {
+                plan.consumes_witness |=
+                    event.kind == EventKind::PreTool && freshness_check(&gate.condition).is_some();
+                if scope == Matched {
+                    plan.history = plan.history.max(match &gate.condition {
+                        Condition::Match {} => HistoryNeed::None,
+                        Condition::RequireLatest { event, .. }
+                        | Condition::RequirePrior { event, .. }
+                            if event.kind == EventKind::PostTool =>
+                        {
+                            HistoryNeed::PostResults
+                        }
+                        _ => HistoryNeed::Full,
+                    });
+                }
+            }
+            plan.gates.push(ActiveGate {
+                gate,
+                matcher,
+                trigger,
+                scope,
+                exceptions,
+            });
+        }
+        plan
+    }
+}
+
+fn freshness_check(condition: &Condition) -> Option<&EventSpec> {
+    match condition {
+        Condition::RequireLatest {
+            event,
+            invalidate_on: Some(inv),
+        }
+        | Condition::RequirePrior {
+            event,
+            invalidate_on: Some(inv),
+        }
+        | Condition::ForbidUntil {
+            release_event: event,
+            arm_event: inv,
+        } if inv.effect == Some(Effect::WorkspaceWrite) => Some(event),
+        _ => None,
+    }
+}
+
+/// Ordered by the evidence required by all active, non-exempt conditions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub enum HistoryNeed {
+    #[default]
+    None,
+    PostResults,
+    Full,
+}
+
+struct ActiveGate<'a> {
+    gate: &'a Gate,
+    matcher: EventMatcher<'a>,
+    trigger: TriState,
+    scope: TriState,
+    exceptions: Vec<MustAllow>,
+}
+
+#[derive(Default)]
+pub struct HookPlan<'a> {
+    gates: Vec<ActiveGate<'a>>,
+    pub matchers: MatcherCache<'a>,
+    pub history: HistoryNeed,
+    pub produces_witness: bool,
+    pub consumes_witness: bool,
 }
 
 fn scoped_history<'a>(
@@ -221,13 +341,26 @@ fn scoped_history<'a>(
 /// Parsing and command structure must not obscure the result of a check.
 /// Callers check the required outcome separately.
 pub fn is_valid_evidence(event: &RuntimeEvent) -> bool {
-    evidence_failure_for(event, None).is_none()
+    evidence_failure_for(event, None, None).is_none()
 }
 
-/// Check a declared recovery against the observed result, including its command attribution.
+/// Check a declared recovery against the observed result, including its command attribution
+/// and Y9 option qualification.
 pub fn matches_recovery(spec: &EventSpec, event: &RuntimeEvent) -> bool {
+    matches_recovery_in_history(spec, event, &[])
+}
+
+/// Check a declared recovery against the observed result WITH prior turn history so background
+/// starts, duplicate invocation IDs, or conflicting tool starts cannot earn verified recovery.
+pub fn matches_recovery_in_history(
+    spec: &EventSpec,
+    event: &RuntimeEvent,
+    history_before: &[&RuntimeEvent],
+) -> bool {
     let check = EventMatcher::new(spec);
-    check.matches(event, None) == Matched && evidence_failure_for(event, Some(&check)).is_none()
+    check.matches(event, None) == Matched
+        && evidence_failure_for(event, Some(&check), None).is_none()
+        && check_start_index(history_before, event).is_ok()
 }
 
 fn event_is_background(event: &RuntimeEvent) -> bool {
@@ -247,33 +380,376 @@ fn tools_compatible(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
-fn evidence_failure_for(
+fn flags_of(facts: &OperationFacts, preview_only: bool) -> Vec<String> {
+    let mut flags: Vec<String> = facts
+        .findings
+        .iter()
+        .filter(|f| !preview_only || f.kind == FindingKind::Preview)
+        .map(|f| f.flag.clone())
+        .collect();
+    if flags.is_empty() {
+        flags.push("<option>".into());
+    }
+    flags
+}
+
+fn qualify_check(
     event: &RuntimeEvent,
     target: Option<&EventMatcher<'_>>,
-) -> Option<EvidenceFailure> {
-    let seq = event.seq;
+    resolver: Option<&PathResolver>,
+) -> CheckQualification {
     let shell = event.shell();
     if !event.parse_ok || shell.as_ref().is_some_and(|s| !s.parse_ok) {
-        return Some(EvidenceFailure::UnparsedCheck { seq });
+        return CheckQualification::Unparsed;
     }
     if let Some(shell) = shell {
         if shell.has_background_job {
-            return Some(EvidenceFailure::MaskedStatus { seq });
+            return CheckQualification::Unattributable;
         }
         if event.is_background {
-            return Some(EvidenceFailure::UnobservedResult { seq });
+            return CheckQualification::Background;
         }
-        if (!shell.has_compound_or_semi && shell.segments.iter().all(|s| s.status_attributable))
-            || target.is_some_and(|check| check.target_status_attributable(&shell, event.outcome))
+        let ops = event.operation_analysis(resolver);
+        let allow_unrecognized = target.is_some_and(|t| t.spec().allow_unrecognized_test_options);
+        let canonical_failure = target.is_some_and(|t| {
+            t.spec().kind == EventKind::PostTool && event.outcome == Outcome::Fail
+        });
+
+        // Identify the concrete segment being credited as evidence.
+        let hit_idx = if let Some(check) = target {
+            if check.spec().command_regex.is_some() || !check.spec().operations.is_empty() {
+                let hits = check.matching_segments(&shell, ops.as_deref(), true);
+                let Some(hits) = hits.filter(|h| !h.is_empty()) else {
+                    return CheckQualification::Unattributable;
+                };
+                Some(hits.last().unwrap().segment)
+            } else if canonical_failure
+                || (!shell.has_compound_or_semi
+                    && shell.segments.iter().all(|s| s.status_attributable))
+            {
+                shell.segments.len().checked_sub(1)
+            } else {
+                return CheckQualification::Unattributable;
+            }
+        } else if !shell.has_compound_or_semi
+            && shell.segments.iter().all(|s| s.status_attributable)
         {
-            return None;
+            shell.segments.len().checked_sub(1)
+        } else {
+            return CheckQualification::Unattributable;
+        };
+
+        let Some(seg_idx) = hit_idx else {
+            return CheckQualification::Eligible {
+                segment: None,
+                scope: ExecutionScope::WorktreeRoot,
+                selection: TestSelection::NotApplicable,
+                target_scope: None,
+            };
+        };
+
+        let segment = &shell.segments[seg_idx];
+        let facts = ops.as_deref().and_then(|a| a.operations.get(seg_idx));
+
+        // 1. Y9 test option qualification applies uniformly to any recognized test operation,
+        // whether matched via `operations` or legacy `command_regex`.
+        if let Some(f) = facts.filter(|f| f.is_test()) {
+            // Historical rows persisted before v0.2.11 (`schema_version < 2` and no persisted
+            // `operations`) lacked `dynamic_args` and inline env tracking (`PYTEST_ADDOPTS`);
+            // require a fresh check instead of issuing new credentials from degraded rows.
+            if event.seq != 0
+                && event.operations.is_none()
+                && shell.schema_version < PARSED_SHELL_VERSION
+            {
+                return CheckQualification::InvalidInvocation {
+                    flags: vec!["<legacy-check>".into()],
+                };
+            }
+            match f.mode {
+                ExecutionMode::Preview => {
+                    return CheckQualification::Preview {
+                        flags: flags_of(f, true),
+                    };
+                }
+                ExecutionMode::Invalid => {
+                    return CheckQualification::InvalidInvocation {
+                        flags: flags_of(f, false),
+                    };
+                }
+                ExecutionMode::Unrecognized => {
+                    if !allow_unrecognized || f.unknown_option_ambiguous {
+                        return CheckQualification::UnrecognizedOptions {
+                            flags: flags_of(f, false),
+                        };
+                    }
+                }
+                ExecutionMode::Execute => {}
+            }
         }
-        return Some(EvidenceFailure::MaskedStatus { seq });
+
+        // 2. Status attribution and ordering relation.
+        let single_attributable =
+            !shell.has_compound_or_semi && shell.segments.iter().all(|s| s.status_attributable);
+        let status_ok = single_attributable
+            || target.is_some_and(|check| {
+                check.target_status_attributable(&shell, ops.as_deref(), event.outcome)
+            });
+        if !canonical_failure
+            && (!status_ok
+                || matches!(
+                    segment.relation,
+                    ExecutionRelation::Expansion | ExecutionRelation::Uncertain
+                ))
+        {
+            return CheckQualification::Unattributable;
+        }
+
+        // 3. Reject post-check mutations inside the same shell invocation (e.g.
+        // `pytest && echo build > src/stamp.py` or `pytest && python fix.py`).
+        // The witness snapshot is captured only after the entire command completes,
+        // so it cannot detect changes made after the check segment finished.
+        if event.outcome != Outcome::Fail {
+            for (after_idx, after_seg) in shell.segments.iter().enumerate().skip(seg_idx + 1) {
+                let dirty = ops
+                    .as_deref()
+                    .and_then(|a| a.operations.get(after_idx))
+                    .is_none_or(|f| {
+                        f.effects.known_workspace_write || f.effects.possible_workspace_write
+                    });
+                if dirty || after_seg.relation == ExecutionRelation::Uncertain {
+                    return CheckQualification::MutationAfterCheck {
+                        segment: after_idx as u32,
+                    };
+                }
+            }
+        }
+
+        let (scope, selection, target_scope) = match facts {
+            Some(f) => (f.scope.clone(), f.selection, f.target_scope.clone()),
+            None => (
+                ExecutionScope::WorktreeRoot,
+                TestSelection::NotApplicable,
+                None,
+            ),
+        };
+        if facts.is_some_and(|f| f.is_test()) && scope == ExecutionScope::Unknown {
+            return CheckQualification::UnresolvedScope;
+        }
+
+        return CheckQualification::Eligible {
+            segment: Some(seg_idx),
+            scope,
+            selection,
+            target_scope,
+        };
     }
     if event.is_background {
-        return Some(EvidenceFailure::UnobservedResult { seq });
+        return CheckQualification::Background;
+    }
+    CheckQualification::Eligible {
+        segment: None,
+        scope: ExecutionScope::WorktreeRoot,
+        selection: TestSelection::NotApplicable,
+        target_scope: None,
+    }
+}
+
+fn qualification_to_failure(seq: u64, q: CheckQualification) -> Option<EvidenceFailure> {
+    match q {
+        CheckQualification::Eligible { .. } => None,
+        CheckQualification::Unparsed => Some(EvidenceFailure::UnparsedCheck { seq }),
+        CheckQualification::Background => Some(EvidenceFailure::UnobservedResult { seq }),
+        CheckQualification::Unattributable => Some(EvidenceFailure::MaskedStatus { seq }),
+        CheckQualification::Preview { flags } => {
+            Some(EvidenceFailure::PreviewOnlyCheck { seq, flags })
+        }
+        CheckQualification::UnrecognizedOptions { flags }
+        | CheckQualification::InvalidInvocation { flags } => {
+            Some(EvidenceFailure::UnrecognizedCheckOptions { seq, flags })
+        }
+        CheckQualification::MutationAfterCheck { segment } => {
+            Some(EvidenceFailure::MutationAfterCheck { seq, segment })
+        }
+        CheckQualification::UnresolvedScope => Some(EvidenceFailure::UnresolvedCheckScope { seq }),
+    }
+}
+
+fn evidence_failure_for(
+    event: &RuntimeEvent,
+    target: Option<&EventMatcher<'_>>,
+    resolver: Option<&PathResolver>,
+) -> Option<EvidenceFailure> {
+    qualification_to_failure(event.seq, qualify_check(event, target, resolver))
+}
+
+/// Inspect the current release command before reusing any historical credential:
+/// 1. Every triggered segment must have a clean prefix (no prior write/unknown segment).
+/// 2. Triggered release segments must not carry workspace output redirections or mutating runners.
+/// 3. Return the execution scopes of all triggered segments for scope authorization.
+fn inspect_release_command(
+    matcher: &EventMatcher<'_>,
+    current: &RuntimeEvent,
+    resolver: Option<&PathResolver>,
+) -> Result<Vec<ExecutionScope>, EvidenceFailure> {
+    let Some(shell) = current.shell() else {
+        return Ok(Vec::new());
+    };
+    let ops = current.operation_analysis(resolver);
+    let Some(hits) = matcher.matching_segments(&shell, ops.as_deref(), false) else {
+        return Ok(Vec::new());
+    };
+    let mut release_scopes = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let seg_idx = hit.segment;
+        for before_idx in 0..seg_idx {
+            let dirty = ops
+                .as_deref()
+                .and_then(|a| a.operations.get(before_idx))
+                .is_none_or(|f| {
+                    f.effects.known_workspace_write || f.effects.possible_workspace_write
+                });
+            if dirty {
+                return Err(EvidenceFailure::UnverifiedReleasePrefix {
+                    segment: before_idx as u32,
+                });
+            }
+        }
+        if let Some(facts) = ops.as_deref().and_then(|a| a.operations.get(seg_idx)) {
+            let seg = &shell.segments[seg_idx];
+            if facts.effects.known_workspace_write
+                || facts.effects.possible_redirect_write
+                || seg.has_unverified_expansion
+                || (facts.is_release()
+                    && facts
+                        .route
+                        .iter()
+                        .any(|r| matches!(r, RunnerKind::UvRun | RunnerKind::PoetryRun)))
+            {
+                return Err(EvidenceFailure::UnverifiedReleasePrefix {
+                    segment: seg_idx as u32,
+                });
+            }
+            release_scopes.push(facts.scope.clone());
+        }
+    }
+    Ok(release_scopes)
+}
+
+fn check_authorizes_releases(
+    check_seq: u64,
+    check_scope: &ExecutionScope,
+    check_selection: TestSelection,
+    check_target_scope: Option<&ExecutionScope>,
+    release_scopes: &[ExecutionScope],
+) -> Option<EvidenceFailure> {
+    for release_scope in release_scopes {
+        match scope_authorizes(
+            check_scope,
+            check_selection,
+            check_target_scope,
+            release_scope,
+        ) {
+            ScopeVerdict::Allowed => {}
+            ScopeVerdict::Unresolved => {
+                return Some(EvidenceFailure::UnresolvedCheckScope { seq: check_seq });
+            }
+            ScopeVerdict::Mismatch => {
+                return Some(EvidenceFailure::CheckScopeMismatch { check_seq });
+            }
+        }
     }
     None
+}
+
+/// True when a `Count` (retry circuit breaker) trigger is strictly a non-executing or
+/// unrecognized test invocation (e.g. `pytest --help`, `pytest --fixtures`, `pytest --unknown-plugin`)
+/// so investigation commands are never blocked even after reaching the retry limit.
+fn is_exempt_test_investigation(
+    trigger: &EventMatcher<'_>,
+    counted_spec: &EventSpec,
+    current: &RuntimeEvent,
+    resolver: Option<&PathResolver>,
+) -> bool {
+    if current.kind != EventKind::PreTool {
+        return false;
+    }
+    let Some(shell) = current.shell() else {
+        return false;
+    };
+    let ops = current.operation_analysis(resolver);
+    let Some(hits) = trigger.matching_segments(&shell, ops.as_deref(), true) else {
+        return false;
+    };
+    if hits.is_empty() {
+        return false;
+    }
+    hits.iter().all(|hit| {
+        ops.as_deref()
+            .and_then(|a| a.operations.get(hit.segment))
+            .is_some_and(|f| {
+                f.is_test()
+                    && match f.mode {
+                        ExecutionMode::Preview | ExecutionMode::Invalid => true,
+                        ExecutionMode::Unrecognized => {
+                            !counted_spec.allow_unrecognized_test_options
+                                || f.unknown_option_ambiguous
+                        }
+                        ExecutionMode::Execute => false,
+                    }
+            })
+    })
+}
+
+/// True when a historical failed test event is eligible for retry counting.
+/// Preview/invalid/background/unrecognized test invocations and compound commands whose
+/// failure cannot be attributed to the test segment (e.g. `false && pytest -q`,
+/// `pytest -q && false`) do not count as real test retries.
+fn counts_as_retry(
+    event: &RuntimeEvent,
+    counted: &EventMatcher<'_>,
+    resolver: Option<&PathResolver>,
+) -> bool {
+    if event_is_background(event) {
+        return false;
+    }
+    let Some(shell) = event.shell() else {
+        return true;
+    };
+    let ops = event.operation_analysis(resolver);
+    let Some(hits) = counted.matching_segments(&shell, ops.as_deref(), true) else {
+        return true;
+    };
+    let Some(hit) = hits.last() else {
+        return true;
+    };
+    let Some(facts) = ops.as_deref().and_then(|a| a.operations.get(hit.segment)) else {
+        return true;
+    };
+    if !facts.is_test() {
+        return true;
+    }
+    // Verify that the observed failure is actually attributable to this test segment:
+    // - explicit host-reported hidden test failure (`hidden_run_failure`) on a standalone or piped
+    //   test segment, OR
+    // - standalone single-segment test failure (no leading `cd` that could fail before pytest
+    //   runs, and no trailing command/pipe segment like `| tail --invalid-option` that could fail
+    //   independently).
+    let hidden_failure = event.outcome_source.as_deref() == Some("hidden_run_failure");
+    if shell.segments.len() > 1 {
+        let test_seg = &shell.segments[hit.segment];
+        let attributed_hidden_pipe =
+            hidden_failure && test_seg.connector_after == Some(Connector::Pipe);
+        if !attributed_hidden_pipe {
+            return false;
+        }
+    }
+    match facts.mode {
+        ExecutionMode::Execute => true,
+        ExecutionMode::Preview | ExecutionMode::Invalid => false,
+        ExecutionMode::Unrecognized => {
+            counted.spec().allow_unrecognized_test_options && !facts.unknown_option_ambiguous
+        }
+    }
 }
 
 fn same_bucket(by: CountBy, current: &RuntimeEvent, past: &RuntimeEvent) -> bool {
@@ -464,8 +940,10 @@ fn invalidation_for_check(
     }
 }
 
-fn condition_reason(
-    condition: &Condition,
+fn condition_reason<'a>(
+    trigger: &EventMatcher<'a>,
+    condition: &'a Condition,
+    cache: &mut MatcherCache<'a>,
     current: &RuntimeEvent,
     history: &[&RuntimeEvent],
     resolver: Option<&PathResolver>,
@@ -481,39 +959,96 @@ fn condition_reason(
             event,
             invalidate_on,
         } => {
+            let release_scopes = match inspect_release_command(trigger, current, resolver) {
+                Ok(scopes) => scopes,
+                Err(prefix_failure) => return Some(prefix_failure),
+            };
             let latest = matches!(condition, Condition::RequireLatest { .. });
-            let check = EventMatcher::new(event);
-            let invalidate = invalidate_on.as_ref().map(EventMatcher::new);
-            let mut newest_failure = None;
+            let check = cache.matcher(event);
+            let invalidate = invalidate_on.as_ref().map(|spec| cache.matcher(spec));
+            let mut newest_failure: Option<EvidenceFailure> = None;
+            let mut newest_non_qualifying: Option<EvidenceFailure> = None;
             for (index, &past) in history.iter().enumerate().rev() {
                 let seq = past.seq;
-                // An edit explains why an older pass is stale only if a pass existed.
-                // RequirePrior may search past failures, but cannot reuse a stale pass.
-                let failure = match check.attempt(past, resolver) {
-                    NotMatched => continue,
-                    Unknown => Some(UnparsedCheck { seq }),
-                    Matched if past.outcome == Outcome::Fail => Some(FailedCheck { seq }),
-                    Matched
-                        if past.kind == EventKind::PostTool
-                            && past.outcome == Outcome::Unobserved =>
-                    {
-                        Some(UnobservedResult { seq })
+                let attempt = check.attempt(past, resolver);
+                if attempt == NotMatched {
+                    continue;
+                }
+                if attempt == Unknown {
+                    let failure = UnparsedCheck { seq };
+                    if latest {
+                        return Some(failure);
                     }
-                    Matched => match check.status(past) {
+                    newest_failure.get_or_insert(failure);
+                    continue;
+                }
+
+                // Check Y9 option qualification BEFORE treating a preview/unrecognized
+                // invocation as a normal failing or superseding real test run.
+                let qual = qualify_check(past, Some(&check), resolver);
+                if matches!(
+                    qual,
+                    CheckQualification::Preview { .. }
+                        | CheckQualification::UnrecognizedOptions { .. }
+                        | CheckQualification::InvalidInvocation { .. }
+                ) {
+                    if let Some(reason) = qualification_to_failure(seq, qual) {
+                        newest_non_qualifying.get_or_insert(reason);
+                    }
+                    continue;
+                }
+
+                let qualified_info = match qual {
+                    CheckQualification::Eligible {
+                        scope,
+                        selection,
+                        target_scope,
+                        ..
+                    } => Ok((scope, selection, target_scope)),
+                    other => Err(qualification_to_failure(seq, other).unwrap()),
+                };
+
+                let failure = if past.outcome == Outcome::Fail {
+                    Some(FailedCheck { seq })
+                } else if past.kind == EventKind::PostTool && past.outcome == Outcome::Unobserved {
+                    Some(UnobservedResult { seq })
+                } else {
+                    match check.status(past) {
                         NotMatched => Some(FailedCheck { seq }),
                         Unknown => Some(UnobservedResult { seq }),
-                        Matched => evidence_failure_for(past, Some(&check))
+                        Matched => qualified_info
+                            .as_ref()
+                            .err()
+                            .cloned()
                             .or_else(|| check_start_index(&history[..index], past).err()),
-                    },
+                    }
                 };
+
                 let Some(failure) = failure else {
-                    return invalidate_on.as_ref().zip(invalidate.as_ref()).and_then(
+                    let (check_scope, check_selection, check_target_scope) =
+                        qualified_info.unwrap();
+                    if let Some(scope_err) = check_authorizes_releases(
+                        seq,
+                        &check_scope,
+                        check_selection,
+                        check_target_scope.as_ref(),
+                        &release_scopes,
+                    ) {
+                        newest_non_qualifying.get_or_insert(scope_err);
+                        continue;
+                    }
+                    let inv = invalidate_on.as_ref().zip(invalidate.as_ref()).and_then(
                         |(spec, matcher)| {
                             invalidation_for_check(
                                 history, index, current, spec, matcher, matcher, resolver,
                             )
                         },
                     );
+                    inv.as_ref()?;
+                    // If a newer preview/unrecognized check occurred after the last valid check
+                    // was invalidated (e.g. edit -> pytest --collect-only -> publish), surface
+                    // the specific non-qualifying flag diagnostic to the user.
+                    return newest_non_qualifying.or(inv);
                 };
                 if latest {
                     let confirmed_after = invalidate.as_ref().and_then(|matcher| {
@@ -522,11 +1057,13 @@ fn condition_reason(
                                 .then_some(WorkspaceChanged { seq: e.seq })
                         })
                     });
-                    return confirmed_after.or(Some(failure));
+                    return confirmed_after.or(newest_non_qualifying).or(Some(failure));
                 }
                 newest_failure.get_or_insert(failure);
             }
-            newest_failure.or(Some(MissingPrerequisite))
+            newest_non_qualifying
+                .or(newest_failure)
+                .or(Some(MissingPrerequisite))
         }
         Condition::Count {
             event,
@@ -534,16 +1071,20 @@ fn condition_reason(
             by,
             reset_event,
         } => {
-            let counted = EventMatcher::new(event);
-            let reset = reset_event.as_ref().map(EventMatcher::new);
+            if is_exempt_test_investigation(trigger, event, current, resolver) {
+                return None;
+            }
+            let counted = cache.matcher(event);
+            let reset = reset_event.as_ref().map(|spec| cache.matcher(spec));
             let pair_resets = reset_event
                 .as_ref()
                 .is_some_and(|e| e.kind == EventKind::PreTool);
             let mut failed = HashSet::new();
-            // Include the current attempt only if the counted event itself matches.
+            // Include the current attempt only if the counted event itself matches and counts.
             let mut count = u32::from(
                 current.outcome != Outcome::Blocked
-                    && counted.matches(current, resolver) == Matched,
+                    && counted.matches(current, resolver) == Matched
+                    && counts_as_retry(current, &counted, resolver),
             );
             for &past in history.iter().rev() {
                 if pair_resets
@@ -564,7 +1105,10 @@ fn condition_reason(
                 {
                     break;
                 }
-                if same_bucket(*by, current, past) && counted.matches(past, resolver) == Matched {
+                if same_bucket(*by, current, past)
+                    && counted.matches(past, resolver) == Matched
+                    && counts_as_retry(past, &counted, resolver)
+                {
                     count += 1;
                 }
             }
@@ -577,16 +1121,51 @@ fn condition_reason(
             arm_event,
             release_event,
         } => {
-            let arm = EventMatcher::new(arm_event);
-            let release = EventMatcher::new(release_event);
+            let arm = cache.matcher(arm_event);
+            // Check whether the condition is actually armed before rejecting release prefixes
+            // (preserves existing unarmed allow semantics).
+            let armed = history
+                .iter()
+                .any(|past| arm.matches(past, resolver) == Matched);
+            if !armed {
+                return None;
+            }
+            let release_scopes = match inspect_release_command(trigger, current, resolver) {
+                Ok(scopes) => scopes,
+                Err(prefix_failure) => return Some(prefix_failure),
+            };
+            let release = cache.matcher(release_event);
             let mut stale = None;
             for (index, &past) in history.iter().enumerate().rev() {
                 if arm.matches(past, resolver) == Matched {
                     return stale.or(Some(ArmedBy { seq: past.seq }));
                 }
-                if release.matches(past, resolver) == Matched
-                    && evidence_failure_for(past, Some(&release)).is_none()
-                {
+                if release.matches(past, resolver) == Matched {
+                    let qual = qualify_check(past, Some(&release), resolver);
+                    let (check_scope, check_selection, check_target_scope) = match qual {
+                        CheckQualification::Eligible {
+                            scope,
+                            selection,
+                            target_scope,
+                            ..
+                        } => (scope, selection, target_scope),
+                        other => {
+                            if let Some(reason) = qualification_to_failure(past.seq, other) {
+                                stale.get_or_insert(reason);
+                            }
+                            continue;
+                        }
+                    };
+                    if let Some(scope_err) = check_authorizes_releases(
+                        past.seq,
+                        &check_scope,
+                        check_selection,
+                        check_target_scope.as_ref(),
+                        &release_scopes,
+                    ) {
+                        stale.get_or_insert(scope_err);
+                        continue;
+                    }
                     let workspace_write = EventSpec::WORKSPACE_WRITE;
                     let during_write = EventMatcher::new(&workspace_write);
                     if arm_event.effect == Some(Effect::WorkspaceWrite) {
@@ -626,7 +1205,7 @@ fn condition_reason(
             events
                 .iter()
                 .all(|spec| {
-                    let step = EventMatcher::new(spec);
+                    let step = cache.matcher(spec);
                     stream.any(|e| step.matches(e, resolver) == Matched)
                 })
                 .then_some(SequenceMatched)
@@ -662,131 +1241,126 @@ pub fn try_evaluate_policy<H: AsRef<[RuntimeEvent]>, E>(
     load_history: impl FnOnce() -> Result<H, E>,
     resolver: Option<&PathResolver>,
 ) -> Result<EvaluationReport, E> {
-    // A continuation requested by a Stop hook must not request another one.
-    if event.kind == EventKind::Stop && event.stop_hook_active {
-        return Ok(EvaluationReport {
-            decision: Decision::Allow,
-            winning_gate: None,
-            gate_content_sha256: None,
-            evaluations: Vec::new(),
-            has_loop: false,
-        });
+    let mut plan = policy.prepare_hook(event, resolver);
+    if plan.history == HistoryNeed::None {
+        return Ok(plan.evaluate(caps, event, &[], resolver));
     }
-    let history = OnceCell::new();
-    let mut load_history = Some(load_history);
-    let mut scoped = Vec::new();
-    let mut evaluations = Vec::new();
-    let mut winner = None;
-    let mut best_rank = None;
-    let mut decision = Decision::Allow;
-    for gate in &policy.gates {
-        let trigger = matches_event_spec(&gate.trigger, event, resolver);
-        if trigger == NotMatched {
-            continue;
-        }
-        let scope = if gate.applies_when.is_global() {
-            Matched
-        } else if event.cwd.is_empty() {
-            Unknown
-        } else {
-            let cwd = Path::new(&event.workspace_root).join(&event.cwd);
-            matches_applies_when(&gate.applies_when, &cwd).unwrap_or(Unknown)
-        };
-        if scope == NotMatched {
-            continue;
-        }
+    let history = load_history()?;
+    Ok(plan.evaluate(caps, event, history.as_ref(), resolver))
+}
 
-        let exceptions: Vec<_> = gate
-            .must_allow
-            .iter()
-            .filter(|ex| EventMatcher::exception(&ex.event).matches(event, resolver) == Matched)
-            .cloned()
-            .collect();
-        if !exceptions.is_empty() {
-            evaluations.push(GateEvaluation {
-                gate_id: gate.id.clone(),
-                decision: Decision::Allow,
-                outcome: GateOutcome::AllowedByException { exceptions },
-                reason: None,
-            });
-            continue;
-        }
-
-        let (requested, outcome, reason) = if trigger == Unknown || scope == Unknown {
-            let requested = match gate.on_parse_error {
-                OnParseError::Allow => Decision::Allow,
-                OnParseError::Ask => Decision::Ask,
-                OnParseError::Deny => Decision::Deny,
-            };
-            let reason = if scope == Unknown {
-                "workspace scope is unresolved".to_owned()
-            } else if event.parse_ok
-                && gate.trigger.strict_dynamic_targets
-                && event.target_classes.contains(&Some(TargetClass::Dynamic))
-            {
-                "a dynamic write target cannot be verified. Specify a literal path".to_owned()
-            } else {
-                event
-                    .parse_error
-                    .clone()
-                    .or_else(|| event.shell()?.parse_error.clone())
-                    .unwrap_or_else(|| "event matching is unresolved".to_owned())
-            };
-            (
-                requested,
-                GateOutcome::ParseError {
-                    policy: gate.on_parse_error,
-                    reason,
-                },
-                None,
-            )
-        } else if matches!(gate.condition, Condition::Match {}) {
-            (gate.decision, GateOutcome::Triggered, None)
-        } else {
-            if let Some(load) = load_history.take() {
-                let events = load()?;
-                scoped = scoped_history(history.get_or_init(|| events).as_ref(), event);
-            }
-            let Some(reason) = condition_reason(&gate.condition, event, &scoped, resolver) else {
+impl HookPlan<'_> {
+    pub fn evaluate(
+        &mut self,
+        caps: &ClientCapabilities,
+        event: &RuntimeEvent,
+        history: &[RuntimeEvent],
+        resolver: Option<&PathResolver>,
+    ) -> EvaluationReport {
+        let scoped = scoped_history(history, event);
+        let mut evaluations = Vec::new();
+        let mut winner = None;
+        let mut best_rank = None;
+        let mut decision = Decision::Allow;
+        for active in &self.gates {
+            let gate = active.gate;
+            let trigger = active.trigger;
+            let scope = active.scope;
+            let exceptions = &active.exceptions;
+            if !exceptions.is_empty() {
+                evaluations.push(GateEvaluation {
+                    gate_id: gate.id.clone(),
+                    decision: Decision::Allow,
+                    outcome: GateOutcome::AllowedByException {
+                        exceptions: exceptions.clone(),
+                    },
+                    reason: None,
+                });
                 continue;
+            }
+
+            let (requested, outcome, reason) = if trigger == Unknown || scope == Unknown {
+                let requested = match gate.on_parse_error {
+                    OnParseError::Allow => Decision::Allow,
+                    OnParseError::Ask => Decision::Ask,
+                    OnParseError::Deny => Decision::Deny,
+                };
+                let reason = if scope == Unknown {
+                    "workspace scope is unresolved".to_owned()
+                } else if event.parse_ok
+                    && gate.trigger.strict_dynamic_targets
+                    && event.target_classes.contains(&Some(TargetClass::Dynamic))
+                {
+                    "a dynamic write target cannot be verified. Specify a literal path".to_owned()
+                } else {
+                    event
+                        .parse_error
+                        .clone()
+                        .or_else(|| event.shell()?.parse_error.clone())
+                        .unwrap_or_else(|| "event matching is unresolved".to_owned())
+                };
+                (
+                    requested,
+                    GateOutcome::ParseError {
+                        policy: gate.on_parse_error,
+                        reason,
+                    },
+                    None,
+                )
+            } else if matches!(gate.condition, Condition::Match {}) {
+                (gate.decision, GateOutcome::Triggered, None)
+            } else {
+                let Some(reason) = condition_reason(
+                    &active.matcher,
+                    &gate.condition,
+                    &mut self.matchers,
+                    event,
+                    &scoped,
+                    resolver,
+                ) else {
+                    continue;
+                };
+                (gate.decision, GateOutcome::Triggered, Some(reason))
             };
-            (gate.decision, GateOutcome::Triggered, Some(reason))
-        };
-        let effective =
-            if requested == Decision::Ask && (!caps.pre_ask || event.kind != EventKind::PreTool) {
+            let effective = if requested == Decision::Ask
+                && (!caps.pre_ask || event.kind != EventKind::PreTool)
+            {
                 Decision::Deny
             } else {
                 requested
             };
-        let rank = (
-            priority(effective),
-            matches!(outcome, GateOutcome::Triggered),
-        );
-        evaluations.push(GateEvaluation {
-            gate_id: gate.id.clone(),
-            decision: effective,
-            outcome,
-            reason,
-        });
-        if best_rank.is_none_or(|best| rank > best) {
-            best_rank = Some(rank);
-            decision = effective;
-            winner = Some(gate);
+            let rank = (
+                priority(effective),
+                matches!(outcome, GateOutcome::Triggered),
+            );
+            evaluations.push(GateEvaluation {
+                gate_id: gate.id.clone(),
+                decision: effective,
+                outcome,
+                reason,
+            });
+            if best_rank.is_none_or(|best| rank > best) {
+                best_rank = Some(rank);
+                decision = effective;
+                winner = Some(gate);
+            }
+        }
+        EvaluationReport {
+            decision,
+            winning_gate: winner.cloned(),
+            gate_content_sha256: winner.map(Gate::snapshot_sha256),
+            evaluations,
+            has_loop: !(event.kind == EventKind::Stop && event.stop_hook_active)
+                && event.shell().is_some_and(|s| s.has_loop),
         }
     }
-    Ok(EvaluationReport {
-        decision,
-        winning_gate: winner.cloned(),
-        gate_content_sha256: winner.map(Gate::snapshot_sha256),
-        evaluations,
-        has_loop: event.shell().is_some_and(|s| s.has_loop),
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::matcher::fixtures::{event, shell};
+    use crate::matcher::matches_event_spec;
     use crate::schema::ClientId;
     use serde_json::{from_value, json, Value};
 
@@ -1232,18 +1806,38 @@ mod tests {
             }
             for raw in [
                 "pytest # don't",
-                "cd dir && pytest",
+                "cd /repo && pytest",
                 "pytest && echo ok",
                 "pytest\n",
                 "pytest\n# comment\n",
                 "pytest \\\n -q",
-                "bash -lc 'cd dir && pytest'",
+                "bash -lc 'cd /repo && pytest'",
                 "echo setup\npytest",
             ] {
                 assert_eq!(
                     push(&rule, &[post(1, raw, Outcome::Ok)]),
                     Decision::Allow,
                     "{kind}: {raw}"
+                );
+            }
+            // Subdirectory leading `cd` keeps attributable status for same-directory releases
+            // while refusing to escalate to root-level releases.
+            for raw in ["cd dir && pytest", "bash -lc 'cd dir && pytest'"] {
+                let check = post(1, raw, Outcome::Ok);
+                assert_eq!(
+                    evaluate(
+                        &rule,
+                        &shell(2, "cd dir && git push"),
+                        std::slice::from_ref(&check)
+                    )
+                    .decision,
+                    Decision::Allow,
+                    "{kind}: same-dir {raw}"
+                );
+                assert_eq!(
+                    push(&rule, &[check]),
+                    Decision::Deny,
+                    "{kind}: root escalation must deny {raw}"
                 );
             }
             for outcome in [Outcome::Fail, Outcome::Unobserved, Outcome::Blocked] {
@@ -1348,6 +1942,7 @@ mod tests {
         direct.exit_code = None;
         let mut piped = post(3, "pytest | tail -5", Outcome::Fail);
         piped.exit_code = None;
+        piped.outcome_source = Some("hidden_run_failure".to_owned());
         let masked = post(4, "pytest | tail -5", Outcome::Ok);
         let failures = [direct.clone(), piped.clone()];
         let count = gate(json!({"type":"count","event":fail,"threshold":2}));
@@ -1964,11 +2559,7 @@ mod tests {
         let mut test_end = post(4, "pytest", Outcome::Ok);
         test_end.invocation_id = Some("t1".into());
         test_end.workspace_witness = witness("h1", 5);
-        let during = evaluate(
-            &rule,
-            &publish,
-            &[test_start, mid_pre, mid_post, test_end],
-        );
+        let during = evaluate(&rule, &publish, &[test_start, mid_pre, mid_post, test_end]);
         assert_eq!(during.decision, Decision::Deny);
         assert_eq!(
             during.evaluations[0].reason,
@@ -1981,7 +2572,12 @@ mod tests {
         let mut nested_bg_post = post(5, "bash -c 'python script.py &' && echo ready", Outcome::Ok);
         nested_bg_post.invocation_id = Some("nbg1".into());
         assert_eq!(
-            evaluate(&rule, &publish, &[pass.clone(), nested_bg_pre, nested_bg_post]).decision,
+            evaluate(
+                &rule,
+                &publish,
+                &[pass.clone(), nested_bg_pre, nested_bg_post]
+            )
+            .decision,
             Decision::Deny
         );
         let mut client_bg_pre = shell(4, "python script.py");
@@ -1990,7 +2586,12 @@ mod tests {
         let mut client_bg_post = post(5, "python script.py", Outcome::Ok);
         client_bg_post.invocation_id = Some("cbg1".into());
         assert_eq!(
-            evaluate(&rule, &publish, &[pass.clone(), client_bg_pre, client_bg_post]).decision,
+            evaluate(
+                &rule,
+                &publish,
+                &[pass.clone(), client_bg_pre, client_bg_post]
+            )
+            .decision,
             Decision::Deny
         );
         let mut bg_post_only = post(5, "python script.py", Outcome::Ok);
@@ -2005,7 +2606,10 @@ mod tests {
         let mut bg_check = post(2, "pytest", Outcome::Ok);
         bg_check.is_background = true;
         bg_check.workspace_witness = witness("h1", 5);
-        assert_eq!(evaluate(&rule, &publish, &[bg_check]).decision, Decision::Deny);
+        assert_eq!(
+            evaluate(&rule, &publish, &[bg_check]).decision,
+            Decision::Deny
+        );
 
         // Duplicate invocation_id for the check start itself refuses credential reuse.
         let mut dup_t1 = shell(1, "pytest");
@@ -2041,13 +2645,23 @@ mod tests {
         let mut wrong_tool_post = event(5, EventKind::PostTool, "edit");
         wrong_tool_post.invocation_id = Some("u1".into());
         assert_eq!(
-            evaluate(&rule, &publish, &[pass.clone(), py_pre.clone(), wrong_tool_post]).decision,
+            evaluate(
+                &rule,
+                &publish,
+                &[pass.clone(), py_pre.clone(), wrong_tool_post]
+            )
+            .decision,
             Decision::Deny
         );
         let mut omitted_tool_post = event(5, EventKind::PostTool, "");
         omitted_tool_post.invocation_id = Some("u1".into());
         assert_eq!(
-            evaluate(&rule, &publish, &[pass.clone(), py_pre.clone(), omitted_tool_post]).decision,
+            evaluate(
+                &rule,
+                &publish,
+                &[pass.clone(), py_pre.clone(), omitted_tool_post]
+            )
+            .decision,
             Decision::Allow
         );
 
@@ -2077,7 +2691,12 @@ mod tests {
             evaluate(
                 &forbid,
                 &publish,
-                &[edit(1, "src/a.py"), pass.clone(), fmt_p.clone(), fmt_d.clone()]
+                &[
+                    edit(1, "src/a.py"),
+                    pass.clone(),
+                    fmt_p.clone(),
+                    fmt_d.clone()
+                ]
             )
             .decision,
             Decision::Allow
@@ -2175,7 +2794,1697 @@ mod tests {
         let mut bg_post2 = post(3, "pytest", Outcome::Ok);
         bg_post2.invocation_id = Some("b2".into());
         let h_mixed = [valid_pass, bg_pre2, bg_post2];
-        assert_eq!(evaluate(&prior_only, &publish, &h_mixed).decision, Decision::Allow);
-        assert_eq!(evaluate(&latest_only, &publish, &h_mixed).decision, Decision::Deny);
+        assert_eq!(
+            evaluate(&prior_only, &publish, &h_mixed).decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate(&latest_only, &publish, &h_mixed).decision,
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn v0211_symmetric_compound_dirty_segments_y9_and_scope_authorization() {
+        let release_gate: Gate = from_value(json!({
+            "id": "test-before-release",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["publish.uv", "publish.cargo"]},
+            "condition": {
+                "type": "require_latest",
+                "event": {"kind": "post_tool", "tool": "shell", "operations": ["test.pytest", "test.cargo"], "outcome": "ok"},
+                "invalidate_on": {"kind": "pre_tool", "effect": "workspace_write"}
+            },
+            "decision": "deny",
+            "message": "Run tests before publishing."
+        }))
+        .unwrap();
+        release_gate.validate().unwrap();
+        let publish = shell(10, "uv publish");
+
+        // 1. Symmetric `&&` post-check mutations are rejected; pure read-only suffixes are allowed.
+        for dirty_check in [
+            "pytest && echo build > src/stamp.py",
+            "pytest && python fix.py",
+            "pytest && jq . package.json",
+            "pytest && cargo fmt",
+        ] {
+            let check = post(1, dirty_check, Outcome::Ok);
+            let res = evaluate(&release_gate, &publish, &[check]);
+            assert_eq!(res.decision, Decision::Deny, "{dirty_check}");
+            assert!(
+                matches!(
+                    res.evaluations[0].reason,
+                    Some(EvidenceFailure::MutationAfterCheck { seq: 1, .. })
+                ),
+                "{dirty_check}: {:?}",
+                res.evaluations[0].reason
+            );
+        }
+        for clean_check in [
+            "pytest && echo ok",
+            "pytest && git status",
+            "python generate.py && pytest",
+            "pytest && cargo test",
+            "uv run pytest -q",
+            "poetry run python -m pytest -q",
+        ] {
+            let check = post(1, clean_check, Outcome::Ok);
+            assert_eq!(
+                evaluate(&release_gate, &publish, &[check]).decision,
+                Decision::Allow,
+                "{clean_check}"
+            );
+        }
+
+        // `pytest && cargo test` cannot satisfy a pytest-only prerequisite.
+        let pytest_only: Gate = from_value(json!({
+            "id": "pytest-only",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["publish.uv"]},
+            "condition": {
+                "type": "require_latest",
+                "event": {"kind": "post_tool", "tool": "shell", "operations": ["test.pytest"], "outcome": "ok"},
+                "invalidate_on": {"kind": "pre_tool", "effect": "workspace_write"}
+            },
+            "decision": "deny",
+            "message": "Run pytest."
+        }))
+        .unwrap();
+        let both = post(1, "pytest && cargo test", Outcome::Ok);
+        assert_eq!(
+            evaluate(&pytest_only, &publish, &[both]).decision,
+            Decision::Deny
+        );
+
+        // 2. Release-prefix dirty segments are rejected even with a fresh passing check.
+        let fresh = post(1, "pytest -q", Outcome::Ok);
+        for dirty_rel in [
+            "echo x > src/a.py && uv publish",
+            "python patch.py && uv publish",
+            "pytest && uv publish",
+            "uv publish > src/out.txt",
+            "uv run uv publish",
+        ] {
+            let res = evaluate(
+                &release_gate,
+                &shell(2, dirty_rel),
+                std::slice::from_ref(&fresh),
+            );
+            assert_eq!(res.decision, Decision::Deny, "{dirty_rel}");
+            assert!(
+                matches!(
+                    res.evaluations[0].reason,
+                    Some(EvidenceFailure::UnverifiedReleasePrefix { .. })
+                ),
+                "{dirty_rel}: {:?}",
+                res.evaluations[0].reason
+            );
+        }
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "git status && uv publish"),
+                std::slice::from_ref(&fresh)
+            )
+            .decision,
+            Decision::Allow
+        );
+        // `uv publish --help` does not trigger structured `publish.uv`.
+        assert_eq!(
+            evaluate(&release_gate, &shell(2, "uv publish --help"), &[]).decision,
+            Decision::Allow
+        );
+
+        // 3. Y9 separation: preview never qualifies (even with opt-in toggle); unrecognized
+        // options fail by default and succeed only when toggle is enabled and unambiguous.
+        let mut opt_in_gate = release_gate.clone();
+        if let Condition::RequireLatest { event, .. } = &mut opt_in_gate.condition {
+            event.allow_unrecognized_test_options = true;
+        }
+        for preview in [
+            "pytest --collect-only",
+            "pytest --collectonly",
+            "pytest -qh",
+            "pytest --fixtures",
+            "pytest --funcargs",
+            "pytest --setup-only",
+            "pytest --setupplan",
+            "pytest --cache-show",
+            "pytest --lf --lfnf=none",
+            "cargo test --no-run",
+            "cargo test -- --list",
+        ] {
+            let p = post(1, preview, Outcome::Ok);
+            let pol = Policy {
+                gates: vec![release_gate.clone()],
+                playbooks: vec![],
+            };
+            assert!(
+                !pol.needs_workspace_witness(&p, None),
+                "no witness on preview: {preview}"
+            );
+            if let Condition::RequireLatest { event, .. } = &release_gate.condition {
+                assert!(
+                    !matches_recovery(event, &p),
+                    "no recovery credit on preview: {preview}"
+                );
+            }
+            let r_default = evaluate(&release_gate, &publish, std::slice::from_ref(&p));
+            assert_eq!(r_default.decision, Decision::Deny, "{preview}");
+            assert!(
+                matches!(
+                    r_default.evaluations[0].reason,
+                    Some(EvidenceFailure::PreviewOnlyCheck { seq: 1, .. })
+                ),
+                "{preview}: {:?}",
+                r_default.evaluations[0].reason
+            );
+            let r_opt = evaluate(&opt_in_gate, &publish, std::slice::from_ref(&p));
+            assert_eq!(
+                r_opt.decision,
+                Decision::Deny,
+                "toggle must not override preview: {preview}"
+            );
+        }
+
+        let unknown_flag = post(1, "pytest --my-custom-plugin", Outcome::Ok);
+        let r_unk = evaluate(&release_gate, &publish, std::slice::from_ref(&unknown_flag));
+        assert_eq!(r_unk.decision, Decision::Deny);
+        assert_eq!(
+            r_unk.evaluations[0].reason,
+            Some(EvidenceFailure::UnrecognizedCheckOptions {
+                seq: 1,
+                flags: vec!["--my-custom-plugin".into()]
+            })
+        );
+        assert_eq!(
+            evaluate(&opt_in_gate, &publish, std::slice::from_ref(&unknown_flag)).decision,
+            Decision::Allow
+        );
+        // Dynamic flags remain blocked even with the opt-in toggle enabled.
+        let dyn_flag = post(1, r#"pytest "$FLAGS""#, Outcome::Ok);
+        assert_eq!(
+            evaluate(&opt_in_gate, &publish, &[dyn_flag]).decision,
+            Decision::Deny
+        );
+
+        // 4. Retry circuit breaker exempts preview/unrecognized investigation commands even at limit 3.
+        let retry_gate: Gate = from_value(json!({
+            "id": "retry-circuit-breaker",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "command_regex": "^(?:(?:python(?:3)? -m )?pytest|cargo test)(?:\\s|$)"},
+            "condition": {
+                "type": "count",
+                "event": {"kind": "post_tool", "tool": "shell", "command_regex": "^(?:(?:python(?:3)? -m )?pytest|cargo test)(?:\\s|$)", "outcome": "fail"},
+                "threshold": 3,
+                "by": "all",
+                "reset_event": {"kind": "pre_tool", "effect": "workspace_write"}
+            },
+            "decision": "deny",
+            "message": "Inspect before retrying."
+        }))
+        .unwrap();
+        let fails = [
+            post(1, "pytest -q", Outcome::Fail),
+            post(2, "pytest -q", Outcome::Fail),
+            post(3, "pytest -q", Outcome::Fail),
+        ];
+        assert_eq!(
+            evaluate(&retry_gate, &shell(4, "pytest -q"), &fails).decision,
+            Decision::Deny
+        );
+        for probe in [
+            "pytest --help",
+            "pytest --fixtures",
+            "pytest --unknown-plugin",
+        ] {
+            assert_eq!(
+                evaluate(&retry_gate, &shell(4, probe), &fails).decision,
+                Decision::Allow,
+                "retry limit must allow investigation: {probe}"
+            );
+        }
+
+        // 5. Monorepo scope authorization + worktree-wide invalidation.
+        let pkg_a_pass = post(1, "cd packages/a && pytest -q", Outcome::Ok);
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cd packages/a && uv publish"),
+                std::slice::from_ref(&pkg_a_pass)
+            )
+            .decision,
+            Decision::Allow
+        );
+        let cross_pkg = evaluate(
+            &release_gate,
+            &shell(2, "cd packages/b && uv publish"),
+            std::slice::from_ref(&pkg_a_pass),
+        );
+        assert_eq!(cross_pkg.decision, Decision::Deny);
+        assert_eq!(
+            cross_pkg.evaluations[0].reason,
+            Some(EvidenceFailure::CheckScopeMismatch { check_seq: 1 })
+        );
+        // Shared library edit invalidates packages/a check (worktree-wide freshness).
+        let shared_edit = edit(2, "libs/common/util.py");
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(3, "cd packages/a && uv publish"),
+                &[pkg_a_pass, shared_edit]
+            )
+            .decision,
+            Decision::Deny
+        );
+        // Root-level restricted test for packages/a must not escalate to packages/b,
+        // while root-level full `pytest` authorizes packages/b.
+        let root_a_only = post(1, "pytest packages/a/tests/test_a.py", Outcome::Ok);
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cd packages/b && uv publish"),
+                std::slice::from_ref(&root_a_only)
+            )
+            .decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cd packages/a && uv publish"),
+                std::slice::from_ref(&root_a_only)
+            )
+            .decision,
+            Decision::Allow
+        );
+        let root_full = post(1, "pytest -q", Outcome::Ok);
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cd packages/b && uv publish"),
+                &[root_full]
+            )
+            .decision,
+            Decision::Allow
+        );
+        // Dynamic `cd` check never authorizes release.
+        let dyn_cd = post(1, r#"cd "$PKG" && pytest -q"#, Outcome::Ok);
+        let dyn_res = evaluate(&release_gate, &publish, &[dyn_cd]);
+        assert_eq!(dyn_res.decision, Decision::Deny);
+        assert_eq!(
+            dyn_res.evaluations[0].reason,
+            Some(EvidenceFailure::UnresolvedCheckScope { seq: 1 })
+        );
+    }
+
+    #[test]
+    fn leading_cd_governs_write_target_resolution() {
+        let env_gate: Gate = from_value(json!({
+            "id": "private-env",
+            "trigger": {"kind": "pre_tool", "path_globs": ["**/.env*"]},
+            "condition": {"type": "match"},
+            "decision": "deny",
+            "on_parse_error": "deny",
+            "message": "Keep env intact."
+        }))
+        .unwrap();
+        assert_eq!(
+            evaluate(
+                &env_gate,
+                &shell(1, "cd packages/a && echo X=1 > .env"),
+                &[]
+            )
+            .decision,
+            Decision::Deny
+        );
+
+        let release_gate: Gate = from_value(json!({
+            "id": "test-before-release",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["publish.uv"]},
+            "condition": {
+                "type": "require_latest",
+                "event": {"kind": "post_tool", "tool": "shell", "operations": ["test.pytest"], "outcome": "ok"},
+                "invalidate_on": {"kind": "pre_tool", "effect": "workspace_write"}
+            },
+            "decision": "deny",
+            "message": "Run tests."
+        }))
+        .unwrap();
+        // Writing to `/tmp` after `cd /tmp` is outside the workspace and does not invalidate.
+        let pass = post(1, "pytest -q", Outcome::Ok);
+        let outside = shell(2, "cd /tmp && echo note > scratch.txt");
+        assert_eq!(
+            evaluate(&release_gate, &shell(3, "uv publish"), &[pass, outside]).decision,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn v0211_codex_r1_adversarial_regressions_fix_a_and_fix_b() {
+        let release_gate: Gate = from_value(json!({
+            "id": "test-before-release",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["publish.uv", "publish.cargo", "publish.npm"]},
+            "condition": {
+                "type": "require_latest",
+                "event": {"kind": "post_tool", "tool": "shell", "operations": ["test.pytest", "test.cargo", "test.npm"], "outcome": "ok"},
+                "invalidate_on": {"kind": "pre_tool", "effect": "workspace_write"}
+            },
+            "decision": "deny",
+            "on_parse_error": "deny",
+            "message": "Run tests before publishing."
+        }))
+        .unwrap();
+        let mut opt_in_gate = release_gate.clone();
+        if let Condition::RequireLatest { event, .. } = &mut opt_in_gate.condition {
+            event.allow_unrecognized_test_options = true;
+        }
+        let git_gate: Gate = from_value(json!({
+            "id": "git-history",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["git.push_force", "git.commit_amend", "git.skip_checks"]},
+            "condition": {"type": "match"},
+            "decision": "deny",
+            "message": "Preserve git history and checks."
+        }))
+        .unwrap();
+        let publish = shell(20, "uv publish");
+
+        // P0-2: Root full check must NEVER authorize Unknown release scope (`cd "$PKG" && uv publish`).
+        let root_pass = post(1, "pytest -q", Outcome::Ok);
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, r#"cd "$PKG" && uv publish"#),
+                std::slice::from_ref(&root_pass)
+            )
+            .decision,
+            Decision::Deny
+        );
+
+        // P0-3: Dynamic wrappers / directory flags never make explicit release or git verbs vanish.
+        for cmd in [
+            r#"timeout "$LIMIT" uv publish"#,
+            r#"uv --directory "$PKG" publish"#,
+            r#"cargo -C "$DIR" publish"#,
+            r#"npm --prefix "$DIR" publish"#,
+        ] {
+            assert_eq!(
+                evaluate(&release_gate, &shell(2, cmd), &[]).decision,
+                Decision::Deny,
+                "release vanished: {cmd}"
+            );
+        }
+        assert_eq!(
+            evaluate(&git_gate, &shell(2, r#"git -C "$DIR" push --force"#), &[]).decision,
+            Decision::Deny
+        );
+
+        // P1-1: `command -v pytest` / `-V` / `-pv` only query PATH and NEVER earn test credentials.
+        for cmd in [
+            "command -v pytest",
+            "command -V pytest",
+            "command -pv pytest",
+        ] {
+            assert_eq!(
+                evaluate(&release_gate, &publish, &[post(1, cmd, Outcome::Ok)]).decision,
+                Decision::Deny,
+                "PATH query must not issue credential: {cmd}"
+            );
+        }
+
+        // P1-2: `uv run --script pytest` stops routing; `--no-extra dev` consumes value; `--package` degrades scope.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &publish,
+                &[post(1, "uv run --script pytest", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &publish,
+                &[post(1, "uv run --no-extra dev pytest -q", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &publish,
+                &[post(1, "uv run --package pkg_a pytest -q", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Deny
+        );
+        // `npm run test --if-present` never earns a credential.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &publish,
+                &[post(1, "npm run test --if-present", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Deny
+        );
+
+        // P1-3: Dynamic flag values (`pytest -k $FILTER`, `--ignore $VAL`, `cargo test -p $P`)
+        // cannot be bypassed even when `allow_unrecognized_test_options = true`.
+        for cmd in [
+            "pytest -k $FILTER",
+            "pytest --ignore $VALUE",
+            "cargo test -p $PKG",
+            "cargo test --exclude $PKG",
+        ] {
+            assert_eq!(
+                evaluate(&opt_in_gate, &publish, &[post(1, cmd, Outcome::Ok)]).decision,
+                Decision::Deny,
+                "dynamic value bypassed opt-in: {cmd}"
+            );
+        }
+
+        // P1-4: Cross-segment `export PYTEST_ADDOPTS=--collect-only && pytest -q` never earns credential.
+        assert_eq!(
+            evaluate(
+                &opt_in_gate,
+                &publish,
+                &[post(
+                    1,
+                    "export PYTEST_ADDOPTS=--collect-only && pytest -q",
+                    Outcome::Ok
+                )]
+            )
+            .decision,
+            Decision::Deny
+        );
+
+        // P1-5: Unknown long option followed by positional token is ambiguous even with opt-in toggle.
+        assert_eq!(
+            evaluate(
+                &opt_in_gate,
+                &shell(2, "cd packages/a && uv publish"),
+                &[post(1, "pytest --my-plugin packages/a/tests", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Deny
+        );
+        // Unambiguous `--my-plugin=1` or trailing `--my-plugin` succeeds with opt-in toggle.
+        assert_eq!(
+            evaluate(
+                &opt_in_gate,
+                &publish,
+                &[post(1, "pytest --my-plugin=1 -q", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Allow
+        );
+
+        // P1-6A/B/C: Cross-package escalation blocked in all three forms.
+        // A: `cd packages/a && pytest ../b/tests` must NOT authorize `packages/a`.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cd packages/a && uv publish"),
+                &[post(1, "cd packages/a && pytest ../b/tests", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Deny
+        );
+        // B: `pytest packages/a/tests/test_a.py` must NOT authorize root `uv publish`.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &publish,
+                &[post(1, "pytest packages/a/tests/test_a.py", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Deny
+        );
+        // Single-package root `pytest tests/test_basic.py` still authorizes root `uv publish`.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &publish,
+                &[post(1, "pytest tests/test_basic.py", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Allow
+        );
+        // C: `--rootdir` never rewrites cwd to cross-authorize another package.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cd packages/b && uv publish"),
+                &[post(
+                    1,
+                    "cd packages/a && pytest --rootdir ../b",
+                    Outcome::Ok
+                )]
+            )
+            .decision,
+            Decision::Deny
+        );
+
+        // P1-7: Dynamic `cd "$VAR"` does NOT disable literal `.env` protection or `.env.example` exception.
+        let env_gate: Gate = from_value(json!({
+            "id": "private-env",
+            "trigger": {"kind": "pre_tool", "path_globs": ["**/.env*"]},
+            "condition": {"type": "match"},
+            "decision": "deny",
+            "on_parse_error": "deny",
+            "message": "Keep env intact.",
+            "must_allow": [{"event": {"kind": "pre_tool", "path_globs": ["**/.env.example"]}, "reason": "template"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            evaluate(&env_gate, &shell(1, r#"cd "$VAR" && echo X=1 > .env"#), &[]).decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            evaluate(
+                &env_gate,
+                &shell(1, r#"cd "$VAR" && echo X=1 > .env.example"#),
+                &[]
+            )
+            .decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate(
+                &env_gate,
+                &shell(1, r#"cd "$VAR" && echo X=1 > readme.txt"#),
+                &[]
+            )
+            .decision,
+            Decision::Allow
+        );
+
+        // P1-8A/B: Dynamic redirect `uv publish > "$OUT"` and command substitution `uv publish "$(python build.py)"`.
+        for dirty in [
+            r#"uv publish > "$OUT""#,
+            r#"uv publish "$(python build.py)""#,
+        ] {
+            assert_eq!(
+                evaluate(
+                    &release_gate,
+                    &shell(2, dirty),
+                    std::slice::from_ref(&root_pass)
+                )
+                .decision,
+                Decision::Deny,
+                "release prefix/expansion missed: {dirty}"
+            );
+        }
+
+        // P1-9: Compound failures not attributable to pytest (`false && pytest`, `pytest && false`)
+        // do NOT trip the retry circuit breaker.
+        let retry_gate: Gate = from_value(json!({
+            "id": "retry-circuit-breaker",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["test.pytest"]},
+            "condition": {
+                "type": "count",
+                "event": {"kind": "post_tool", "tool": "shell", "operations": ["test.pytest"], "outcome": "fail"},
+                "threshold": 3,
+                "by": "all",
+                "reset_event": {"kind": "pre_tool", "effect": "workspace_write"}
+            },
+            "decision": "deny",
+            "message": "Inspect before retrying."
+        }))
+        .unwrap();
+        let non_test_fails = [
+            post(1, "false && pytest -q", Outcome::Fail),
+            post(2, "pytest -q && false", Outcome::Fail),
+            post(3, "false && pytest -q", Outcome::Fail),
+        ];
+        assert_eq!(
+            evaluate(&retry_gate, &shell(4, "pytest -q"), &non_test_fails).decision,
+            Decision::Allow
+        );
+
+        // P2-2: `git commit -mnotes` does NOT match skip_checks; `git commit -S --amend` catches amend.
+        assert_eq!(
+            evaluate(&git_gate, &shell(1, "git commit -mnotes"), &[]).decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate(&git_gate, &shell(1, "git commit -S --amend -m hi"), &[]).decision,
+            Decision::Deny
+        );
+
+        // P2-3: `cargo test --timings filter` keeps `filter` as a positional selection (Restricted).
+        let cargo_timings = post(1, "cargo test --timings unit_only", Outcome::Ok);
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cd crates/b && cargo publish"),
+                &[cargo_timings]
+            )
+            .decision,
+            Decision::Deny
+        );
+
+        // P2-5: Two separate `bash -c` invocations never share leading `cd` scope.
+        let two_shells = post(
+            1,
+            "bash -c 'cd packages/a && echo 1' && bash -c 'pytest -q'",
+            Outcome::Ok,
+        );
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cd packages/a && uv publish"),
+                &[two_shells]
+            )
+            .decision,
+            Decision::Deny
+        );
+
+        // P2-7: Unarmed ForbidUntil still allows release without falsely triggering prefix checks.
+        let unarmed_forbid: Gate = from_value(json!({
+            "id": "forbid-after-edit",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["publish.uv"]},
+            "condition": {
+                "type": "forbid_until",
+                "arm_event": {"kind": "pre_tool", "tool": "edit"},
+                "release_event": {"kind": "post_tool", "tool": "shell", "operations": ["test.pytest"], "outcome": "ok"}
+            },
+            "decision": "deny",
+            "message": "Retest after edit."
+        }))
+        .unwrap();
+        assert_eq!(
+            evaluate(
+                &unarmed_forbid,
+                &shell(1, "echo x > a.py && uv publish"),
+                &[]
+            )
+            .decision,
+            Decision::Allow
+        );
+
+        // P1-12: Legacy v0.2.10 row (`schema_version = 0`, `operations = None`) cannot issue new credentials.
+        let mut legacy = post(1, "pytest -q", Outcome::Ok);
+        legacy.operations = None;
+        if let Some(p) = &mut legacy.parsed_shell {
+            p.schema_version = 0;
+        }
+        assert_eq!(
+            evaluate(&release_gate, &publish, &[legacy]).decision,
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn v0211_codex_r2_adversarial_regressions_fix_e_and_fix_f() {
+        let release_gate: Gate = from_value(json!({
+            "id": "test-before-release",
+            "trigger": {
+                "kind": "pre_tool",
+                "tool": "shell",
+                "operations": ["publish.uv", "publish.cargo", "publish.npm", "publish.twine"]
+            },
+            "condition": {
+                "type": "require_latest",
+                "event": {
+                    "kind": "post_tool",
+                    "tool": "shell",
+                    "operations": ["test.pytest", "test.cargo", "test.npm"],
+                    "outcome": "ok"
+                },
+                "invalidate_on": {"kind": "pre_tool", "effect": "workspace_write"}
+            },
+            "decision": "deny",
+            "on_parse_error": "deny",
+            "message": "Run tests before publishing."
+        }))
+        .unwrap();
+        let publish_uv = shell(10, "uv publish");
+        let publish_cargo = shell(10, "cargo publish");
+        let publish_npm = shell(10, "npm publish");
+
+        // R2 P0-2: Unknown base cwd can NEVER recover to WorktreeRoot via relative `--directory .`
+        // or `--prefix .`, and `--project` poisoning cannot be cleared by `--directory .`.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, r#"cd "$PKG" && uv publish --directory ."#),
+                &[post(1, "pytest -q", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Deny
+        );
+        for bad_check in [
+            r#"cd "$PKG" && uv run --directory . pytest -q"#,
+            r#"uv run --project other --directory . pytest -q"#,
+            r#"cd "$PKG" && npm --prefix . test"#,
+        ] {
+            assert_eq!(
+                evaluate(
+                    &release_gate,
+                    &publish_uv,
+                    &[post(1, bad_check, Outcome::Ok)]
+                )
+                .decision,
+                Decision::Deny,
+                "unknown base cwd recovered via relative dir: {bad_check}"
+            );
+        }
+
+        // R2 P0-3: Nested runners with known-arity dynamic options MUST retain explicit publish verbs.
+        for nested_pub in [
+            r#"uv run --directory "$PKG" uv publish"#,
+            r#"poetry -C "$PKG" run uv publish"#,
+            r#"python -W "$WARNINGS" -m uv publish"#,
+            r#"python -W "$WARNINGS" -m twine upload dist/*"#,
+            r#"uv --directory "$PKG" run uv publish"#,
+        ] {
+            assert_eq!(
+                evaluate(&release_gate, &shell(1, nested_pub), &[]).decision,
+                Decision::Deny,
+                "nested publish slipped past gate: {nested_pub}"
+            );
+        }
+        // Unproved Python `-W "$WARNINGS" -m pytest -q` never earns a test credential.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &publish_uv,
+                &[post(
+                    1,
+                    r#"python -W "$WARNINGS" -m pytest -q"#,
+                    Outcome::Ok
+                )]
+            )
+            .decision,
+            Decision::Deny
+        );
+
+        // R2 P1-2: Non-executing wrappers, append-assignment env vars, and monotonic Cargo Invalid.
+        for fake_test in [
+            "bash -nc 'pytest -q'",
+            "bash -n -c 'pytest -q'",
+            "bash -o noexec -c 'pytest -q'",
+            "env --help pytest",
+            "xargs -r pytest < /dev/null",
+            "export PYTEST_ADDOPTS+=--collect-only && pytest -q",
+            "PYTEST_ADDOPTS+=--collect-only && pytest -q",
+            r#"timeout "$LIMIT" cargo test"#,
+        ] {
+            assert_eq!(
+                evaluate(
+                    &release_gate,
+                    &publish_cargo,
+                    &[post(1, fake_test, Outcome::Ok)]
+                )
+                .decision,
+                Decision::Deny,
+                "non-executing or invalid wrapper earned credential: {fake_test}"
+            );
+        }
+
+        // R2 P1-3: Multi-target pytest, dynamic `-- "$TARGET"`, and Cargo `-p` never cross-authorize.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cd packages/a && uv publish"),
+                &[post(
+                    1,
+                    "cd packages/a && pytest ../b/tests ../c/tests",
+                    Outcome::Ok
+                )]
+            )
+            .decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cd packages/a && uv publish"),
+                &[post(
+                    1,
+                    r#"cd packages/a && pytest -- "$TARGET""#,
+                    Outcome::Ok
+                )]
+            )
+            .decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cargo publish -p b"),
+                &[post(1, "cargo test -p a", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Deny
+        );
+        // R3 P1-1: Bare `cargo test` may only test workspace `default-members` (NOT `-p b`),
+        // so it must NOT authorize `cargo publish -p b`! Only explicit `cargo test --workspace`
+        // (or `cargo test -p b`) authorizes `cargo publish -p b`, while bare `cargo test` keeps
+        // authorizing plain same-scope `cargo publish`.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cargo publish -p b"),
+                &[post(1, "cargo test", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cargo publish -p b"),
+                &[post(1, "cargo test --workspace", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cargo publish -p b"),
+                &[post(1, "cargo test -p b", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &publish_cargo,
+                &[post(1, "cargo test", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Allow
+        );
+
+        // R3 P0-1: Attached `=` / short-glued dynamic forms MUST match separated dynamic forms!
+        for attached_pub in [
+            r#"uv run --directory="$PKG" uv publish"#,
+            r#"poetry --directory="$PKG" run uv publish"#,
+            r#"poetry -C="$PKG" run uv publish"#,
+            r#"poetry -C"$PKG" run uv publish"#,
+            r#"python -W"$WARNINGS" -m uv publish"#,
+            r#"python -X"$OPT" -m twine upload dist/*"#,
+            r#"uv --directory="$PKG" run uv publish"#,
+        ] {
+            assert_eq!(
+                evaluate(&release_gate, &shell(1, attached_pub), &[]).decision,
+                Decision::Deny,
+                "attached dynamic runner form dropped publish verb: {attached_pub}"
+            );
+        }
+        // R3 P0-1 Counterexample B: `cd packages/a && uv publish --directory="$DEST"` and
+        // `cargo publish --manifest-path="$MANIFEST"` must NOT inherit `packages/a` scope!
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, r#"cd packages/a && uv publish --directory="$DEST""#),
+                &[post(1, "cd packages/a && pytest -q", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(
+                    2,
+                    r#"cd packages/a && cargo publish --manifest-path="$MANIFEST""#
+                ),
+                &[post(1, "cd packages/a && cargo test", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Deny
+        );
+        // Benign positional glob `uv publish dist/*.whl` keeps its known cwd scope.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "uv publish dist/*.whl"),
+                &[post(1, "pytest -q", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Allow
+        );
+
+        // R3 P0-2: Shell internal execution halting (`set -n && pytest`, `exit 0 && pytest`,
+        // `set -o noexec && pytest`, `exec true && pytest`, `bash -c -n`) NEVER earns credentials,
+        // while `bash -c -- 'uv publish'` IS properly expanded and blocked!
+        for halted in [
+            "bash -c 'set -n && pytest -q'",
+            "bash -c 'set -o noexec && pytest -q'",
+            "bash -c 'exit 0 && pytest -q'",
+            "bash -c 'exec true && pytest -q'",
+            "bash -c -n 'pytest -q'",
+            "set -n && pytest -q",
+        ] {
+            assert_eq!(
+                evaluate(&release_gate, &publish_uv, &[post(1, halted, Outcome::Ok)]).decision,
+                Decision::Deny,
+                "halted/non-executing shell earned credential: {halted}"
+            );
+        }
+        assert_eq!(
+            evaluate(&release_gate, &shell(1, "bash -c -- 'uv publish'"), &[]).decision,
+            Decision::Deny
+        );
+        // Benign `set -e && pytest -q` still earns a credential cleanly.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &publish_uv,
+                &[post(1, "bash -c 'set -e && pytest -q'", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Allow
+        );
+
+        // --- Codex R4 Fix M & Fix N adversarial regressions ---
+        // R4 P0-1: 1-byte, empty, and multibyte UTF-8 cargo publish arguments NEVER panic
+        // (including preview `--dry-run`).
+        for no_panic_cmd in [
+            "cargo publish --jobs 1",
+            "cargo publish --registry a",
+            "cargo publish --dry-run --jobs 1",
+            r#"cargo publish """#,
+            "cargo publish --registry 中",
+        ] {
+            let ev = shell(1, no_panic_cmd);
+            let res = evaluate(&release_gate, &ev, &[]);
+            if no_panic_cmd.contains("--dry-run") {
+                assert_eq!(res.decision, Decision::Allow, "{no_panic_cmd}");
+            } else {
+                assert_eq!(res.decision, Decision::Deny, "{no_panic_cmd}");
+            }
+        }
+
+        // R4 P0-2: Cargo project location vs package/workspace requirement (order-independent!).
+        let cargo_test_a = post(1, "cargo test -p a", Outcome::Ok);
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, r#"cd "$PKG" && cargo publish -p a"#),
+                std::slice::from_ref(&cargo_test_a)
+            )
+            .decision,
+            Decision::Deny
+        );
+        // Outside manifest + `-p a` must be denied regardless of argument order!
+        for outside_pub in [
+            "cargo publish --manifest-path ../outside/Cargo.toml -p a",
+            "cargo publish -p a --manifest-path ../outside/Cargo.toml",
+        ] {
+            assert_eq!(
+                evaluate(
+                    &release_gate,
+                    &shell(2, outside_pub),
+                    std::slice::from_ref(&cargo_test_a)
+                )
+                .decision,
+                Decision::Deny,
+                "{outside_pub}"
+            );
+        }
+        // `cargo test --manifest-path Cargo.toml` still only covers default-members, NOT `-p b`.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cargo publish -p b"),
+                &[post(
+                    1,
+                    "cargo test --manifest-path Cargo.toml",
+                    Outcome::Ok
+                )]
+            )
+            .decision,
+            Decision::Deny
+        );
+        // Bare `cargo test` must NOT authorize `cargo publish --workspace`; `cargo test --workspace` DOES.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cargo publish --workspace"),
+                &[post(1, "cargo test", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cargo publish --workspace"),
+                &[post(1, "cargo test --workspace", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Allow
+        );
+        // Cross-project `-p a` (subdir project vs root project) must NOT collide.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cargo publish -p a"),
+                &[post(1, "cd crates/sub && cargo test -p a", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Deny
+        );
+        // Same concrete Cargo project `-p a` authorizes `-p a`.
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &shell(2, "cd crates/sub && cargo publish -p a"),
+                &[post(1, "cd crates/sub && cargo test -p a", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Allow
+        );
+
+        // R4 P0-3: `exec` preceded by env/redirect or wrapping `bash -c` halts current shell,
+        // while `bash -c 'exit 0' && pytest -q` DOES run outer pytest cleanly!
+        for exec_halted in [
+            "FOO=1 exec true && pytest -q",
+            "2>/dev/null exec true && pytest -q",
+            "exec bash -c 'true' && pytest -q",
+        ] {
+            assert_eq!(
+                evaluate(
+                    &release_gate,
+                    &publish_uv,
+                    &[post(1, exec_halted, Outcome::Ok)]
+                )
+                .decision,
+                Decision::Deny,
+                "exec-halted shell earned credential: {exec_halted}"
+            );
+        }
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &publish_uv,
+                &[post(1, "bash -c 'exit 0' && pytest -q", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Allow
+        );
+
+        // R4 P1-2: Static and dynamic short-attached runner flags follow the EXACT same grammar.
+        for short_attached_pub in [
+            "poetry -Cpackages/a run uv publish",
+            r#"poetry -C"$PKG" run uv publish"#,
+            "uv run -Ckey=val uv publish",
+            r#"uv run -Ckey="$VALUE" uv publish"#,
+        ] {
+            assert_eq!(
+                evaluate(&release_gate, &shell(1, short_attached_pub), &[]).decision,
+                Decision::Deny,
+                "short-attached runner form dropped publish verb: {short_attached_pub}"
+            );
+        }
+
+        // --- Codex R5 P0-1 & P0-2 regressions ---
+        // R5 P0-1: Root `cargo test --workspace` is bound to root Cargo project (project = ""),
+        // so it must NEVER authorize an unrelated/excluded workspace in `tools/other`!
+        let root_ws_test = post(1, "cargo test --workspace", Outcome::Ok);
+        for other_ws_pub in [
+            "cd tools/other && cargo publish -p a",
+            "cd tools/other && cargo publish --workspace",
+            "cargo publish -qm tools/other/Cargo.toml",
+            "cargo publish -qm\"$MANIFEST\"",
+        ] {
+            assert_eq!(
+                evaluate(
+                    &release_gate,
+                    &shell(2, other_ws_pub),
+                    std::slice::from_ref(&root_ws_test)
+                )
+                .decision,
+                Decision::Deny,
+                "root --workspace test authorized separate workspace: {other_ws_pub}"
+            );
+        }
+        // Combined short flags on `cargo publish` (`-qp b`, `-vp b`, `-qpb`) must not lose `-p`!
+        for bundled_pkg_pub in [
+            "cargo publish -qp b",
+            "cargo publish -vp b",
+            "cargo publish -qpb",
+            "cargo publish -qvp=b",
+        ] {
+            assert_eq!(
+                evaluate(
+                    &release_gate,
+                    &shell(2, bundled_pkg_pub),
+                    &[post(1, "cargo test", Outcome::Ok)]
+                )
+                .decision,
+                Decision::Deny,
+                "bundled short -p lost package requirement: {bundled_pkg_pub}"
+            );
+            assert_eq!(
+                evaluate(
+                    &release_gate,
+                    &shell(2, bundled_pkg_pub),
+                    std::slice::from_ref(&root_ws_test)
+                )
+                .decision,
+                Decision::Allow,
+                "root --workspace test should authorize: {bundled_pkg_pub}"
+            );
+        }
+        // R6 P0-1 & R7 P0-1 (simple conservative rule): ANY dynamic or multi-word argument on
+        // `cargo publish` conservatively taints publish scope to `Unknown` (Deny), eliminating
+        // per-flag exemption fragility across `-q"$SEL"`, `--"$KEY"`, `-j$JOBS`, `-j"$@"`,
+        // `-j"$JOBS"`, `--token="$TOK"`, and `--{locked,workspace}`.
+        for dynamic_cargo_pub in [
+            "cargo publish -q\"$SEL\"",
+            "cargo publish -\"$SEL\"",
+            "cargo publish --\"$KEY\"",
+            "cargo publish --pack\"$REST\"",
+            "cargo publish --\"$KEY\"=b",
+            "cargo publish -j$JOBS",
+            "cargo publish --jobs=$JOBS",
+            "cargo publish -j\"$@\"",
+            "cargo publish -j\"${ARR[@]}\"",
+            "cargo publish --token=\"$@\"",
+            "cargo publish --{locked,workspace}",
+            "cargo publish -j\"$JOBS\"",
+            "cargo publish -qj\"$JOBS\"",
+            "cargo publish --jobs=\"$JOBS\"",
+            "cargo publish --token=\"$TOK\"",
+        ] {
+            assert_eq!(
+                evaluate(
+                    &release_gate,
+                    &shell(2, dynamic_cargo_pub),
+                    &[post(1, "cargo test", Outcome::Ok)]
+                )
+                .decision,
+                Decision::Deny,
+                "dynamic/multi-word cargo publish arg was not conservatively denied: {dynamic_cargo_pub}"
+            );
+        }
+
+        // R5 P0-2, R6 P0-2 & R7 P0-2 (simple conservative rule): Brace groups and ANY `set`
+        // outside the explicit safe literal allowlist (`-e`/`-u`/`-x`/`-o pipefail`/`-euo pipefail`)
+        // conservatively withhold test credentials, while isolated subshells, non-final pipelines,
+        // and safe `set` allowlist forms still allow real execution.
+        for brace_halted in [
+            "{ exec true; } && pytest -q",
+            "{ exit 0; } && pytest -q",
+            "{ set -n; } && pytest -q",
+            "{ { exec true; }; } && pytest -q",
+            "true | exec true && pytest -q",
+            "set -eo noexec && pytest -q",
+            "set -oe noexec && pytest -q",
+            "set -oo pipefail noexec && pytest -q",
+            "{ set -eo noexec; } && pytest -q",
+            "set +o -n && pytest -q",
+            "set -o -n && pytest -q",
+            "set -eo -n && pytest -q",
+            "set +o +e -n && pytest -q",
+            "{ set +o -n; } && pytest -q",
+            "set -eo \"$OPT\" && pytest -q",
+            "set +o \"$OPT\" && pytest -q",
+            "set +o pipefail && pytest -q",
+            "set +eo noexec && pytest -q",
+            "set -- \"$@\" && pytest -q",
+            "set foo -n && pytest -q",
+            "bash -eo noexec -c 'pytest -q'",
+            "bash -eo \"$OPT\" -c 'pytest -q'",
+        ] {
+            assert_eq!(
+                evaluate(
+                    &release_gate,
+                    &publish_uv,
+                    &[post(1, brace_halted, Outcome::Ok)]
+                )
+                .decision,
+                Decision::Deny,
+                "brace/non-allowlisted-set shell earned credential: {brace_halted}"
+            );
+        }
+        for isolated_ok in [
+            "(exec true) && pytest -q",
+            "(exit 0) && pytest -q",
+            "{ (exec true); } && pytest -q",
+            "exec true | true && pytest -q",
+            "{ exec true; } | true && pytest -q",
+            "set -e && pytest -q",
+            "set -u && pytest -q",
+            "set -x && pytest -q",
+            "set -eu && pytest -q",
+            "set -o pipefail && pytest -q",
+            "set -eo pipefail && pytest -q",
+            "set -euo pipefail && pytest -q",
+            "{ set -euo pipefail; } && pytest -q",
+            "bash -eo pipefail -c 'pytest -q'",
+        ] {
+            assert_eq!(
+                evaluate(
+                    &release_gate,
+                    &publish_uv,
+                    &[post(1, isolated_ok, Outcome::Ok)]
+                )
+                .decision,
+                Decision::Allow,
+                "isolated subshell/pipeline/safe-set wrongly blocked real pytest: {isolated_ok}"
+            );
+        }
+
+        // R2 P1-4: `npm --if-present=true` (before or after subcommand) and `-w`/`--workspace`.
+        for bad_npm in [
+            "npm run test --if-present=true",
+            "npm --if-present=true run test",
+            "npm test -w pkg-a",
+            "npm test --workspace=pkg-a",
+        ] {
+            assert_eq!(
+                evaluate(
+                    &release_gate,
+                    &publish_npm,
+                    &[post(1, bad_npm, Outcome::Ok)]
+                )
+                .decision,
+                Decision::Deny,
+                "bad npm check earned credential: {bad_npm}"
+            );
+        }
+        assert_eq!(
+            evaluate(
+                &release_gate,
+                &publish_npm,
+                &[post(1, "npm run test --if-present=false", Outcome::Ok)]
+            )
+            .decision,
+            Decision::Allow
+        );
+
+        // R2 P1-5: Non-test compound failures (`cd missing-dir && pytest`, `pytest | tail --invalid-option`)
+        // must NOT trip the retry circuit breaker.
+        let retry_gate: Gate = from_value(json!({
+            "id": "retry-circuit-breaker",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["test.pytest"]},
+            "condition": {
+                "type": "count",
+                "event": {"kind": "post_tool", "tool": "shell", "operations": ["test.pytest"], "outcome": "fail"},
+                "threshold": 3,
+                "by": "all",
+                "reset_event": {"kind": "pre_tool", "effect": "workspace_write"}
+            },
+            "decision": "deny",
+            "message": "Inspect before retrying."
+        }))
+        .unwrap();
+        let cd_fails = [
+            post(1, "cd missing-dir && pytest -q", Outcome::Fail),
+            post(2, "cd missing-dir && pytest -q", Outcome::Fail),
+            post(3, "cd missing-dir && pytest -q", Outcome::Fail),
+        ];
+        assert_eq!(
+            evaluate(&retry_gate, &shell(4, "pytest -q"), &cd_fails).decision,
+            Decision::Allow
+        );
+        let bad_tail_fails = [
+            post(1, "pytest -q | tail --invalid-option", Outcome::Fail),
+            post(2, "pytest -q | tail --invalid-option", Outcome::Fail),
+            post(3, "pytest -q | tail --invalid-option", Outcome::Fail),
+        ];
+        assert_eq!(
+            evaluate(&retry_gate, &shell(4, "pytest -q"), &bad_tail_fails).decision,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn persisted_operation_facts_stay_compact_without_breaking_cd_outside_or_manifest_redirects() {
+        let round_trip = |mut ev: crate::matcher::RuntimeEvent| -> crate::matcher::RuntimeEvent {
+            ev.analyze_operations(None);
+            ev.classify_targets(None);
+            let json = serde_json::to_string(&ev).unwrap();
+            let mut restored: crate::matcher::RuntimeEvent = serde_json::from_str(&json).unwrap();
+            restored.seq = 1;
+            restored
+        };
+
+        // 1. Ordinary command without `cd` omits `effective_cwd` and all default fields (compact JSON).
+        let mut status_ev = shell(0, "git status");
+        status_ev.analyze_operations(None);
+        let ops_json = serde_json::to_string(status_ev.operations.as_ref().unwrap()).unwrap();
+        assert_eq!(ops_json, r#"{"version":1,"operations":[{}]}"#);
+        assert!(ops_json.len() <= 34, "unexpected bloat: {ops_json}");
+
+        // 2. Historical `cd /tmp && echo x > .env` (scope == Outside) keeps `effective_cwd = /tmp`
+        //    across JSON round-trip: it does NOT fall back to worktree root (so worktree-relative
+        //    `path_globs: [".env"]` and `effect: "workspace_write"` do NOT invalidate tests), while
+        //    absolute/global `**/.env*` still sees `/tmp/.env`.
+        let tmp_write = round_trip(shell(0, "cd /tmp && echo x > .env"));
+        assert_eq!(
+            tmp_write.operations.as_ref().unwrap().operations[1]
+                .effective_cwd
+                .as_deref(),
+            Some("/tmp")
+        );
+        let root_env_inv_gate: Gate = from_value(json!({
+            "id": "root-env-invalidation",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["publish.uv"]},
+            "condition": {
+                "type": "require_latest",
+                "event": {"kind": "post_tool", "tool": "shell", "operations": ["test.pytest"], "outcome": "ok"},
+                "invalidate_on": {"kind": "pre_tool", "path_globs": [".env"]}
+            },
+            "decision": "deny",
+            "message": "rerun tests after root .env change"
+        }))
+        .unwrap();
+        let ws_write_inv_gate: Gate = from_value(json!({
+            "id": "ws-write-invalidation",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["publish.uv"]},
+            "condition": {
+                "type": "require_latest",
+                "event": {"kind": "post_tool", "tool": "shell", "operations": ["test.pytest"], "outcome": "ok"},
+                "invalidate_on": {"kind": "pre_tool", "effect": "workspace_write"}
+            },
+            "decision": "deny",
+            "message": "rerun tests after workspace write"
+        }))
+        .unwrap();
+        let pass = post(1, "pytest -q", Outcome::Ok);
+        let mut tmp_write_seq2 = tmp_write;
+        tmp_write_seq2.seq = 2;
+        assert_eq!(
+            evaluate(
+                &root_env_inv_gate,
+                &shell(3, "uv publish"),
+                &[pass.clone(), tmp_write_seq2.clone()]
+            )
+            .decision,
+            Decision::Allow,
+            "persisted `cd /tmp && echo x > .env` wrongly fell back to worktree root `.env`"
+        );
+        assert_eq!(
+            evaluate(
+                &ws_write_inv_gate,
+                &shell(3, "uv publish"),
+                &[pass.clone(), tmp_write_seq2]
+            )
+            .decision,
+            Decision::Allow,
+            "persisted `cd /tmp && echo x > .env` wrongly counted as workspace_write"
+        );
+
+        // 3. Historical `cargo publish --manifest-path packages/b/Cargo.toml > out.txt` keeps
+        //    `effective_cwd = None` (shell redirect stays at root `out.txt`, NEVER `packages/b/out.txt`,
+        //    preserving R1 P2-6).
+        let manifest_redir = round_trip(shell(
+            0,
+            "cargo publish --manifest-path packages/b/Cargo.toml > out.txt",
+        ));
+        assert_eq!(
+            manifest_redir.operations.as_ref().unwrap().operations[0].effective_cwd,
+            None
+        );
+        let pkg_b_inv_gate: Gate = from_value(json!({
+            "id": "pkg-b-invalidation",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["publish.uv"]},
+            "condition": {
+                "type": "require_latest",
+                "event": {"kind": "post_tool", "tool": "shell", "operations": ["test.pytest"], "outcome": "ok"},
+                "invalidate_on": {"kind": "pre_tool", "path_globs": ["packages/b/**"]}
+            },
+            "decision": "deny",
+            "message": "rerun tests after packages/b change"
+        }))
+        .unwrap();
+        let root_out_inv_gate: Gate = from_value(json!({
+            "id": "root-out-invalidation",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["publish.uv"]},
+            "condition": {
+                "type": "require_latest",
+                "event": {"kind": "post_tool", "tool": "shell", "operations": ["test.pytest"], "outcome": "ok"},
+                "invalidate_on": {"kind": "pre_tool", "path_globs": ["out.txt"]}
+            },
+            "decision": "deny",
+            "message": "rerun tests after out.txt change"
+        }))
+        .unwrap();
+        let mut manifest_redir_seq2 = manifest_redir;
+        manifest_redir_seq2.seq = 2;
+        assert_eq!(
+            evaluate(
+                &pkg_b_inv_gate,
+                &shell(3, "uv publish"),
+                &[pass.clone(), manifest_redir_seq2.clone()]
+            )
+            .decision,
+            Decision::Allow,
+            "persisted `--manifest-path packages/b/Cargo.toml > out.txt` wrongly resolved redirect under packages/b/"
+        );
+        assert_eq!(
+            evaluate(
+                &root_out_inv_gate,
+                &shell(3, "uv publish"),
+                &[pass, manifest_redir_seq2]
+            )
+            .decision,
+            Decision::Deny,
+            "persisted `--manifest-path packages/b/Cargo.toml > out.txt` should match root out.txt"
+        );
+    }
+
+    #[test]
+    fn r8_p0_and_p1_regressions_cargo_brace_bash_unproved_redirect_and_pretool_witness() {
+        let release_gate: Gate = from_value(json!({
+            "id": "test-before-release",
+            "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["publish.uv", "publish.cargo"]},
+            "condition": {
+                "type": "require_latest",
+                "event": {"kind": "post_tool", "tool": "shell", "operations": ["test.pytest", "test.cargo"], "outcome": "ok"},
+                "invalidate_on": {"kind": "pre_tool", "effect": "workspace_write"}
+            },
+            "decision": "deny",
+            "message": "Run tests before releasing."
+        }))
+        .unwrap();
+        let publish_uv = shell(2, "uv publish");
+
+        // R8 P0-1: Bundled short value options (`-qj $JOBS`, `-qF "$FEATS"`, `-n -qj $JOBS`)
+        // MUST NOT skip the upfront Cargo dynamic-argument taint check.
+        for cargo_dyn in [
+            "cargo publish -qj $JOBS",
+            "cargo publish -qF \"$FEATS\"",
+            "cargo publish -n -qj $JOBS",
+            "cargo publish {--locked,--workspace}",
+        ] {
+            assert_eq!(
+                evaluate(
+                    &release_gate,
+                    &shell(2, cargo_dyn),
+                    &[post(1, "cargo test", Outcome::Ok)]
+                )
+                .decision,
+                Decision::Deny,
+                "R8 P0-1/P0-2 cargo publish arg bypassed conservative Unknown taint: {cargo_dyn}"
+            );
+        }
+
+        // R8 P0-2: Leading brace expansions (`{-n,-e}`, `set -e {-n,-u}`) and bare `set`
+        // MUST NOT slip past `is_safe_set_invocation` as command groups.
+        for bad_set in [
+            "set -e {-n,-u} && pytest -q",
+            "set {-n,-e} && pytest -q",
+            "set && pytest -q",
+            "bash --rcfile $RC -c 'pytest -q'",
+            "bash -eo \"$OPT\" -c 'pytest -q'",
+        ] {
+            assert_eq!(
+                evaluate(&release_gate, &publish_uv, &[post(1, bad_set, Outcome::Ok)]).decision,
+                Decision::Deny,
+                "R8 P0-2/P0-3 shell earned false test credential: {bad_set}"
+            );
+        }
+
+        // R8 P0-3A: Dynamic outer Bash options MUST NOT hide real dangerous inner operations
+        // (`uv publish`) from release gates!
+        for hidden_pub in [
+            "bash -eo \"$OPT\" -c 'uv publish'",
+            "bash \"$OPT\" -c 'uv publish'",
+            "bash --rcfile $RC -c 'uv publish'",
+        ] {
+            assert_eq!(
+                evaluate(&release_gate, &shell(1, hidden_pub), &[]).decision,
+                Decision::Deny,
+                "R8 P0-3A dynamic outer bash hid inner uv publish: {hidden_pub}"
+            );
+        }
+
+        // R8 P1-3b: Cargo dynamic publish flag sets `op.scope == Unknown`, but shell cwd is still
+        // known root (`shell_cwd_unknown == false`), so root-specific `.env` protection still matches.
+        let root_env_gate: Gate = from_value(json!({
+            "id": "root-env-only",
+            "trigger": {"kind": "pre_tool", "path_globs": [".env"]},
+            "condition": {"type": "match"},
+            "decision": "deny",
+            "message": "Do not overwrite root .env"
+        }))
+        .unwrap();
+        assert_eq!(
+            evaluate(
+                &root_env_gate,
+                &shell(1, "cargo publish -q\"$SEL\" > .env"),
+                &[]
+            )
+            .decision,
+            Decision::Deny,
+            "R8 P1-3b dynamic cargo flag wrongly poisoned known shell redirect cwd"
+        );
+
+        // R8 P1-4: A custom policy whose workspace-freshness prerequisite is a `PreTool` event
+        // MUST report `produces_workspace_witness == true` and `needs_workspace_witness == true`.
+        let pre_req_policy: Policy = from_value(json!({
+            "gates": [{
+                "id": "pre-check-before-release",
+                "trigger": {"kind": "pre_tool", "tool": "shell", "operations": ["publish.uv"]},
+                "condition": {
+                    "type": "require_latest",
+                    "event": {"kind": "pre_tool", "tool": "shell", "command_regex": "^check-ready$"},
+                    "invalidate_on": {"kind": "pre_tool", "effect": "workspace_write"}
+                },
+                "decision": "deny",
+                "message": "Run check-ready first."
+            }]
+        }))
+        .unwrap();
+        let pre_check = shell(1, "check-ready");
+        assert!(pre_req_policy.produces_workspace_witness(&pre_check, None));
+        assert!(pre_req_policy.needs_workspace_witness(&pre_check, None));
+        assert!(!pre_req_policy.produces_workspace_witness(&publish_uv, None));
+    }
+
+    #[test]
+    fn bash_script_boundary_and_execution_must_be_proved_separately() {
+        let gate: Gate = from_value(json!({
+            "id": "release",
+            "trigger": {"kind": "pre_tool", "operations": ["publish.uv"]},
+            "condition": {"type": "require_latest", "event": {
+                "kind":"post_tool", "operations":["test.pytest"], "outcome":"ok"
+            }},
+            "decision": "deny", "message": "Run the checks."
+        }))
+        .unwrap();
+        for prefix in [
+            "bash -n +n -c",
+            "bash -o noexec +o noexec -c",
+            "bash -n +o noexec -c",
+            "bash -c\"$OPT\"",
+            "bash -c \"$MODE\"",
+        ] {
+            let release = shell(1, &format!("{prefix} 'uv publish'"));
+            assert_eq!(
+                evaluate(&gate, &release, &[]).decision,
+                Decision::Deny,
+                "{prefix}"
+            );
+        }
+        let ambiguous = shell(0, r#"bash -c "$MODE" 'uv publish'"#);
+        assert!(!ambiguous.parse_ok);
+        assert!(ambiguous
+            .operation_analysis(None)
+            .unwrap()
+            .operations
+            .iter()
+            .any(|facts| facts.has_operation(crate::operation::OperationId::PublishUv)));
+        let publish = shell(2, "uv publish");
+        for cmd in [
+            r#"bash -c "$P && pytest""#,
+            r#"bash -c -- "$P && pytest""#,
+            r#"bash -c"$OPT" 'pytest'"#,
+            r#"bash -c "$MODE" 'pytest'"#,
+        ] {
+            assert_eq!(
+                evaluate(&gate, &publish, &[post(1, cmd, Outcome::Ok)]).decision,
+                Decision::Deny
+            );
+        }
+        for cmd in ["bash -n +n -c 'pytest'", "bash -c 'pytest' \"$ARG\""] {
+            assert_eq!(
+                evaluate(&gate, &publish, &[post(1, cmd, Outcome::Ok)]).decision,
+                Decision::Allow
+            );
+        }
+        assert_eq!(
+            evaluate(&gate, &shell(1, "bash +n -n -c 'uv publish'"), &[]).decision,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn wrapper_directory_does_not_move_outer_redirects_or_poison_siblings() {
+        let spec: EventSpec =
+            from_value(json!({"kind":"pre_tool","path_globs":["out.txt"]})).unwrap();
+        for cmd in [
+            "env -C . printf x > out.txt",
+            "sudo -D pkg printf x > out.txt",
+            "env -C pkg bash -c 'printf x > child.txt' > out.txt",
+            "env -C pkg true && printf x > out.txt",
+        ] {
+            let mut ev = shell(0, cmd);
+            ev.analyze_operations(None);
+            ev.classify_targets(None);
+            assert_eq!(matches_event_spec(&spec, &ev, None), Matched, "{cmd}");
+            let mut old: RuntimeEvent =
+                serde_json::from_value(serde_json::to_value(ev).unwrap()).unwrap();
+            old.seq = 1;
+            assert_eq!(matches_event_spec(&spec, &old, None), Matched, "{cmd}");
+        }
+        for cmd in [
+            "env -C pkg tee out.txt",
+            "env -C pkg bash -c 'echo x > out.txt'",
+            "cd pkg && env -C . echo x > out.txt",
+        ] {
+            assert_ne!(matches_event_spec(&spec, &shell(0, cmd), None), Matched);
+        }
+    }
+
+    #[test]
+    fn history_plan_accounts_for_all_active_conditions_and_exceptions() {
+        let check = gate(json!({
+            "type":"require_latest","event":{"kind":"post_tool","tool":"shell","outcome":"ok"}
+        }));
+        let mut retry = gate(json!({
+            "type":"count","event":{"kind":"pre_tool","tool":"shell"},"threshold":3
+        }));
+        retry.id = "retry".into();
+        let current = shell(0, "git push");
+        let mut policy = Policy {
+            gates: vec![check, retry],
+            playbooks: vec![],
+        };
+        assert_eq!(
+            policy.prepare_hook(&current, None).history,
+            HistoryNeed::Full
+        );
+        policy.gates.reverse();
+        assert_eq!(
+            policy.prepare_hook(&current, None).history,
+            HistoryNeed::Full
+        );
+        policy.gates[0].must_allow.push(
+            from_value(json!({
+                "event":{"kind":"pre_tool","tool":"shell","command_regex":"^git push$"},
+                "reason":"allowed"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            policy.prepare_hook(&current, None).history,
+            HistoryNeed::PostResults
+        );
+        assert_eq!(
+            policy.prepare_hook(&shell(0, "git status"), None).history,
+            HistoryNeed::None
+        );
     }
 }

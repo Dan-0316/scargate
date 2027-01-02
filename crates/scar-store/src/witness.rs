@@ -13,7 +13,12 @@ use sha2::{Digest, Sha256};
 use crate::trust::{hash_header, hex, is_link, mtime_ns};
 
 const WITNESS_DOMAIN: &[u8] = b"scargate-witness-v1";
-const DB_FILES: &[&str] = &["state.db", "state.db-wal", "state.db-shm", "state.db-journal"];
+const DB_FILES: &[&str] = &[
+    "state.db",
+    "state.db-wal",
+    "state.db-shm",
+    "state.db-journal",
+];
 
 struct WitnessEntry {
     relpath: String,

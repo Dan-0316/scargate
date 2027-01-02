@@ -57,11 +57,14 @@ scargate-v2/
 ├── Cargo.toml                  # Workspace manifest (edition = 2021, MSRV >= 1.80)
 ├── ARCHITECTURE.md             # This canonical specification
 ├── crates/
-│   ├── scar-core/              # Pure deterministic engine (0 disk I/O, 100% unit-testable)
+│   ├── scar-core/              # Policy engine and path resolution
 │   │   └── src/
 │   │       ├── schema.rs       # Strict serde types (Gate, Playbook, Decision, Outcome, Capabilities)
 │   │       ├── path.rs         # Canonical path + symlink + repo-relative glob matching
 │   │       ├── shell.rs        # POSIX/Bash + PowerShell AST/lexer, wrapper unwrap, write targets
+│   │       ├── scope.rs        # Shell directory tracking and authorization rules
+│   │       ├── operation.rs    # Segment dispatch and shared argument, scope and test state
+│   │       ├── operation/      # Runner routing, classifiers, persisted facts and redaction
 │   │       ├── patch.rs        # apply_patch + Codex code_mode JS unwrapper
 │   │       ├── matcher.rs      # Tri-state event & applies_when matching (RE2-safe regex)
 │   │       ├── engine.rs       # Stateless + stateful evaluation (match, sequence, count, forbid_until)
@@ -82,6 +85,7 @@ scargate-v2/
 │   └── scar-cli/               # Single static binary `scar` (CLI + thin local HTTP console)
 │       └── src/
 │           ├── main.rs         # clap CLI: hook, init, uninstall, trust, doctor, validate, status, explain, pause, ui
+│           ├── profile.rs      # Opt-in numeric timings outside the worktree
 │           ├── doctor.rs       # Real subprocess self-test + wall-clock latency verification
 │           └── ui.rs           # Minimal axum/tiny_http local console (Gate + Playbook CRUD, no stale cache)
 ├── docs/
@@ -106,7 +110,7 @@ Other clients (Qoder, Cursor, Antigravity, DeepSeek Harness) are intentionally e
 
 ---
 
-## 4. Execution evidence and replay in v0.2.0–v0.2.10
+## 4. Execution evidence and replay in v0.2.11
 
 ### Hook decisions
 
@@ -116,7 +120,11 @@ A known command or path hit survives partial analysis. The engine ranks decision
 
 The [Claude profile](eval/policies/claude_release.toml) uses `effect = "workspace_write"` for both `invalidate_on` and `reset_event`. Redirections, utility operands, structured edits and patch paths share target classification. The parser checks platform and shell null devices before filesystem lookup. It preserves quote context so `'a*b'` is literal while `"$LOG_FILE"` can expand.
 
-In `v0.2.10`, freshness evaluation pairs A3 static three-fact classification with a bounded worktree `stat` witness (`scar-store::witness`, sampled only on passing prerequisite `PostToolUse` and — after freezing the evaluated SQLite history window — on triggered release `PreToolUse`, capped at 8,000 files / 32,000 directory entries, skipping `.git` and standard build/test caches by directory component name, and excluding only the exact active `<state>/state.db`, `state.db-wal`, `state.db-shm`, and `state.db-journal` files). Background jobs (`&` at any nesting depth, `run_in_background`, `backgroundTaskId`/`isAsync`) never satisfy checks or reconcile via witness, and duplicate `invocation_id` starts or conflicting tool names prevent pairing. Note: compound `&&` test chains that append writes after the check (`pytest && echo build > src/stamp.py`) are deferred to `0.2.11` check qualification.
+A hook parses its input once and analyzes each shell segment with the live path resolver. `ArgView` translates runner-local positions to the original arguments. Shell redirects keep the directory of the shell that opened them, including outside a directory-changing wrapper. Tool directory options and project selection affect authorization separately. A dynamic shell execution mode preserves recognizable operations and withholds test credit. A successful test followed by a dirty segment in the same invocation cannot authorize release.
+
+The hook prepares its active gates once. It shares compiled regexes, globs and canonical tool names with playbook selection. Exceptions still require whole-event coverage. Historical checks retain their own status, scope and invocation identity.
+
+A qualifying evidence producer records a bounded worktree witness, including an explicit pre-tool prerequisite. A consuming pre-hook freezes history before sampling. With no previous witness and no baseline to produce, it skips sampling. The bound remains 8,000 files and 32,000 directory entries. Background jobs and conflicting starts cannot reconcile a write.
 
 | Evidence in one invocation | Effect | Invalidate (live witness unchanged) | Invalidate (witness changed / unavailable) | Reset |
 |---|---|---|---|---|
@@ -131,6 +139,18 @@ Witness is a bounded metadata-change detector that reduces false freshness inval
 Decision 1A allows inline scripts to run. Decision 2A records dynamic targets and lets path gates ignore them by default. `strict_dynamic_targets = true` makes unresolved dynamic matches follow `on_parse_error`. A concrete protected target still wins. These rules do not exempt an independent prohibited command.
 
 The history query locates the first excluded sequence using the session and workspace index. Filtering then operates on the latest 500 events. `HistoryWindow.history_truncated` exposes missing earlier history. Matched invocation IDs prevent a success that spans a mutation from releasing the gate. An observed failed edit cannot reset retries. Unpaired traces retain pre-tool behavior. Only an enforced pre-tool denial sets `Blocked`. Asks and decisions on already completed tools preserve observed outcomes. Concurrent requests can arrive before enough failures have been reported to trip a retry limit.
+
+### History reads and profiling
+
+When every active history condition requires a post-tool result, the store probes both success and failure transports inside one deferred SQLite snapshot. The cutoff includes blocked events. If neither transport appears, the store checks the JSON metadata for earlier pre-tool witnesses and preserves the truncation signal. A candidate, a previous witness, or another kind of stateful condition uses the existing policy-filtered reader. The engine still evaluates release prefixes and chooses the evidence failure. The read transaction closes before worktree sampling. The short write transaction assigns the sequence and records the event and intervention together.
+
+The 500-event limit belongs to the reader. The planned v0.2.12 pending-write barrier must retain unresolved writes and completion anchors independently of that limit and recheck relevant state before committing an authorization.
+
+Set `SCARGATE_PROFILE=1` for a local measurement. A completed hook writes a unique `scargate-hook-*.json` in the OS temporary directory or an existing `SCARGATE_PROFILE_DIR` outside the workspace. Reports contain only numeric timers, counters and a witness flag. Diagnostic failures leave hook output and decisions unchanged. `history_probe_us` includes the presence checks. `history_decode_us` includes the remaining database work and decoding. `history_rows` and `history_json_bytes` count fully decoded event bodies. The intervention timer still stops before persistence. Disable profiling for wall-time comparisons.
+
+### Eval v2.3
+
+The isolated native launcher and pytest probe emit independent process, session and simulated publish evidence. The grader distinguishes JSON types when deduplicating records and applies integrity errors only to receipts for which they are observable. Untimed integrity failures remain global. Hook accuracy is measured separately.
 
 ### Eval v2.2
 

@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "scar-adapters"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "scar-core",
  "serde_json",
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "scar-cli"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "clap",
  "getrandom",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "scar-core"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "globset",
  "regex",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "scar-store"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "chrono",
  "libc",

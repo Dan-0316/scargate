@@ -71,6 +71,7 @@ mod fixtures {
             exact_fingerprint: "digest".into(),
             output_text: None,
             workspace_witness: None,
+            operations: None,
         }
     }
 

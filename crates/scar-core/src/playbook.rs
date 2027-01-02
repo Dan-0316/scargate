@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::matcher::{matches_applies_when, matches_event_spec, RuntimeEvent};
+use crate::matcher::{matches_applies_when, MatcherCache, RuntimeEvent};
 use crate::schema::{AppliesWhen, Decision, Playbook, TriState};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +54,13 @@ pub fn select_playbook(
     winning_gate_scope: &AppliesWhen,
     cwd: &Path,
 ) -> Option<SelectedPlaybook> {
-    let books = candidates(playbooks, trigger_event, winning_gate_scope, cwd);
+    let books = candidates(
+        playbooks,
+        trigger_event,
+        winning_gate_scope,
+        cwd,
+        &mut MatcherCache::default(),
+    );
     let (book, stats, score) = rank(&books, stats_map)?;
     Some(SelectedPlaybook {
         playbook: book.clone(),
@@ -72,7 +78,25 @@ pub fn select_playbook_with<'a, E>(
     cwd: &Path,
     load_stats: impl FnOnce(&[&Playbook]) -> Result<HashMap<String, PlaybookStats>, E>,
 ) -> Result<Option<&'a Playbook>, E> {
-    let books = candidates(playbooks, trigger_event, winning_gate_scope, cwd);
+    select_playbook_cached(
+        playbooks,
+        trigger_event,
+        winning_gate_scope,
+        cwd,
+        &mut MatcherCache::default(),
+        load_stats,
+    )
+}
+
+pub fn select_playbook_cached<'a, E>(
+    playbooks: &'a [Playbook],
+    trigger_event: &RuntimeEvent,
+    winning_gate_scope: &AppliesWhen,
+    cwd: &Path,
+    cache: &mut MatcherCache<'a>,
+    load_stats: impl FnOnce(&[&Playbook]) -> Result<HashMap<String, PlaybookStats>, E>,
+) -> Result<Option<&'a Playbook>, E> {
+    let books = candidates(playbooks, trigger_event, winning_gate_scope, cwd, cache);
     Ok(match books.as_slice() {
         [] => None,
         [only] => Some(*only),
@@ -85,11 +109,12 @@ fn candidates<'a>(
     trigger_event: &RuntimeEvent,
     winning_gate_scope: &AppliesWhen,
     cwd: &Path,
+    cache: &mut MatcherCache<'a>,
 ) -> Vec<&'a Playbook> {
     let mut books: Vec<_> = playbooks
         .iter()
         .filter(|book| {
-            matches_event_spec(&book.trigger, trigger_event, None) == TriState::Matched
+            cache.matcher(&book.trigger).matches(trigger_event, None) == TriState::Matched
                 && matches_applies_when(&book.applies_when, cwd)
                     .is_ok_and(|m| m == TriState::Matched)
         })

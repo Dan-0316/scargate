@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod doctor;
+mod profile;
 mod ui;
 
 use std::env;
@@ -14,7 +15,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use scar_adapters::{
     ClaudeAdapter, ClientAdapter, CodexAdapter, HookOutput, MountMode, MountScope,
 };
-use scar_core::engine::{try_evaluate_policy, EvidenceFailure, GateOutcome};
+use scar_core::engine::{EvidenceFailure, GateOutcome};
 use scar_core::matcher::canonical_tool;
 use scar_core::path::PathResolver;
 use scar_core::playbook::format_recovery_message;
@@ -172,6 +173,12 @@ enum Action {
         #[arg(long)]
         project: Option<PathBuf>,
     },
+    /// Export compiled test-option classifications (for CI contract verification).
+    #[command(hide = true)]
+    InspectOptions {
+        #[arg(long)]
+        tool: String,
+    },
 }
 
 fn open_store(state: &Path) -> Result<Store> {
@@ -206,6 +213,26 @@ fn evidence_detail(reason: &EvidenceFailure, condition: &Condition) -> String {
         ),
         UnparsedCheck { seq } => format!(
             "Scargate could not parse event #{seq}. Rerun the check as a separate command."
+        ),
+        PreviewOnlyCheck { seq, flags } => format!(
+            "Check #{seq} used preview-only option(s) ({}) and did not execute tests. Rerun a real test command such as `pytest -q` before releasing.",
+            flags.join(", ")
+        ),
+        UnrecognizedCheckOptions { seq, flags } => format!(
+            "Check #{seq} used unrecognized or unsupported option(s) ({}) and was not credited as a release check. Rerun `pytest -q` (or enable `allow_unrecognized_test_options = true` if your team relies on this plugin flag).",
+            flags.join(", ")
+        ),
+        CheckScopeMismatch { check_seq } => format!(
+            "Check #{check_seq} ran in a different directory or narrowed scope and cannot authorize this release. Rerun tests for the release target or at the worktree root."
+        ),
+        UnresolvedCheckScope { seq } => format!(
+            "Check #{seq} ran under an unresolved directory scope (such as a dynamic `cd`). Rerun the check from a literal directory or the worktree root."
+        ),
+        MutationAfterCheck { seq, segment } => format!(
+            "Event #{seq} executed additional work (segment #{segment}) after the test command in the same shell invocation. Rerun the test as a standalone command."
+        ),
+        UnverifiedReleasePrefix { segment } => format!(
+            "The release command contains an unverified command or workspace write before publishing (segment #{segment}). Run edits and tests separately before releasing."
         ),
         WorkspaceChanged { seq } => {
             format!("Event #{seq} changed the workspace. Rerun the check after the change.")
@@ -249,13 +276,17 @@ fn hook(
     mode: Mode,
     start: Instant,
 ) -> Result<HookOutput> {
+    let mut profile = profile::Profile::start(start);
     let payload: Value = serde_json::from_reader(io::stdin().lock())?;
+    profile.cli_us = profile.lap();
     let mut store = open_store(state)?;
     if store.is_paused()? {
         return Ok(HookOutput::default());
     }
+    profile.store_open_us = profile.lap();
     let adapter = client.adapter();
-    let mut event = adapter.normalize_hook_payload(name, &payload)?;
+    let mut event = adapter.normalize_hook_payload_raw(name, &payload)?;
+    profile.normalize_us = profile.lap();
     if event.stop_hook_active {
         store.record_event_and_intervention(adapter.id(), &event, None)?;
         return Ok(HookOutput::default());
@@ -272,52 +303,46 @@ fn hook(
     let effective = load_effective_policy(state, policy_root, &store)?;
     let policy = effective.policy();
     let has_project = project.is_some();
-    let resolver = if has_project && cwd.is_dir() {
-        Some(PathResolver::lazy(root, &cwd))
-    } else {
-        None
-    };
-    if resolver.is_some() {
-        event.classify_targets(resolver.as_ref());
-    }
-    let mut prefetched_history = None;
-    let mut history_truncated = false;
-    if has_project && policy.needs_workspace_witness(&event, resolver.as_ref()) {
-        if event.kind == EventKind::PreTool {
-            // Fix the evaluated history window BEFORE sampling the witness so a
-            // concurrent command that finishes after sampling cannot reconcile
-            // against an older witness snapshot.
-            let window = store.load_policy_history_window(
-                &event.session_id,
-                &event.workspace_root,
-                500,
-                policy,
-            )?;
-            history_truncated = window.history_truncated;
-            prefetched_history = Some(window.events);
-        }
-        let witness = capture_workspace_witness(Path::new(&event.workspace_root), Some(state));
-        event.workspace_witness = Some(witness);
-    }
-    let report = try_evaluate_policy(
+    let cwd_is_dir = has_project && (event.cwd.is_empty() || cwd == root || cwd.is_dir());
+    let resolver = cwd_is_dir.then(|| PathResolver::lazy(root, &cwd));
+    profile.policy_load_us = profile.lap();
+    event.analyze_operations(resolver.as_ref());
+    event.classify_targets(resolver.as_ref());
+    profile.analyze_us = profile.lap();
+    let mut plan = policy.prepare_hook(&event, resolver.as_ref());
+    profile.plan_us = profile.lap();
+    let window = store.load_hook_history(
+        &event.session_id,
+        &event.workspace_root,
+        500,
         policy,
+        plan.history,
+        || profile.history_probe_us = profile.lap(),
+    )?;
+    profile.history_decode_us = profile.lap();
+    profile.history_rows = window.events.len();
+    profile.history_json_bytes = window.decoded_bytes;
+    let history_truncated = window.history_truncated;
+
+    // Freeze history before sampling. A producer also needs its own baseline in a fresh session.
+    if has_project
+        && (plan.produces_witness
+            || plan.consumes_witness && window.events.iter().any(|e| e.workspace_witness.is_some()))
+    {
+        event.workspace_witness = Some(capture_workspace_witness(
+            Path::new(&event.workspace_root),
+            Some(state),
+        ));
+        profile.witness_captured = true;
+        profile.witness_us = profile.lap();
+    }
+    let report = plan.evaluate(
         &adapter.capabilities(),
         &event,
-        || {
-            if let Some(events) = prefetched_history.take() {
-                return Ok::<_, StoreError>(events);
-            }
-            let window = store.load_policy_history_window(
-                &event.session_id,
-                &event.workspace_root,
-                500,
-                policy,
-            )?;
-            history_truncated = window.history_truncated;
-            Ok::<_, StoreError>(window.events)
-        },
+        &window.events,
         resolver.as_ref(),
-    )?;
+    );
+    profile.evaluate_us = profile.lap();
     let shadow = matches!(mode, Mode::Shadow);
     let gate = report.winning_gate.as_ref();
     // An exception without a winner still belongs in the audit trail.
@@ -330,7 +355,7 @@ fn hook(
             && !policy.playbooks.is_empty()
             && evaluation.is_some_and(|e| matches!(e.outcome, GateOutcome::Triggered))
     }) {
-        effective.select_playbook_with(&event, gate, &cwd, |books| {
+        effective.select_playbook_cached(&event, gate, &cwd, &mut plan.matchers, |books| {
             playbook_stats_map(&store, books.iter().copied())
         })?
     } else {
@@ -376,7 +401,11 @@ fn hook(
     } else {
         None
     };
+    profile.playbook_us = profile.lap();
     store.record_hook(adapter.id(), &event, intervention, shadow)?;
+    profile.persist_us = profile.lap();
+    // Diagnostics are best effort, even when the output directory is unwritable.
+    let _ = profile.save(Path::new(&event.workspace_root));
     let decision = if shadow {
         Decision::Allow
     } else {
@@ -668,6 +697,12 @@ fn execute(cli: Cli, start: Instant) -> Result<ExitCode> {
             }
         }
         Action::Ui { port, project } => ui::serve(&state, project.as_deref(), port)?,
+        Action::InspectOptions { tool } => {
+            let Some(options) = scar_core::operation::classified_options_for(&tool) else {
+                return Err(format!("unknown tool for inspect-options: {tool}").into());
+            };
+            println!("{}", serde_json::to_string_pretty(&options)?);
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

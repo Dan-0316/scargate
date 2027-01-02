@@ -86,6 +86,44 @@ def run_case(root, state, name, cmd, denial, history):
     print(f"{label:20} {percentiles(samples)}   {percentiles(internal)}")
 
 
+def run_candidate_case(root, state, case, count=1000):
+    """Exercise the full-history fallback. Inputs are hook payloads only."""
+    install(state, "claude")
+    pre = hook_args(state, "claude")
+    post = hook_args(state, "claude", "PostToolUse")
+    db = state / "state.db"
+    seed(db, pre, root, count - 1)
+    check = shell("claude", "pytest -q")
+    check["tool_response"] = {"exit_code": int(case == "failed")}
+    check_data = payload(root, "history", check)
+    release_data = payload(root, "history", shell("claude", "npm publish"))
+    denial = None if case == "passed" else "test-before-release"
+    stamp = root / "witness-input.txt"
+    stamp.write_bytes(b"x")
+    samples = []
+    for n in range(N):
+        # A fresh result prevents the preceding allowed pre-hook from becoming
+        # an unpaired mutation between this check and its corresponding release.
+        measure(post, root, check_data)
+        if case == "edited":
+            stamp.write_bytes(b"x" * (n + 2))
+        samples.append(measure(pre, root, release_data, denial))
+    with closing(sqlite3.connect(db)) as con:
+        results = con.execute(
+            "SELECT i.elapsed_us, json_extract(e.event_json, '$.evidence_failure.kind') "
+            "FROM interventions i JOIN events e ON e.id=i.event_id WHERE i.shadow=0"
+        ).fetchall()
+        rows = con.execute("SELECT count(*) FROM events WHERE session_id='history'").fetchone()[0]
+    expected = {"failed": "failed_check", "edited": "workspace_witness_changed"}.get(case)
+    if rows != count - 1 + 2 * N or len(results) != (N if denial else 0):
+        raise RuntimeError(f"Unexpected event or intervention count for {case}")
+    if any(reason != expected for _, reason in results):
+        raise RuntimeError(f"Unexpected evidence failure for {case}")
+    label = f"post {case} / {count}"
+    internal = [us / 1000 for us, _ in results]
+    print(f"{label:20} {percentiles(samples)}   {percentiles(internal)}")
+
+
 def run_contention(root, state, workers=8, rounds=6):
     install(state, "claude")
     command = hook_args(state, "claude")
@@ -143,6 +181,8 @@ def main():
                 count,
             )
         run_contention(root, Path(tmp) / "parallel")
+        for case in ("passed", "failed", "edited"):
+            run_candidate_case(root, Path(tmp) / case, case)
 
 
 if __name__ == "__main__":
