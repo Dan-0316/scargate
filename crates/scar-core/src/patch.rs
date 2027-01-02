@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::shell::parse_shell;
+use crate::shell::{parse_shell, parse_shell_with_dialect, ParsedShell, ShellDialect};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedTargets {
@@ -43,11 +43,7 @@ impl ExtractedTargets {
         self.paths.extend(patch.paths);
     }
 
-    fn command(&mut self, text: &str) {
-        if is_patch_heredoc(text) {
-            return self.patch(text);
-        }
-        let shell = parse_shell(text);
+    fn command(&mut self, shell: ParsedShell) {
         if let Some(error) = shell.parse_error {
             self.fail(&error);
         }
@@ -55,12 +51,6 @@ impl ExtractedTargets {
             self.paths.extend(segment.write_targets);
         }
     }
-}
-
-pub fn is_patch_heredoc(text: &str) -> bool {
-    text.trim_start()
-        .strip_prefix("apply_patch")
-        .is_some_and(|s| s.trim_start().starts_with("<<"))
 }
 
 #[derive(PartialEq)]
@@ -73,36 +63,27 @@ enum Section {
 }
 
 pub fn parse_apply_patch(raw: &str) -> ParsedPatch {
+    if !raw.trim_start().starts_with("***") && raw.contains("<<") {
+        let shell = parse_shell(raw);
+        if shell.segments.iter().any(|s| s.program == "apply_patch") {
+            let mut out = ParsedPatch::new();
+            out.command(shell);
+            return out;
+        }
+    }
+    parse_patch_body(raw)
+}
+
+// Shell input has already had its envelope removed. Never interpret a damaged
+// patch body as another shell command.
+pub(crate) fn parse_patch_body(raw: &str) -> ParsedPatch {
     use Section::*;
 
     let mut out = ParsedPatch::new();
-    let mut lines = raw.trim().lines();
-    let first = lines.next().unwrap_or_default();
-    if let Some(wrapper) = first.strip_prefix("apply_patch") {
-        let delimiter = wrapper
-            .trim_start()
-            .strip_prefix("<<")
-            .unwrap_or_default()
-            .trim();
-        let tag = delimiter
-            .strip_prefix(['\'', '"'])
-            .and_then(|s| s.strip_suffix(&delimiter[..1]))
-            .unwrap_or(delimiter);
-        if tag.is_empty() || tag.contains(['\'', '"', ' ', '\t', '<']) {
-            out.fail("invalid apply_patch heredoc delimiter");
-        } else if lines.clone().next_back() == Some(tag) {
-            lines.next_back();
-        } else {
-            out.fail("missing apply_patch heredoc terminator");
-        }
-    } else {
-        lines = raw.trim().lines();
-    }
-
     let mut section = None;
     let mut begun = false;
     let mut ended = false;
-    for line in lines {
+    for line in raw.trim().lines() {
         if ended {
             out.fail("trailing content after End Patch");
         }
@@ -490,13 +471,17 @@ pub fn extract_edit_targets(tool_name: &str, tool_input: &Value) -> ExtractedTar
                     out.patch(&patch);
                 }
                 for command in unwrapped.commands {
-                    out.command(&command);
+                    out.command(parse_shell(&command));
                 }
             }
             None => out.fail("missing code_mode source"),
         },
-        "exec_command" | "shell" | "bash" | "powershell" => match payload(&["cmd", "command"]) {
-            Some(text) => out.command(text),
+        tool @ ("exec_command" | "shell_command" | "shell" | "bash" | "sh" | "powershell"
+        | "pwsh" | "cmd") => match payload(&["cmd", "command"]) {
+            Some(text) => out.command(parse_shell_with_dialect(
+                text,
+                ShellDialect::from_program(tool),
+            )),
             None => out.fail("missing shell command"),
         },
         _ => {}
@@ -526,6 +511,30 @@ mod tests {
         let p = parse_apply_patch(&format!("apply_patch <<'EOF'\n{PATCH}\nWRONG"));
         assert!(!p.parse_ok);
         assert_eq!(p.paths, ["a b", "old", "new", "gone"]);
+    }
+
+    #[test]
+    fn shell_patch_boundaries_include_later_commands_and_keep_damaged_paths() {
+        let body = "*** Begin Patch\n*** Update File: ok.py\n@@\n-old\n+new\n*** End Patch";
+        let raw = format!("apply_patch <<'PATCH'\n{body}\nPATCH\nrm -rf .");
+        for p in [
+            parse_apply_patch(&raw),
+            extract_edit_targets("Bash", &json!({"command":format!("cd repo && {raw}")})),
+            extract_edit_targets(
+                "exec",
+                &json!(format!("tools.exec_command({{cmd:`{raw}`}})")),
+            ),
+        ] {
+            assert!(p.parse_ok, "{p:?}");
+            assert_eq!(p.paths, ["ok.py", "."]);
+        }
+        let damaged = "cd repo && apply_patch <<'P'\n*** Begin Patch\n*** Update File: .env\nbad\nP\nrm after";
+        let p = extract_edit_targets("shell", &json!({"cmd":damaged}));
+        assert!(!p.parse_ok);
+        assert_eq!(p.paths, [".env", "after"]);
+        let p = parse_apply_patch(&format!("apply_patch <<'PATCH'\n{body}\nPATCH "));
+        assert!(!p.parse_ok);
+        assert_eq!(p.paths, ["ok.py"]);
     }
 
     #[test]

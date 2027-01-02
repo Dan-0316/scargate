@@ -137,6 +137,30 @@ fn signature(cmd: &CommandSegment) -> String {
 fn inline_script(cmd: &CommandSegment) -> bool {
     let options = cmd.args.iter().take_while(|a| *a != "--");
     let short = |flag: &str| options.clone().any(|a| a.starts_with(flag));
+    let stdin_script = |value_flags: &[&str]| {
+        if !stdin_redirect(&cmd.redirections)
+            .is_some_and(|i| cmd.redirections[i].operator.contains("<<"))
+        {
+            return false;
+        }
+        let mut iter = cmd.args.iter().map(String::as_str);
+        while let Some(arg) = iter.next() {
+            if arg == "--" {
+                return iter.next().is_none_or(|a| a == "-");
+            }
+            if arg == "-" {
+                return true;
+            }
+            if value_flags.contains(&arg) {
+                iter.next();
+                continue;
+            }
+            if !arg.starts_with('-') {
+                return false;
+            }
+        }
+        true
+    };
     match cmd.program.as_str() {
         "iex" | "invoke-expression" => true,
         "pwsh" | "powershell" => options.clone().any(|a| {
@@ -145,11 +169,17 @@ fn inline_script(cmd: &CommandSegment) -> bool {
                 "-encodedcommand" | "-ec" | "-e" | "-enc"
             )
         }),
-        "node" | "nodejs" | "perl" | "ruby" => short("-e") || short("--eval"),
-        "py" => short("-c"),
-        name => name
-            .strip_prefix("python")
-            .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.') && short("-c")),
+        "node" | "nodejs" => {
+            short("-e")
+                || short("--eval")
+                || stdin_script(&["-r", "--require", "--import", "--loader"])
+        }
+        "perl" | "ruby" => short("-e") || short("--eval") || stdin_script(&["-I", "-r"]),
+        "py" => short("-c") || stdin_script(&["-W", "-X"]),
+        name => name.strip_prefix("python").is_some_and(|v| {
+            v.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && (short("-c") || stdin_script(&["-W", "-X"]))
+        }),
     }
 }
 
@@ -159,6 +189,7 @@ struct Parser {
     error: Option<&'static str>,
     compound: bool,
     shell_depth: usize,
+    here_inputs: usize,
 }
 
 #[derive(Default)]
@@ -178,11 +209,18 @@ impl Word {
     }
 }
 
+enum HereInput {
+    Document { quoted: bool },
+    HereString(String),
+}
+
 #[derive(Default)]
 struct Command {
     words: Vec<Word>,
     raw: Vec<String>,
     redirects: Vec<Redirection>,
+    // Kept only until the declaration line ends. Never serialize the input body.
+    inputs: Vec<(usize, HereInput)>,
     children: Vec<CommandSegment>,
     file_call: bool,
 }
@@ -206,10 +244,18 @@ fn connector(s: &str) -> Option<(Connector, usize)> {
 
 fn redirection(s: &str) -> Option<&str> {
     let rest = s.trim_start_matches(|c: char| c.is_ascii_digit() || c == '*');
-    let op = ["&>>", "&>", ">>", ">|", ">&", "<&", "<<", "<>", ">", "<"]
-        .into_iter()
-        .find(|op| rest.starts_with(op))?;
+    let op = [
+        "&>>", "&>", ">>", ">|", ">&", "<&", "<<<", "<<-", "<<", "<>", ">", "<",
+    ]
+    .into_iter()
+    .find(|op| rest.starts_with(op))?;
     Some(&s[..s.len() - rest.len() + op.len()])
+}
+
+fn stdin_redirect(redirects: &[Redirection]) -> Option<usize> {
+    redirects
+        .iter()
+        .rposition(|r| r.operator.trim_start_matches('0').starts_with('<'))
 }
 
 fn continuation(s: &str) -> Option<&str> {
@@ -330,6 +376,7 @@ impl Parser {
         }
         let mut segments = Vec::new();
         let mut cmd = Command::default();
+        let mut pending = Vec::new();
         let mut previous = None;
         let mut masked_until = 0;
         loop {
@@ -356,10 +403,34 @@ impl Parser {
                 if cmd.file_call {
                     self.error.get_or_insert("unclosed file method call");
                 }
-                if !cmd.raw.is_empty() || !cmd.children.is_empty() {
+                let defer = !pending.is_empty() || !cmd.inputs.is_empty();
+                let current = if !cmd.raw.is_empty() || !cmd.children.is_empty() {
+                    Some((std::mem::take(&mut cmd), next.map(|(op, _)| op)))
+                } else {
+                    if matches!(next, Some((And | Or | Pipe, _))) {
+                        self.error.get_or_insert("missing command before connector");
+                    }
+                    None
+                };
+                if let Some((op, length)) = next {
+                    *s = &s[length..];
+                    // A heredoc starts at the next unquoted newline, even across
+                    // pipelines and other commands on the declaration line.
+                    if defer && op != Newline {
+                        pending.extend(current);
+                        continue;
+                    }
+                }
+                let mut empty = "";
+                let bodies = if matches!(next, Some((Newline, _))) {
+                    &mut *s
+                } else {
+                    &mut empty
+                };
+                for (mut command, after) in pending.drain(..).chain(current) {
+                    let stdin = self.read_inputs(bodies, &mut command, depth);
                     let start = segments.len();
-                    let after = next.map(|(op, _)| op);
-                    self.emit(std::mem::take(&mut cmd), after, depth, &mut segments);
+                    self.emit(command, stdin, after, depth, &mut segments);
                     // Success proves an && chain. A new command after a separator
                     // masks the preceding list, but trailing blank lines do not.
                     if matches!(previous, Some(Or | Pipe)) || after == Some(Amp) {
@@ -370,11 +441,8 @@ impl Parser {
                         masked_until = start;
                     }
                     previous = after;
-                } else if matches!(next, Some((And | Or | Pipe, _))) {
-                    self.error.get_or_insert("missing command before connector");
                 }
-                if let Some((_, length)) = next {
-                    *s = &s[length..];
+                if next.is_some() {
                     continue;
                 }
                 if closing {
@@ -389,6 +457,7 @@ impl Parser {
             }
 
             let start = *s;
+            let inputs_before = self.here_inputs;
             if s.starts_with('(') && cmd.words.last().is_some_and(|w| file_method(&w.text)) {
                 cmd.file_call = true;
                 *s = &s[1..];
@@ -403,28 +472,168 @@ impl Parser {
                 self.error.get_or_insert("unexpected closing delimiter");
                 *s = &s[1..];
                 continue;
+            } else if s.starts_with("<(") || s.starts_with(">(") {
+                self.error.get_or_insert("unsupported process substitution");
+                *s = &s[2..];
+                let mut children = self.list(s, Some(')'), depth + 1);
+                mask_status(&mut children);
+                cmd.children.extend(children);
             } else if let Some(op) = redirection(s) {
-                *s = s[op.len()..].trim_start_matches([' ', '\t']);
-                if op.ends_with("<<") {
-                    self.error.get_or_insert("unsupported shell heredoc");
-                }
-                let before = *s;
-                let target = self.word(s, end, depth, &mut cmd).text;
-                if before.len() == s.len() || target.is_empty() {
-                    self.error.get_or_insert("missing redirection target");
-                }
-                cmd.redirects.push(Redirection {
-                    operator: op.into(),
-                    target,
-                });
+                self.redirect(s, op, end, depth, &mut cmd);
+                continue;
             } else {
                 let word = self.word(s, end, depth, &mut cmd);
                 cmd.words.push(word);
             }
-            cmd.raw.push(start[..start.len() - s.len()].to_owned());
+            // Nested substitutions can contain an entire script or commit message.
+            cmd.raw.push(if self.here_inputs == inputs_before {
+                start[..start.len() - s.len()].to_owned()
+            } else {
+                "$(...)".into()
+            });
         }
         mask_status(&mut segments[..masked_until]);
         segments
+    }
+
+    fn redirect(
+        &mut self,
+        s: &mut &str,
+        op: &str,
+        end: Option<char>,
+        depth: usize,
+        cmd: &mut Command,
+    ) {
+        let start = *s;
+        *s = s[op.len()..].trim_start_matches([' ', '\t']);
+        if s.starts_with("<(") || s.starts_with(">(") {
+            // Leave the substitution for list() to inspect on its next iteration.
+            self.error.get_or_insert("unsupported process substitution");
+            return;
+        }
+        let before = *s;
+        let inputs_before = self.here_inputs;
+        let word = self.word(s, end, depth, cmd);
+        let token = &before[..before.len() - s.len()];
+        let kind = op.trim_start_matches(|c: char| c.is_ascii_digit() || c == '*');
+        let index = cmd.redirects.len();
+        if token.is_empty() || (word.text.is_empty() && kind != "<<<") {
+            self.error.get_or_insert("missing redirection target");
+        }
+        let target = match kind {
+            "<<" | "<<-" | "<<<"
+                if matches!(self.dialect, ShellDialect::PowerShell | ShellDialect::Cmd) =>
+            {
+                self.error
+                    .get_or_insert("unsupported here input in this shell dialect");
+                word.text
+            }
+            "<<<" => {
+                cmd.inputs
+                    .push((index, HereInput::HereString(word.script())));
+                "[stdin]".to_owned()
+            }
+            "<<" | "<<-" => {
+                if word.text.is_empty()
+                    || !word
+                        .text
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "_-./:+".contains(c))
+                    || token.contains(['$', '`', '\n', '\r'])
+                {
+                    self.error
+                        .get_or_insert("invalid or dynamic heredoc delimiter");
+                } else {
+                    let quoted = token.contains(['\'', '"', '\\']);
+                    cmd.inputs.push((index, HereInput::Document { quoted }));
+                }
+                word.text
+            }
+            _ => word.text,
+        };
+        let raw = if kind == "<<<" || self.here_inputs != inputs_before {
+            op
+        } else {
+            &start[..start.len() - s.len()]
+        };
+        cmd.raw.push(raw.into());
+        cmd.redirects.push(Redirection {
+            operator: op.into(),
+            target,
+        });
+        self.here_inputs += usize::from(kind.starts_with("<<"));
+    }
+
+    fn read_inputs(&mut self, s: &mut &str, cmd: &mut Command, depth: usize) -> Option<String> {
+        let stdin = stdin_redirect(&cmd.redirects);
+        let mut input = None;
+        // All documents expand, but only the final redirection of fd 0 feeds the program.
+        for (i, source) in std::mem::take(&mut cmd.inputs) {
+            let body = match source {
+                HereInput::HereString(text) => text,
+                HereInput::Document { quoted } => {
+                    let r = &cmd.redirects[i];
+                    let body = self.heredoc(s, &r.target, r.operator.ends_with('-'), quoted);
+                    if quoted {
+                        body
+                    } else {
+                        self.expand_heredoc(&body, cmd, depth)
+                    }
+                }
+            };
+            if Some(i) == stdin {
+                input = Some(body);
+            }
+        }
+        input
+    }
+
+    fn heredoc(&mut self, s: &mut &str, delimiter: &str, strip_tabs: bool, quoted: bool) -> String {
+        let mut body = String::new();
+        let mut line_start = 0;
+        while !s.is_empty() {
+            let (line, rest) = s.split_once('\n').unwrap_or((s, ""));
+            *s = rest;
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let line = if strip_tabs && body.len() == line_start {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            body.push_str(line);
+            // Bash joins unquoted backslash-newline pairs before delimiter matching.
+            if !quoted && line.bytes().rev().take_while(|&c| c == b'\\').count() % 2 == 1 {
+                body.pop();
+                continue;
+            }
+            if &body[line_start..] == delimiter {
+                body.truncate(line_start);
+                return body;
+            }
+            body.push('\n');
+            line_start = body.len();
+        }
+        self.error.get_or_insert("unterminated heredoc");
+        body
+    }
+
+    fn expand_heredoc(&mut self, mut body: &str, cmd: &mut Command, depth: usize) -> String {
+        let mut text = String::new();
+        while !body.is_empty() {
+            if let Some(rest) = body.strip_prefix("$$") {
+                text.push_str("$$");
+                body = rest;
+            } else if body.starts_with("$(") || body.starts_with('`') {
+                self.expansion(&mut body, depth + 1, cmd);
+                text.push_str("${_}");
+            } else {
+                if body.starts_with('\\') && body[1..].starts_with(['$', '`', '\\']) {
+                    body = &body[1..];
+                }
+                text.push(take_char(&mut body));
+            }
+        }
+        text
     }
 
     fn expansion(&mut self, s: &mut &str, depth: usize, cmd: &mut Command) {
@@ -507,6 +716,12 @@ impl Parser {
                 if " \t\r\n;&|<>()".contains(c) || (cmd.file_call && c == ',') {
                     break;
                 }
+                if self.dialect == ShellDialect::PowerShell
+                    && (s.starts_with("@'") || s.starts_with("@\""))
+                {
+                    self.error
+                        .get_or_insert("unsupported PowerShell here-string");
+                }
                 if c == '$' && matches!(self.dialect, ShellDialect::Bash | ShellDialect::Unknown) {
                     // The second dollar in Bash's PID parameter cannot start a quote.
                     if let Some(rest) = s.strip_prefix("$$") {
@@ -560,9 +775,14 @@ impl Parser {
                     && s[1..].contains('`')
             {
                 let start = *s;
+                let inputs_before = self.here_inputs;
                 self.expansion(s, depth + 1, cmd);
                 let offset = value.len();
-                value.push_str(&start[..start.len() - s.len()]);
+                if self.here_inputs == inputs_before {
+                    value.push_str(&start[..start.len() - s.len()]);
+                } else {
+                    value.push_str("$(...)");
+                }
                 expansions.push(offset..value.len());
             } else if matches!(c, '\\' | '`') {
                 if c == '\\' {
@@ -596,6 +816,7 @@ impl Parser {
     fn emit(
         &mut self,
         mut cmd: Command,
+        stdin: Option<String>,
         after: Option<Connector>,
         depth: usize,
         out: &mut Vec<CommandSegment>,
@@ -614,7 +835,16 @@ impl Parser {
             .collect();
 
         let start = out.len();
-        match shell_script(&program, &args) {
+        if program == "apply_patch" {
+            if let Some(body) = &stdin {
+                let patch = crate::patch::parse_patch_body(body);
+                targets.extend(patch.paths);
+                if !patch.parse_ok {
+                    self.error.get_or_insert("invalid apply_patch body");
+                }
+            }
+        }
+        match shell_script(&program, &args, stdin) {
             Err(reason) => {
                 self.error.get_or_insert(reason);
             }
@@ -747,23 +977,39 @@ fn basename(word: &str) -> String {
 }
 
 // Only -c's next argument is shell source. Later POSIX arguments are $0, $1, ...
-fn shell_script(program: &str, args: &[String]) -> Result<Option<String>, &'static str> {
+fn shell_script(
+    program: &str,
+    args: &[String],
+    stdin: Option<String>,
+) -> Result<Option<String>, &'static str> {
     let mut args = args.iter().map(String::as_str);
     let missing = "missing shell command";
-    while let Some(arg) = args.next() {
-        let first = match program {
-            "bash" | "sh" | "zsh" | "dash" => {
-                if !arg.starts_with('-') || arg == "--" {
-                    break;
+    if matches!(program, "bash" | "sh" | "zsh" | "dash") {
+        let mut read_stdin = false;
+        while let Some(arg) = args.next() {
+            if arg == "--" || arg == "-" {
+                if args.next().is_some() && !read_stdin {
+                    return Ok(None);
                 }
-                if !arg.starts_with("--") && arg.contains('c') {
+                break;
+            }
+            if !arg.starts_with('-') {
+                return Ok(if read_stdin { stdin } else { None });
+            }
+            if !arg.starts_with("--") {
+                if arg.contains('c') {
                     return Ok(Some(args.next().ok_or(missing)?.to_owned()));
                 }
-                if matches!(arg, "-o" | "-O" | "--rcfile" | "--init-file") {
-                    args.next();
-                }
-                continue;
+                read_stdin |= arg.contains('s');
             }
+            if matches!(arg, "-o" | "-O" | "--rcfile" | "--init-file") {
+                args.next();
+            }
+        }
+        return Ok(stdin);
+    }
+    while let Some(arg) = args.next() {
+        let first = match program {
             "pwsh" | "powershell" => {
                 if !arg.eq_ignore_ascii_case("-c") && !arg.eq_ignore_ascii_case("-command") {
                     continue;
@@ -1290,6 +1536,204 @@ mod tests {
         check_targets(r#"bash -c "echo $(rm .env) > out""#, &["out", ".env"]);
         check_targets(r#"bash -c 'echo $(rm .env) > out'"#, &["out", ".env"]);
         check_targets("g`it push; Set-Con`tent .env text", &[".env"]);
+    }
+
+    #[test]
+    fn quoted_heredocs_are_data_and_leave_the_next_command_intact() {
+        for tag in ["'EOF'", "\"EOF\"", r"\EOF", "E'O'F", r"E\OF"] {
+            let raw = format!(
+                "cat <<{tag} > .env\nit's data: a > b\n$(rm file) `git push`\nEOF\nrm -rf ."
+            );
+            let p = parsed(&raw);
+            assert_eq!(p.segments.len(), 2);
+            assert_eq!(p.segments[0].program, "cat");
+            assert_eq!(p.segments[0].write_targets, [".env"]);
+            assert_eq!(p.segments[1].program, "rm");
+            assert_eq!(p.segments[1].write_targets, ["."]);
+            assert!(p.has_compound_or_semi);
+        }
+        check_targets("cat > .env <<'EOF'\nif a > b:\nEOF", &[".env"]);
+        check_targets("cat <<'EOF'\nEOF \nrm -rf .\n EOF\nEOF; rm file\nEOF", &[]);
+        check_targets("cat <<EOF\n\tEOF\nrm .env\nEOF", &[]);
+        for tag in ["'END'", "\"END\"", "END"] {
+            let raw = format!("cat <<-{tag}\r\n\t END\r\n\trm fake\r\n\tEND\r\nrm real");
+            check_targets(&raw, &["real"]);
+        }
+    }
+
+    #[test]
+    fn unquoted_heredocs_only_run_outer_expansions() {
+        check_targets("cat <<EOF\n$(rm -rf .)\nEOF", &["."]);
+        let raw = r#"cat <<EOF
+if a > b: don't parse this
+'$(rm a)' ` rm b ` $((a > b)) $((1 + $(rm c)))
+\$(rm skipped) \` rm skipped \` \\$(rm d)
+$\
+(rm joined)
+EOF"#;
+        check_targets(raw, &["a", "b", "c", "d", "joined"]);
+        check_targets("cat <<EOF\n$$(rm literal) $$$(rm real)\nEOF", &["real"]);
+        check_targets(
+            "cat <<END\n$(cat <<'INNER'\n$(rm fake)\nINNER\nrm real)\nEND",
+            &["real"],
+        );
+        assert!(!parse_shell("cat <<EOF\n$(rm x\nEOF").parse_ok);
+    }
+
+    #[test]
+    fn heredoc_continuations_are_joined_before_matching_and_tab_stripping() {
+        check_targets(
+            "cat <<EOF\npart\\\nEOF\nrm hidden\nEOF\nrm after",
+            &["after"],
+        );
+        check_targets("cat <<EOF\nEO\\\nF\nrm after", &["after"]);
+        check_targets(
+            "cat <<-EOF\nEO\\\n\tF\nrm hidden\nEOF\nrm after",
+            &["after"],
+        );
+    }
+
+    #[test]
+    fn heredocs_are_queued_per_list_in_declaration_order() {
+        check_targets(
+            "cat <<'A' <<B; bash <<'C' && echo done\nrm fake\nA\n$(rm first)\nB\nrm second\nC\nrm last",
+            &["first", "second", "last"],
+        );
+        check_targets("cat <<A | cat <<'B'\n$(rm one)\nA\n$(rm two)\nB", &["one"]);
+        check_targets(
+            "bash <<A <<'B'\n$(rm outer)\nrm unused\nA\nrm body\nB",
+            &["body", "outer"],
+        );
+        check_targets("cat <<'A' # a comment\n$(rm fake)\nA\nrm real", &["real"]);
+        check_targets(
+            "cat <<'A' \\\n > file\nrm fake\nA\nrm real",
+            &["file", "real"],
+        );
+    }
+
+    #[test]
+    fn heredoc_delimiters_fail_closed_when_missing_dynamic_or_inexact() {
+        for raw in [
+            "cat <<",
+            "cat <<\n",
+            "cat <<''\n\n",
+            "cat <<EOF",
+            "cat <<'EOF'\nnever closed\nEOF ",
+            "cat <<-EOF\n EOF\n",
+            "cat <<$EOF\nhello\nEOF",
+            "cat <<$(echo EOF)\nhello\nEOF",
+            "cat <<E*F\nhello\nE*F",
+            "cat <<'A' <<B\nhi\nA",
+            "cat <<<",
+        ] {
+            let p = parse_shell(raw);
+            assert!(!p.parse_ok && p.parse_error.is_some(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn here_strings_consume_exactly_one_word() {
+        let p = parsed("grep foo <<< \"a > b\"\nrm after");
+        assert_eq!(p.segments[0].args, ["foo"]);
+        assert!(p.segments[0].write_targets.is_empty());
+        assert_eq!(p.segments[1].write_targets, ["after"]);
+        check_targets("cat <<< \"$(rm .env)\"", &[".env"]);
+        check_targets("cat <<< '$(rm literal)' > out", &["out"]);
+        check_targets("cat <<< ''", &[]);
+        check_targets("bash <<< 'rm -rf .'", &["."]);
+        check_targets("sh <<< \"rm -rf .\"", &["."]);
+    }
+
+    #[test]
+    fn shell_stdin_is_bounded_and_only_the_actual_script_supplies_status() {
+        for program in ["bash", "sh", "dash", "zsh", "bash -s -- arg", "env sh -eu"] {
+            let raw = format!("{program} <<'EOF'\nrm -rf .\nEOF");
+            check_targets(&raw, &["."]);
+        }
+        check_targets("bash -c 'rm real' <<EOF\nrm fake\nEOF", &["real"]);
+        check_targets("sh script.sh <<'EOF'\nrm fake\nEOF", &[]);
+        check_targets("bash 3<<'EOF'\nrm fake\nEOF", &[]);
+        check_targets("sh <<'EOF' < file\nrm fake\nEOF", &[]);
+        check_targets("bash <<'ONE' <<< 'rm real'\nrm fake\nONE", &["real"]);
+        check_targets("bash <<< 'rm fake' <<'ONE'\nrm real\nONE", &["real"]);
+        check_targets("sh <<EOF\n$(rm outer)\nrm inner\nEOF", &["inner", "outer"]);
+        for (raw, expected) in [
+            ("bash <<'END'\npytest\nEND", true),
+            ("sh <<'END'\npytest\necho ok\nEND", false),
+            ("sh <<'END' || true\npytest\nEND", false),
+            ("sh <<'END'\npytest\nEND\necho ok", false),
+            ("sh <<< 'cd repo && pytest'", true),
+            ("cat <<END\n$(pytest)\nEND", false),
+        ] {
+            let p = parsed(raw);
+            let test = p.segments.iter().find(|s| s.program == "pytest").unwrap();
+            assert_eq!(test.status_attributable, expected, "{raw}");
+        }
+        let mut raw = "rm .env".to_owned();
+        for i in 0..4 {
+            raw = format!("sh <<'END{i}'\n{raw}\nEND{i}");
+        }
+        check_targets(&raw, &[".env"]);
+        assert!(!parse_shell(&format!("sh <<'LAST'\n{raw}\nLAST")).parse_ok);
+    }
+
+    #[test]
+    fn opaque_interpreters_reading_stdin_are_inline_without_shell_writes() {
+        for program in [
+            "python -",
+            "python3",
+            "python3.12 -u -",
+            "python -W ignore -",
+            "python -X utf8 -",
+            "py -",
+            "node -",
+            "node -r preload -",
+            "node",
+            "ruby",
+            "perl",
+        ] {
+            let raw = format!("{program} <<'PY'\nif x > y: print('ok')\nPY");
+            let p = parsed(&raw);
+            assert!(p.has_inline_script, "{program}");
+            assert_eq!(p.segments.len(), 1);
+            assert!(p.segments[0].write_targets.is_empty());
+        }
+        assert!(parsed("python <<< 'print(1)'").has_inline_script);
+        for raw in [
+            "python script.py <<EOF\ninput\nEOF",
+            "node app.js <<< data",
+            "python 3<<EOF\nx\nEOF",
+            "python -m pytest <<< data",
+        ] {
+            assert!(!parsed(raw).has_inline_script, "{raw}");
+        }
+    }
+
+    #[test]
+    fn unsupported_input_forms_do_not_silently_hide_commands() {
+        for raw in ["cat <(rm .env)", "tee >(rm .env)", "cat > >(rm .env)"] {
+            let p = parse_shell(raw);
+            assert!(
+                !p.parse_ok && p.parse_error.unwrap().contains("process substitution"),
+                "{raw}"
+            );
+            assert!(p.segments.iter().any(|s| s.write_targets == [".env"]));
+            assert!(p
+                .segments
+                .iter()
+                .flat_map(|s| &s.write_targets)
+                .all(|t| !t.is_empty()));
+        }
+        for raw in [
+            "cat <<'EOF'\nrm .env\nEOF",
+            "cat <<< word",
+            "@'rm .env'@",
+            "$x=@'\ntext\n'@",
+            "@\"\n$(rm .env)\n\"@",
+        ] {
+            let p = parse_shell_with_dialect(raw, ShellDialect::PowerShell);
+            assert!(!p.parse_ok && p.parse_error.is_some(), "{raw}");
+        }
     }
 
     #[test]

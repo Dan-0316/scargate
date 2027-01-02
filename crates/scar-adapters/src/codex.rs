@@ -348,6 +348,28 @@ mod tests {
     }
 
     #[test]
+    fn here_input_is_not_duplicated_in_serialized_tokens_or_redirects() {
+        for cmd in [
+            "cat <<< 'private input' <<< 'another value'",
+            "cat 3<<< 'private input'",
+            "cat > \"$(cat <<'EOF'\nprivate input\nEOF\n)\"",
+        ] {
+            let event = pre("shell", json!({"cmd":cmd}));
+            assert!(event.parse_ok, "{cmd}");
+            assert!(
+                !serde_json::to_string(&event)
+                    .unwrap()
+                    .contains("private input"),
+                "{cmd}"
+            );
+            assert_eq!(
+                event.exact_fingerprint,
+                scar_core::sha256_hex(cmd.as_bytes())
+            );
+        }
+    }
+
+    #[test]
     fn shell_heredocs_use_the_same_patch_parser_as_direct_edits() {
         let cmd = format!("apply_patch <<'PATCH'\n{PATCH}\nPATCH");
         let js = format!("tools.exec_command({{cmd:`{cmd}`}})");
@@ -357,7 +379,36 @@ mod tests {
         ] {
             assert!(e.parse_ok, "{e:?}");
             assert_eq!(e.write_targets, ["hidden.txt"]);
+            assert_eq!(e.additional_tools, ["edit"]);
         }
+    }
+
+    #[test]
+    fn shell_patches_after_connectors_keep_their_edit_identity_and_trailing_commands() {
+        let body = "*** Begin Patch\n*** Update File: .env\n@@\n-a\n+b\n*** End Patch";
+        let cmd = format!("cd repo && apply_patch <<'PATCH'\n{body}\nPATCH\nrm -rf .");
+        let js = format!("tools.exec_command({{cmd:`{cmd}`}})");
+        for e in [
+            pre("exec_command", json!({"cmd":cmd})),
+            pre("exec", json!(js)),
+        ] {
+            assert!(e.parse_ok, "{e:?}");
+            assert_eq!(e.additional_tools, ["edit"]);
+            assert_eq!(e.write_targets, [".env", "."]);
+            let shell = e.parsed_shell.unwrap();
+            assert_eq!(shell.segments[1].program, "apply_patch");
+            assert_eq!(shell.segments[2].program, "rm");
+        }
+        let damaged = pre(
+            "shell",
+            json!({"cmd": "apply_patch <<'P'\n*** Begin Patch\n*** Update File: .env\nbad\nP"}),
+        );
+        assert!(!damaged.parse_ok);
+        assert_eq!(damaged.additional_tools, ["edit"]);
+        assert_eq!(damaged.write_targets, [".env"]);
+        assert!(pre("shell", json!({"cmd":"cat <<'P'\napply_patch\nP"}))
+            .additional_tools
+            .is_empty());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use scar_core::matcher::{canonical_tool, RuntimeEvent};
-use scar_core::patch::{extract_edit_targets, is_patch_heredoc, parse_apply_patch};
+use scar_core::patch::extract_edit_targets;
 use scar_core::schema::{ClientCapabilities, ClientId, Decision, EventKind, Outcome};
 use scar_core::sha256_hex;
 use scar_core::shell::{parse_shell_with_dialect, ShellDialect};
@@ -509,6 +509,17 @@ fn normalize(client: ClientId, name: &str, payload: &Value) -> Result<RuntimeEve
             ),
         };
     }
+    // Hash the original command, but keep literal input out of command regexes
+    // and the SQLite history. The parsed segments retain the executable parts.
+    if event.parsed_shell.as_ref().is_some_and(|shell| {
+        shell
+            .segments
+            .iter()
+            .flat_map(|s| &s.redirections)
+            .any(|r| r.operator.contains("<<"))
+    }) {
+        event.raw_command = None;
+    }
     if matches!(kind, EventKind::PostTool | EventKind::PostToolFailure) {
         read_response(client, payload, &mut event);
     }
@@ -557,19 +568,12 @@ fn command_text(input: &Value, dialect: &mut ShellDialect) -> Option<String> {
 }
 
 fn add_command(event: &mut RuntimeEvent, cmd: &str) {
-    let mut parsed = if is_patch_heredoc(cmd) {
-        let patch = parse_apply_patch(cmd);
-        let mut shell = parse_shell_with_dialect("apply_patch", event.dialect);
-        shell.parse_ok = patch.parse_ok;
-        shell.parse_error = patch.parse_error;
-        shell.segments[0].write_targets = patch.paths;
-        if event.additional_tools.is_empty() {
-            event.additional_tools.push("edit".into());
-        }
-        shell
-    } else {
-        parse_shell_with_dialect(cmd, event.dialect)
-    };
+    let mut parsed = parse_shell_with_dialect(cmd, event.dialect);
+    if parsed.segments.iter().any(|s| s.program == "apply_patch")
+        && !event.additional_tools.iter().any(|t| t == "edit")
+    {
+        event.additional_tools.push("edit".into());
+    }
     if event.parse_error.is_none() {
         event.parse_error = parsed.parse_error.clone();
     }

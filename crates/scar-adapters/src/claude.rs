@@ -98,6 +98,59 @@ mod tests {
     }
 
     #[test]
+    fn historical_python_heredocs_and_test_appends_keep_real_commands_only() {
+        for (head, after, inline, targets) in [
+            ("python - <<'EOF'", "", true, vec![]),
+            ("cd \"work dir\" && python - <<'PY'", "", true, vec![]),
+            ("cd repo && git diff && python - <<'EOF'", "", true, vec![]),
+            ("cd repo && sed -n 1,2p a.py && sed -n 3,4p b.py && python - <<'PY'", "", true, vec![]),
+            ("cd repo && python -m ruff check . && python -m ruff format --check .; python - <<'PY'", "git status", true, vec![]),
+            ("python -m pytest tests -q && python - <<'PY'", "git diff --check", true, vec![]),
+            ("cd repo && python -m pytest -q 2>&1 | tail -5 && python - <<'EOF'", "", true, vec![]),
+            ("cat > /tmp/demo.py <<'EOF'", "PYTHONPATH=src python /tmp/demo.py", false, vec!["/tmp/demo.py"]),
+            ("cd repo && cat >> tests/test_formatting.py <<'EOF'", "python -m pytest -q", false, vec!["tests/test_formatting.py"]),
+            ("cd repo && cat >> tests/test_formatting.py <<'EOF'", "python -m pytest -q 2>&1 | tail -20", false, vec!["tests/test_formatting.py"]),
+        ] {
+            let tag = if head.ends_with("'PY'") { "PY" } else { "EOF" };
+            let command = format!("{head}\n# don't read ``min`` as shell\nif a > b: print('x')\n{tag}\n{after}");
+            let e = ClaudeAdapter.normalize_hook_payload(
+                "PreToolUse", &json!({"tool_name":"Bash","tool_input":{"command":command}}),
+            ).unwrap();
+            assert!(e.parse_ok, "{head}: {:?}", e.parse_error);
+            assert_eq!(e.write_targets, targets, "{head}");
+            let shell = e.parsed_shell.unwrap();
+            assert_eq!(shell.has_inline_script, inline, "{head}");
+            if !after.is_empty() {
+                let last = shell.segments.last().unwrap();
+                assert!(after.contains(&last.program), "{head}: {last:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_commit_messages_are_data_and_do_not_bloat_replay() {
+        let body = "don't interpret `git push --dry-run` or a > b\n".repeat(100);
+        for before in [
+            "cd repo && git add a && ",
+            "cd repo && git switch -c fix && git add a && ",
+            "cd repo && git add a && git status --short && ",
+            "cd repo && python -m pytest && git diff --stat && git checkout -b fix && git add a && ",
+        ] {
+            let command = format!("{before}git commit -m \"$(cat <<'EOF'\n{body}EOF\n)\" && git status --short && git log -1");
+            let e = ClaudeAdapter.normalize_hook_payload(
+                "PreToolUse", &json!({"tool_name":"Bash","tool_input":{"command":command}}),
+            ).unwrap();
+            assert!(e.parse_ok && e.write_targets.is_empty(), "{before}: {:?}", e.parse_error);
+            assert_eq!(e.exact_fingerprint, scar_core::sha256_hex(command.as_bytes()));
+            assert!(!serde_json::to_string(&e).unwrap().contains("don't interpret"));
+            let shell = e.parsed_shell.unwrap();
+            assert!(shell.segments.iter().any(|s| s.program == "cat" && s.is_nested));
+            assert!(!shell.segments.iter().any(|s| s.args.iter().any(|arg| arg == "push")));
+            assert_eq!(shell.segments.last().unwrap().args, ["log", "-1"]);
+        }
+    }
+
+    #[test]
     fn live_bash_payloads_report_completion_without_an_exit_code() {
         let completed = json!({
             "hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"echo ok"},
