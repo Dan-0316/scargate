@@ -472,23 +472,76 @@ def _strip_command(words):
     return rest
 
 
-# Keep quoted text together. A descriptor duplication such as 2>&1 is not a file write.
-_SHELL_TOKEN = re.compile(r"""'(?:[^']*)'|"(?:\\.|[^"\\])*"|\\.|(?<!\S)\d*>&\d+|&&|\|\||[;|&\n<>]""")
+# Keep quoted text together. Descriptor duplications (2>&1, 2>& 1) and null sinks
+# (/dev/null, or NUL on Windows) are not workspace file writes.
+_REDIR_WORD = r"""(?:'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"|\\.|[^\s;&|<>'"\\])+"""
+_SHELL_TOKEN = re.compile(
+    r"""'(?:[^']*)'|"(?:\\.|[^"\\])*"|\\."""
+    r"""|(?:(?<!\S)\d+)?[<>]&[ \t]*(?:\d+|-)(?=[\s;&|<>]|$)"""
+    rf"""|(?:(?<!\S)\d+|&)?(?:>>|>\||>&|>)[ \t]*(?:{_REDIR_WORD})?"""
+    r"""|&&|\|\||[;|&\n<>]"""
+)
+_FD_DUP = re.compile(r"^\d*[<>]&[ \t]*(?:\d+|-)$")
+_OUTPUT_REDIR = re.compile(r"^(?:(?:\d+|&)?(?:>>|>\||>&|>))[ \t]*(.*)$", re.S)
 _PREVIEW = {"-h", "--help", "-V", "--version", "--dry-run"}
 
 
-def _segments(command):
+def _is_null_sink(target, *, platform=None):
+    cleaned = target.strip()
+    if not cleaned:
+        return False
+    plat = os.name if platform is None else platform
+    if plat == "nt":
+        raw_unquoted = (
+            cleaned[1:-1]
+            if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"')
+            else cleaned
+        )
+        if raw_unquoted.lower() in ("nul", r"\\.\nul"):
+            return True
+    try:
+        parts = shlex.split(cleaned, posix=True)
+    except ValueError:
+        return False
+    return len(parts) == 1 and parts[0] == "/dev/null"
+
+
+def _segments(command, *, platform=None):
     command = command.strip()
     start = 0
+    cursor = 0
+    cleaned_parts = []
     writes = False
     for match in _SHELL_TOKEN.finditer(command + "\n"):
         token = match.group()
+        is_quoted_or_escaped = token[0] in ("'", '"', "\\")
+        if not is_quoted_or_escaped and _FD_DUP.match(token):
+            cleaned_parts.append(command[cursor : match.start()])
+            cleaned_parts.append(" ")
+            cursor = match.end()
+            continue
+        if not is_quoted_or_escaped and ">" in token and token != ">":
+            redir = _OUTPUT_REDIR.match(token)
+            if redir:
+                if not redir.group(1) or not _is_null_sink(redir.group(1), platform=platform):
+                    writes = True
+                cleaned_parts.append(command[cursor : match.start()])
+                cleaned_parts.append(" ")
+                cursor = match.end()
+                continue
         if token == ">":
             writes = True
+            cleaned_parts.append(command[cursor : match.start()])
+            cleaned_parts.append(" ")
+            cursor = match.end()
+            continue
         if token not in ("&&", "||", ";", "|", "&", "\n"):
             continue
-        raw = command[start : match.start()]
+        cleaned_parts.append(command[cursor : match.start()])
+        raw = "".join(cleaned_parts)
+        cleaned_parts.clear()
         start = match.end()
+        cursor = start
         try:
             words = _strip_command(shlex.split(raw, comments=True))
         except ValueError:
